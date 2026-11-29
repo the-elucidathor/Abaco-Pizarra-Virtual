@@ -38,6 +38,15 @@ import {
 import { findObjectNearWorldPoint } from '../utils/cad/cadSnap';
 import { getLineWorldSegments } from '../utils/geometryCad';
 import { renderShapeSvgElement } from '../utils/shapeRenderer';
+import {
+  getDefaultCapsForLineKind,
+  renderEndpointCapSvg,
+  resolveLineEndpointCaps,
+  resolveLineStrokeDash,
+  syncLineKindAndStrokeStyle,
+  trimPolylineEndpointsForCaps,
+  trimSegmentEndpointsForCaps,
+} from '../utils/lineCaps';
 
 const FALLBACK_BOARD_THEME: BoardThemeColors = {
   boardBg: '#ffffff',
@@ -395,18 +404,30 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
       const lineObj = g as LineObject;
       const seg = getLineWorldSegments(lineObj);
       if (seg.pts.length >= 2) {
+        const { startCap, endCap } = resolveLineEndpointCaps(lineObj);
+        const effSw = Math.max(lineObj.strokeWidth, sw);
+        const trimmedPts = trimPolylineEndpointsForCaps(seg.pts, startCap, endCap, effSw);
         return (
-          <polyline
-            key={`${g.id}-${idx}`}
-            points={seg.pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
-            fill="none"
-            stroke={strokeCol}
-            strokeWidth={Math.max(lineObj.strokeWidth, sw)}
-            strokeDasharray={`${5 * invZ} ${3 * invZ}`}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            opacity={0.78}
-          />
+          <g key={`${g.id}-${idx}`} opacity={0.78}>
+            <polyline
+              points={trimmedPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
+              fill="none"
+              stroke={strokeCol}
+              strokeWidth={effSw}
+              strokeDasharray={`${5 * invZ} ${3 * invZ}`}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            {renderEndpointCapSvg(startCap, seg.pts[1], seg.pts[0], strokeCol, effSw, 'gh-s')}
+            {renderEndpointCapSvg(
+              endCap,
+              seg.pts[seg.pts.length - 2],
+              seg.pts[seg.pts.length - 1],
+              strokeCol,
+              effSw,
+              'gh-e'
+            )}
+          </g>
         );
       }
     }
@@ -435,6 +456,8 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
             customVertices: shapeObj.customVertices,
             flipX: shapeObj.flipX,
             flipY: shapeObj.flipY,
+            startCap: shapeObj.startCap,
+            endCap: shapeObj.endCap,
           })}
           {/* Referencia sutil de centro en rotación */}
           {false && cx + cy}
@@ -772,35 +795,108 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
       {/* Active Drawing Command Dynamic Previews */}
       {cadSession.activeCommand === 'line' &&
         cadSession.points.length >= 1 &&
-        cursorPt && (
-          <g>
-            <line
-              x1={cadSession.points[cadSession.points.length - 1].x}
-              y1={cadSession.points[cadSession.points.length - 1].y}
-              x2={cursorPt.x}
-              y2={cursorPt.y}
+        cursorPt && (() => {
+          const p1 = cadSession.points[cadSession.points.length - 1];
+          const p2 = cursorPt;
+          const synced = syncLineKindAndStrokeStyle(
+            toolOptions.lineKind,
+            toolOptions.shapeStrokeStyle,
+            {}
+          );
+          const defCaps = getDefaultCapsForLineKind(synced.lineKind);
+          const startCap = toolOptions.lineStartCap ?? defCaps.startCap;
+          const endCap = toolOptions.lineEndCap ?? defCaps.endCap;
+          const [tp1, tp2] = trimSegmentEndpointsForCaps(
+            p1,
+            p2,
+            startCap,
+            endCap,
+            toolOptions.shapeStrokeWidth
+          );
+          const liveDash = resolveLineStrokeDash(synced.strokeStyle, synced.lineKind);
+          return (
+            <g opacity={0.9}>
+              <line
+                x1={tp1.x}
+                y1={tp1.y}
+                x2={tp2.x}
+                y2={tp2.y}
+                stroke={toolOptions.shapeStrokeColor}
+                strokeWidth={toolOptions.shapeStrokeWidth}
+                strokeDasharray={liveDash ?? `${6 * invZ} ${4 * invZ}`}
+                strokeLinecap="round"
+              />
+              {renderEndpointCapSvg(
+                startCap,
+                p2,
+                p1,
+                toolOptions.shapeStrokeColor,
+                toolOptions.shapeStrokeWidth,
+                'cad-line-s'
+              )}
+              {renderEndpointCapSvg(
+                endCap,
+                p1,
+                p2,
+                toolOptions.shapeStrokeColor,
+                toolOptions.shapeStrokeWidth,
+                'cad-line-e'
+              )}
+            </g>
+          );
+        })()}
+
+      {cadSession.activeCommand === 'pline' && cadSession.points.length >= 1 && (() => {
+        const rawPts = [...cadSession.points, ...(cursorPt ? [cursorPt] : [])];
+        const startCap = toolOptions.lineStartCap ?? 'none';
+        const endCap = toolOptions.lineEndCap ?? 'none';
+        const trimmedPts =
+          rawPts.length >= 2
+            ? trimPolylineEndpointsForCaps(
+                rawPts,
+                startCap,
+                endCap,
+                toolOptions.shapeStrokeWidth
+              )
+            : rawPts;
+        const synced = syncLineKindAndStrokeStyle(
+          toolOptions.lineKind,
+          toolOptions.shapeStrokeStyle,
+          {}
+        );
+        const liveDash = resolveLineStrokeDash(synced.strokeStyle, 'line');
+        return (
+          <g opacity={0.9}>
+            <polyline
+              points={trimmedPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
+              fill="none"
               stroke={toolOptions.shapeStrokeColor}
               strokeWidth={toolOptions.shapeStrokeWidth}
-              strokeDasharray={`${6 * invZ} ${4 * invZ}`}
-              strokeOpacity={0.85}
+              strokeDasharray={liveDash ?? `${6 * invZ} ${4 * invZ}`}
+              strokeLinecap="round"
+              strokeLinejoin="round"
             />
+            {rawPts.length >= 2 &&
+              renderEndpointCapSvg(
+                startCap,
+                rawPts[1],
+                rawPts[0],
+                toolOptions.shapeStrokeColor,
+                toolOptions.shapeStrokeWidth,
+                'cad-pl-s'
+              )}
+            {rawPts.length >= 2 &&
+              renderEndpointCapSvg(
+                endCap,
+                rawPts[rawPts.length - 2],
+                rawPts[rawPts.length - 1],
+                toolOptions.shapeStrokeColor,
+                toolOptions.shapeStrokeWidth,
+                'cad-pl-e'
+              )}
           </g>
-        )}
-
-      {cadSession.activeCommand === 'pline' && cadSession.points.length >= 1 && (
-        <g>
-          <polyline
-            points={[...cadSession.points, ...(cursorPt ? [cursorPt] : [])]
-              .map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-              .join(' ')}
-            fill="none"
-            stroke={toolOptions.shapeStrokeColor}
-            strokeWidth={toolOptions.shapeStrokeWidth}
-            strokeDasharray={`${6 * invZ} ${4 * invZ}`}
-            strokeLinejoin="round"
-          />
-        </g>
-      )}
+        );
+      })()}
 
       {cadSession.activeCommand === 'rectangle' &&
         cadSession.points.length >= 1 &&

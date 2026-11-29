@@ -48,6 +48,7 @@ import type {
   GroupRecord,
   ImageObject,
   Layer,
+  LineEndpointCap,
   LineKind,
   LineObject,
   PageOrientation,
@@ -71,12 +72,24 @@ import {
   removeTableRow,
   scaleTableToDimensions,
 } from '../utils/tableUtils';
-import type { CadDraftingConfig, CadLinearDimAxis } from '../types/cad';
+import type { CadCommandId, CadDraftingConfig, CadLinearDimAxis } from '../types/cad';
 import {
   computeDimensionMetrics,
   getDimensionLineOffset,
   withDimensionLineOffset,
+  withDimensionTextOffsetX,
 } from '../utils/cad/cadDimensions';
+import {
+  LINE_ENDPOINT_CAP_OPTIONS,
+  LINE_QUICK_VARIANTS,
+  type LineQuickVariantId,
+  getDefaultCapsForLineKind,
+  renderQuickLineVariantPreviewSvg,
+  resolveEffectiveLineStrokeStyle,
+  resolveLineEndpointCaps,
+  resolvePolylineCaps,
+  syncLineKindAndStrokeStyle,
+} from '../utils/lineCaps';
 import {
   ensureGroupsArray,
   getGroupMemberObjects,
@@ -164,6 +177,9 @@ interface RightInspectorProps {
   onAssignToLayer: (layerId: string) => void;
   activeTab?: 'props' | 'layers' | 'arrange';
   onChangeTab?: (tab: 'props' | 'layers' | 'arrange') => void;
+  // V1.11.9-11: Comando CAD activo y selector de variante rápida de línea antes de dibujar
+  activeCadCommand?: CadCommandId | null;
+  onSelectLineVariant?: (variantId: LineQuickVariantId) => void;
   editingTextId?: string | null;
   activeRichTextEditorRef?: React.RefObject<RichTextEditorHandle | null>;
   richTextSummary?: SelectionStyleSummary | null;
@@ -498,89 +514,235 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
               </div>
             )}
 
-            {(props.activeTool === 'shape' || props.activeTool === 'line') && !single && (
-              <div className="space-y-3 pb-3 border-b border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                  Estilo de creación
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-600 dark:text-slate-400">Color de contorno</span>
-                  <ColorSwatchPicker
-                    value={props.toolOptions.shapeStrokeColor}
-                    customSwatches={props.settings.customColorSwatches}
-                    onUpdateCustomSwatches={updateCustomSwatches}
-                    onPreviewColor={(c) => props.onUpdateToolOptions({ shapeStrokeColor: c })}
-                    onCommitColor={(c) => props.onUpdateToolOptions({ shapeStrokeColor: c })}
-                    title="Color de contorno"
-                  />
-                </div>
-                {props.activeTool === 'shape' && (
-                  <>
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-slate-400">Relleno</span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            props.onUpdateToolOptions({ shapeFillColor: 'transparent' })
-                          }
-                          className={`px-2 py-0.5 rounded border text-[11px] ${
-                            props.toolOptions.shapeFillColor === 'transparent'
-                              ? 'border-blue-600 bg-blue-50 text-blue-700'
-                              : 'border-slate-300 text-slate-600'
-                          }`}
-                        >
-                          Sin relleno
-                        </button>
-                        <ColorSwatchPicker
-                          compact
-                          allowTransparent
-                          value={props.toolOptions.shapeFillColor}
-                          customSwatches={props.settings.customColorSwatches}
-                          onUpdateCustomSwatches={updateCustomSwatches}
-                          onPreviewColor={(c) => props.onUpdateToolOptions({ shapeFillColor: c })}
-                          onCommitColor={(c) => props.onUpdateToolOptions({ shapeFillColor: c })}
-                          title="Color de relleno"
-                        />
-                      </div>
+            {(props.activeTool === 'shape' ||
+              props.activeTool === 'line' ||
+              props.activeCadCommand === 'line' ||
+              props.activeCadCommand === 'pline') &&
+              !single && (() => {
+                // V1.11.9-11: Controles previos al dibujo para líneas, flechas y polilíneas (PL / LIN)
+                const isPolylinePreDraw =
+                  props.activeCadCommand === 'pline' ||
+                  (props.activeTool === 'shape' && props.toolOptions.shapeKind === 'polyline');
+                const isLineToolPreDraw =
+                  props.activeTool === 'line' || props.activeCadCommand === 'line';
+                const isLineOrPolylinePreDraw = isLineToolPreDraw || isPolylinePreDraw;
+                const preStartCap: LineEndpointCap =
+                  props.toolOptions.lineStartCap ??
+                  (isPolylinePreDraw
+                    ? 'none'
+                    : getDefaultCapsForLineKind(props.toolOptions.lineKind).startCap);
+                const preEndCap: LineEndpointCap =
+                  props.toolOptions.lineEndCap ??
+                  (isPolylinePreDraw
+                    ? 'none'
+                    : getDefaultCapsForLineKind(props.toolOptions.lineKind).endCap);
+                const effectivePreLineStyle = isLineToolPreDraw
+                  ? resolveEffectiveLineStrokeStyle(
+                      props.toolOptions.shapeStrokeStyle,
+                      props.toolOptions.lineKind
+                    )
+                  : props.toolOptions.shapeStrokeStyle;
+
+                return (
+                  <div className="space-y-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      Estilo de creación
                     </div>
-                    {props.toolOptions.shapeKind === 'polygon' && (
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-600 dark:text-slate-400">Lados del polígono</span>
-                        <input
-                          type="number"
-                          min={3}
-                          max={24}
-                          value={props.toolOptions.polygonSides}
-                          onChange={(e) =>
-                            props.onUpdateToolOptions({
-                              polygonSides: Math.max(3, Math.min(24, Number(e.target.value))),
-                            })
-                          }
-                          className="w-16 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono-tabular"
-                        />
+
+                    {isLineToolPreDraw && (
+                      <div className="space-y-1.5">
+                        <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                          Variantes rápidas
+                        </span>
+                        <div className="grid grid-cols-2 gap-1">
+                          {LINE_QUICK_VARIANTS.map((variant) => {
+                            const active =
+                              preStartCap === variant.startCap &&
+                              preEndCap === variant.endCap &&
+                              effectivePreLineStyle === variant.strokeStyle &&
+                              props.toolOptions.lineKind === variant.lineKind;
+                            return (
+                              <button
+                                key={variant.id}
+                                type="button"
+                                title={variant.label}
+                                onClick={() => {
+                                  if (props.onSelectLineVariant) {
+                                    props.onSelectLineVariant(variant.id);
+                                  } else {
+                                    props.onUpdateToolOptions({
+                                      lineKind: variant.lineKind,
+                                      lineStartCap: variant.startCap,
+                                      lineEndCap: variant.endCap,
+                                      shapeStrokeStyle: variant.strokeStyle,
+                                    });
+                                  }
+                                }}
+                                className={`flex items-center gap-1.5 px-1.5 py-1 rounded border text-[10px] text-left transition-colors ${
+                                  active
+                                    ? 'theme-accent-soft border-current ring-1 ring-current/40 font-medium'
+                                    : 'border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                <span className="shrink-0 w-6 h-4 flex items-center justify-center [&>svg]:w-6 [&>svg]:h-4">
+                                  {renderQuickLineVariantPreviewSvg(variant, 'currentColor')}
+                                </span>
+                                <span className="truncate">{variant.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
-                  </>
-                )}
-                <div>
-                  <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
-                    <span>Grosor</span>
-                    <span className="font-mono-tabular">{props.toolOptions.shapeStrokeWidth} px</span>
-                  </label>
-                  <input
-                    type="range"
-                    min={1}
-                    max={16}
-                    value={props.toolOptions.shapeStrokeWidth}
-                    onChange={(e) =>
-                      props.onUpdateToolOptions({ shapeStrokeWidth: Number(e.target.value) })
-                    }
-                    className="w-full accent-blue-600"
-                  />
-                </div>
-              </div>
-            )}
+
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600 dark:text-slate-400">Color de contorno</span>
+                      <ColorSwatchPicker
+                        value={props.toolOptions.shapeStrokeColor}
+                        customSwatches={props.settings.customColorSwatches}
+                        onUpdateCustomSwatches={updateCustomSwatches}
+                        onPreviewColor={(c) => props.onUpdateToolOptions({ shapeStrokeColor: c })}
+                        onCommitColor={(c) => props.onUpdateToolOptions({ shapeStrokeColor: c })}
+                        title="Color de contorno"
+                      />
+                    </div>
+                    {props.activeTool === 'shape' && !isPolylinePreDraw && (
+                      <>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-600 dark:text-slate-400">Relleno</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                props.onUpdateToolOptions({ shapeFillColor: 'transparent' })
+                              }
+                              className={`px-2 py-0.5 rounded border text-[11px] ${
+                                props.toolOptions.shapeFillColor === 'transparent'
+                                  ? 'border-blue-600 bg-blue-50 text-blue-700'
+                                  : 'border-slate-300 text-slate-600'
+                              }`}
+                            >
+                              Sin relleno
+                            </button>
+                            <ColorSwatchPicker
+                              compact
+                              allowTransparent
+                              value={props.toolOptions.shapeFillColor}
+                              customSwatches={props.settings.customColorSwatches}
+                              onUpdateCustomSwatches={updateCustomSwatches}
+                              onPreviewColor={(c) => props.onUpdateToolOptions({ shapeFillColor: c })}
+                              onCommitColor={(c) => props.onUpdateToolOptions({ shapeFillColor: c })}
+                              title="Color de relleno"
+                            />
+                          </div>
+                        </div>
+                        {props.toolOptions.shapeKind === 'polygon' && (
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-600 dark:text-slate-400">Lados del polígono</span>
+                            <input
+                              type="number"
+                              min={3}
+                              max={24}
+                              value={props.toolOptions.polygonSides}
+                              onChange={(e) =>
+                                props.onUpdateToolOptions({
+                                  polygonSides: Math.max(3, Math.min(24, Number(e.target.value))),
+                                })
+                              }
+                              className="w-16 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono-tabular"
+                            />
+                          </div>
+                        )}
+                      </>
+                    )}
+                    <div>
+                      <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
+                        <span>Grosor</span>
+                        <span className="font-mono-tabular">{props.toolOptions.shapeStrokeWidth} px</span>
+                      </label>
+                      <input
+                        type="range"
+                        min={1}
+                        max={16}
+                        value={props.toolOptions.shapeStrokeWidth}
+                        onChange={(e) =>
+                          props.onUpdateToolOptions({ shapeStrokeWidth: Number(e.target.value) })
+                        }
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                    {isLineOrPolylinePreDraw && (
+                      <>
+                        {/* V1.11.9-10: Estilo sincronizado con Tipo antes de dibujar */}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600 dark:text-slate-400">Estilo</span>
+                          <select
+                            value={effectivePreLineStyle}
+                            onChange={(e) => {
+                              const nextStyle = e.target.value as StrokeStyle;
+                              if (isLineToolPreDraw) {
+                                const synced = syncLineKindAndStrokeStyle(
+                                  props.toolOptions.lineKind,
+                                  effectivePreLineStyle,
+                                  { strokeStyle: nextStyle }
+                                );
+                                props.onUpdateToolOptions({
+                                  lineKind: synced.lineKind,
+                                  shapeStrokeStyle: synced.strokeStyle,
+                                });
+                              } else {
+                                props.onUpdateToolOptions({ shapeStrokeStyle: nextStyle });
+                              }
+                            }}
+                            className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                          >
+                            <option value="solid">Sólido</option>
+                            <option value="dashed">Discontinuo</option>
+                            <option value="dotted">Punteado</option>
+                          </select>
+                        </div>
+                        {/* V1.11.9-11: Puntas de inicio y fin antes de insertar */}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600 dark:text-slate-400">Punta inicial</span>
+                          <select
+                            value={preStartCap}
+                            onChange={(e) =>
+                              props.onUpdateToolOptions({
+                                lineStartCap: e.target.value as LineEndpointCap,
+                              })
+                            }
+                            className="max-w-[152px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                          >
+                            {LINE_ENDPOINT_CAP_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600 dark:text-slate-400">Punta final</span>
+                          <select
+                            value={preEndCap}
+                            onChange={(e) =>
+                              props.onUpdateToolOptions({
+                                lineEndCap: e.target.value as LineEndpointCap,
+                              })
+                            }
+                            className="max-w-[152px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                          >
+                            {LINE_ENDPOINT_CAP_OPTIONS.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
 
             {/* Selected Object Properties */}
             {props.selectedObjects.length > 0 ? (
@@ -1345,13 +1507,65 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         }
                       };
 
+                      // V1.11.9-11: Edición simultánea de puntas inicial/final en una sola acción de deshacer
+                      const capObjs = multiTargets.filter(
+                        (o) =>
+                          o.type === 'line' ||
+                          (o.type === 'shape' && o.shapeKind === 'polyline')
+                      );
+                      const capIds = capObjs.map((o) => o.id);
+                      const commonStartCap = resolveUniform<LineEndpointCap>(
+                        capObjs.map((o) =>
+                          o.type === 'line'
+                            ? resolveLineEndpointCaps(o).startCap
+                            : resolvePolylineCaps(o as ShapeObject).startCap
+                        )
+                      );
+                      const commonEndCap = resolveUniform<LineEndpointCap>(
+                        capObjs.map((o) =>
+                          o.type === 'line'
+                            ? resolveLineEndpointCaps(o).endCap
+                            : resolvePolylineCaps(o as ShapeObject).endCap
+                        )
+                      );
+                      const applyMultiCap = (side: 'start' | 'end', cap: LineEndpointCap) => {
+                        try {
+                          props.onUpdateObjects(
+                            capIds,
+                            (o) => {
+                              if (o.type === 'line') {
+                                const cur = resolveLineEndpointCaps(o);
+                                return {
+                                  ...o,
+                                  startCap: side === 'start' ? cap : cur.startCap,
+                                  endCap: side === 'end' ? cap : cur.endCap,
+                                };
+                              }
+                              if (o.type === 'shape' && o.shapeKind === 'polyline') {
+                                const cur = resolvePolylineCaps(o);
+                                return {
+                                  ...o,
+                                  startCap: side === 'start' ? cap : cur.startCap,
+                                  endCap: side === 'end' ? cap : cur.endCap,
+                                };
+                              }
+                              return o;
+                            },
+                            true
+                          );
+                        } catch {
+                          // noop
+                        }
+                      };
+
                       if (
                         strokeObjs.length === 0 &&
                         fillObjs.length === 0 &&
                         textColorObjs.length === 0 &&
                         widthObjs.length === 0 &&
                         fontObjs.length === 0 &&
-                        sizeObjs.length === 0
+                        sizeObjs.length === 0 &&
+                        capObjs.length === 0
                       ) {
                         return null;
                       }
@@ -1538,7 +1752,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                               <div className="w-20">
                                 <FontSizeInput
                                   variant="inspector"
-                                  min={8}
+                                  min={5}
                                   max={96}
                                   value={commonFontSize}
                                   onCommit={(nextSize) => applyMultiFontSize(nextSize)}
@@ -1550,6 +1764,61 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                                 />
                               </div>
                             </div>
+                          )}
+
+                          {capObjs.length > 0 && (
+                            <>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-slate-600 dark:text-slate-400">
+                                  Punta inicial
+                                </span>
+                                <select
+                                  disabled={multiDisabled}
+                                  value={commonStartCap === 'mixed' ? '__mixed__' : commonStartCap}
+                                  onChange={(e) => {
+                                    if (e.target.value === '__mixed__') return;
+                                    applyMultiCap('start', e.target.value as LineEndpointCap);
+                                  }}
+                                  className="max-w-[148px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs disabled:opacity-50"
+                                >
+                                  {commonStartCap === 'mixed' && (
+                                    <option value="__mixed__" disabled>
+                                      Mixta
+                                    </option>
+                                  )}
+                                  {LINE_ENDPOINT_CAP_OPTIONS.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-slate-600 dark:text-slate-400">
+                                  Punta final
+                                </span>
+                                <select
+                                  disabled={multiDisabled}
+                                  value={commonEndCap === 'mixed' ? '__mixed__' : commonEndCap}
+                                  onChange={(e) => {
+                                    if (e.target.value === '__mixed__') return;
+                                    applyMultiCap('end', e.target.value as LineEndpointCap);
+                                  }}
+                                  className="max-w-[148px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs disabled:opacity-50"
+                                >
+                                  {commonEndCap === 'mixed' && (
+                                    <option value="__mixed__" disabled>
+                                      Mixta
+                                    </option>
+                                  )}
+                                  {LINE_ENDPOINT_CAP_OPTIONS.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </>
                           )}
                         </div>
                       );
@@ -1664,6 +1933,54 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         <option value="dotted">Punteado</option>
                       </select>
                     </div>
+                    {/* V1.11.9-11: Puntas de inicio y fin para polilíneas editadas */}
+                    {single.shapeKind === 'polyline' && (() => {
+                      const polyCaps = resolvePolylineCaps(single);
+                      return (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-600 dark:text-slate-400">Punta inicial</span>
+                            <select
+                              value={polyCaps.startCap}
+                              onChange={(e) =>
+                                props.onUpdateObjects([single.id], (o) => ({
+                                  ...(o as ShapeObject),
+                                  startCap: e.target.value as LineEndpointCap,
+                                  endCap: polyCaps.endCap,
+                                }))
+                              }
+                              className="max-w-[152px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                            >
+                              {LINE_ENDPOINT_CAP_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-600 dark:text-slate-400">Punta final</span>
+                            <select
+                              value={polyCaps.endCap}
+                              onChange={(e) =>
+                                props.onUpdateObjects([single.id], (o) => ({
+                                  ...(o as ShapeObject),
+                                  startCap: polyCaps.startCap,
+                                  endCap: e.target.value as LineEndpointCap,
+                                }))
+                              }
+                              className="max-w-[152px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                            >
+                              {LINE_ENDPOINT_CAP_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </>
+                      );
+                    })()}
                     <div className="space-y-1.5 pt-1">
                       <span className="block text-slate-600 dark:text-slate-400">
                         Reflejar / Invertir (espejo)
@@ -1759,92 +2076,172 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                 )}
 
                 {/* Specific: Line */}
-                {single?.type === 'line' && (
-                  <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-slate-400">Tipo</span>
-                      <select
-                        value={single.lineKind}
-                        onChange={(e) =>
-                          props.onUpdateObjects([single.id], (o) => ({
-                            ...(o as LineObject),
-                            lineKind: e.target.value as LineKind,
-                          }))
-                        }
-                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
-                      >
-                        <option value="line">Línea recta</option>
-                        <option value="segment">Segmento acotado</option>
-                        <option value="dashed-line">Línea discontinua</option>
-                        <option value="arrow">Flecha simple</option>
-                        <option value="double-arrow">Flecha doble</option>
-                        <option value="vector">Vector dirigido</option>
-                        <option value="connector">Conector curvo</option>
-                        <option value="orthogonal">Conector ortogonal</option>
-                      </select>
+                {single?.type === 'line' && (() => {
+                  const effectiveStyle = resolveEffectiveLineStrokeStyle(
+                    single.strokeStyle,
+                    single.lineKind
+                  );
+                  const lineCaps = resolveLineEndpointCaps(single);
+                  return (
+                    <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      {/* V1.11.9-10: Tipo y Estilo sincronizados bidireccionalmente sin alterar líneas existentes */}
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-600 dark:text-slate-400">Tipo</span>
+                        <select
+                          value={single.lineKind}
+                          onChange={(e) => {
+                            const nextKind = e.target.value as LineKind;
+                            props.onUpdateObjects([single.id], (o) => {
+                              const cur = o as LineObject;
+                              const synced = syncLineKindAndStrokeStyle(
+                                cur.lineKind,
+                                cur.strokeStyle,
+                                { lineKind: nextKind }
+                              );
+                              const nextDefaultCaps = getDefaultCapsForLineKind(synced.lineKind);
+                              return {
+                                ...cur,
+                                lineKind: synced.lineKind,
+                                strokeStyle: synced.strokeStyle,
+                                startCap: nextDefaultCaps.startCap,
+                                endCap: nextDefaultCaps.endCap,
+                              };
+                            });
+                          }}
+                          className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
+                        >
+                          <option value="line">Línea recta</option>
+                          <option value="segment">Segmento acotado</option>
+                          <option value="dashed-line">Línea discontinua</option>
+                          <option value="arrow">Flecha simple</option>
+                          <option value="double-arrow">Flecha doble</option>
+                          <option value="vector">Vector dirigido</option>
+                          <option value="connector">Conector curvo</option>
+                          <option value="orthogonal">Conector ortogonal</option>
+                        </select>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-600 dark:text-slate-400">Color</span>
+                        <ColorSwatchPicker
+                          value={single.strokeColor}
+                          customSwatches={props.settings.customColorSwatches}
+                          onUpdateCustomSwatches={updateCustomSwatches}
+                          onStartPreview={startObjectColorPreview}
+                          onPreviewColor={(c) =>
+                            props.onUpdateObjects(
+                              [single.id],
+                              (o) => ({ ...(o as LineObject), strokeColor: c }),
+                              false
+                            )
+                          }
+                          onCommitColor={(c) =>
+                            commitObjectColorWithPreview([single.id], (o) => ({
+                              ...(o as LineObject),
+                              strokeColor: c,
+                            }))
+                          }
+                          onCancelPreview={cancelObjectColorPreview}
+                          title="Color de línea"
+                        />
+                      </div>
+                      <div>
+                        <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
+                          <span>Grosor</span>
+                          <span className="font-mono-tabular">{single.strokeWidth} px</span>
+                        </label>
+                        <input
+                          type="range"
+                          min={1}
+                          max={14}
+                          value={single.strokeWidth}
+                          onChange={(e) =>
+                            props.onUpdateObjects([single.id], (o) => ({
+                              ...(o as LineObject),
+                              strokeWidth: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full accent-blue-600"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-600 dark:text-slate-400">Estilo</span>
+                        <select
+                          value={effectiveStyle}
+                          onChange={(e) => {
+                            const nextStyle = e.target.value as StrokeStyle;
+                            props.onUpdateObjects([single.id], (o) => {
+                              const cur = o as LineObject;
+                              const synced = syncLineKindAndStrokeStyle(
+                                cur.lineKind,
+                                cur.strokeStyle,
+                                { strokeStyle: nextStyle }
+                              );
+                              return {
+                                ...cur,
+                                lineKind: synced.lineKind,
+                                strokeStyle: synced.strokeStyle,
+                              };
+                            });
+                          }}
+                          className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
+                        >
+                          <option value="solid">Sólido</option>
+                          <option value="dashed">Discontinuo</option>
+                          <option value="dotted">Punteado</option>
+                        </select>
+                      </div>
+                      {/* V1.11.9-11: Puntas inicial y final editables en líneas y flechas */}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-600 dark:text-slate-400">Punta inicial</span>
+                        <select
+                          value={lineCaps.startCap}
+                          onChange={(e) =>
+                            props.onUpdateObjects([single.id], (o) => {
+                              const cur = o as LineObject;
+                              const resolved = resolveLineEndpointCaps(cur);
+                              return {
+                                ...cur,
+                                startCap: e.target.value as LineEndpointCap,
+                                endCap: resolved.endCap,
+                              };
+                            })
+                          }
+                          className="max-w-[152px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                        >
+                          {LINE_ENDPOINT_CAP_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-600 dark:text-slate-400">Punta final</span>
+                        <select
+                          value={lineCaps.endCap}
+                          onChange={(e) =>
+                            props.onUpdateObjects([single.id], (o) => {
+                              const cur = o as LineObject;
+                              const resolved = resolveLineEndpointCaps(cur);
+                              return {
+                                ...cur,
+                                startCap: resolved.startCap,
+                                endCap: e.target.value as LineEndpointCap,
+                              };
+                            })
+                          }
+                          className="max-w-[152px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                        >
+                          {LINE_ENDPOINT_CAP_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-slate-400">Color</span>
-                      <ColorSwatchPicker
-                        value={single.strokeColor}
-                        customSwatches={props.settings.customColorSwatches}
-                        onUpdateCustomSwatches={updateCustomSwatches}
-                        onStartPreview={startObjectColorPreview}
-                        onPreviewColor={(c) =>
-                          props.onUpdateObjects(
-                            [single.id],
-                            (o) => ({ ...(o as LineObject), strokeColor: c }),
-                            false
-                          )
-                        }
-                        onCommitColor={(c) =>
-                          commitObjectColorWithPreview([single.id], (o) => ({
-                            ...(o as LineObject),
-                            strokeColor: c,
-                          }))
-                        }
-                        onCancelPreview={cancelObjectColorPreview}
-                        title="Color de línea"
-                      />
-                    </div>
-                    <div>
-                      <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
-                        <span>Grosor</span>
-                        <span className="font-mono-tabular">{single.strokeWidth} px</span>
-                      </label>
-                      <input
-                        type="range"
-                        min={1}
-                        max={14}
-                        value={single.strokeWidth}
-                        onChange={(e) =>
-                          props.onUpdateObjects([single.id], (o) => ({
-                            ...(o as LineObject),
-                            strokeWidth: Number(e.target.value),
-                          }))
-                        }
-                        className="w-full accent-blue-600"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-slate-400">Estilo</span>
-                      <select
-                        value={single.strokeStyle}
-                        onChange={(e) =>
-                          props.onUpdateObjects([single.id], (o) => ({
-                            ...(o as LineObject),
-                            strokeStyle: e.target.value as StrokeStyle,
-                          }))
-                        }
-                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
-                      >
-                        <option value="solid">Sólido</option>
-                        <option value="dashed">Discontinuo</option>
-                        <option value="dotted">Punteado</option>
-                      </select>
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {/* Specific: Stroke */}
                 {single?.type === 'stroke' && (
@@ -2445,10 +2842,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         </div>
                         <input
                           type="range"
-                          min={8}
+                          min={5}
                           max={96}
                           step={0.5}
-                          value={Math.max(8, Math.min(96, safeTable.fontSize))}
+                          value={Math.max(5, Math.min(96, safeTable.fontSize))}
                           onChange={(e) =>
                             props.onUpdateObjects([single.id], (o) => ({
                               ...(o as TableObject),
@@ -2691,10 +3088,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       </div>
                       <input
                         type="range"
-                        min={8}
+                        min={5}
                         max={96}
                         step={0.5}
-                        value={Math.max(8, Math.min(96, single.fontSize))}
+                        value={Math.max(5, Math.min(96, single.fontSize))}
                         onChange={(e) =>
                           props.onUpdateObjects([single.id], (o) => ({
                             ...(o as StickyObject),
@@ -2730,7 +3127,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       <div className="w-20">
                         <FontSizeInput
                           variant="inspector"
-                          min={8}
+                          min={5}
                           max={96}
                           value={sanitizeStoredFontSize(single.fontSize, 12)}
                           onCommit={(nextSize) =>
@@ -3119,6 +3516,51 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         </div>
                       )}
 
+                      {/* V1.11.9-14: Desplazamiento horizontal del texto de cota con botón Centrar */}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-600 dark:text-slate-400">
+                          Posición H texto (px)
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={-600}
+                            max={600}
+                            step={1}
+                            value={Math.round(dim.textOffsetX ?? 0)}
+                            onChange={(e) => {
+                              const nextX = Number(e.target.value);
+                              if (!Number.isFinite(nextX)) return;
+                              props.onUpdateObjects([dim.id], (o) =>
+                                withDimensionTextOffsetX(
+                                  o as DimensionObject,
+                                  nextX,
+                                  props.cadConfig
+                                )
+                              );
+                            }}
+                            className="w-20 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono-tabular text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={Math.abs(dim.textOffsetX ?? 0) < 0.5}
+                            onClick={() =>
+                              props.onUpdateObjects([dim.id], (o) =>
+                                withDimensionTextOffsetX(
+                                  o as DimensionObject,
+                                  0,
+                                  props.cadConfig
+                                )
+                              )
+                            }
+                            title="Centrar texto de cota"
+                            className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px] hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                          >
+                            Centrar
+                          </button>
+                        </div>
+                      </div>
+
                       <div className="flex items-center justify-between">
                         <span className="text-slate-600 dark:text-slate-400">Color de cota</span>
                         <ColorSwatchPicker
@@ -3180,7 +3622,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           <div className="w-20">
                             <FontSizeInput
                               variant="inspector"
-                              min={8}
+                              min={5}
                               max={96}
                               value={sanitizeStoredFontSize(dim.fontSize, 12)}
                               onCommit={(nextSize) =>
@@ -3203,10 +3645,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         </div>
                         <input
                           type="range"
-                          min={8}
+                          min={5}
                           max={96}
                           step={0.5}
-                          value={Math.max(8, Math.min(96, dim.fontSize))}
+                          value={Math.max(5, Math.min(96, dim.fontSize))}
                           onChange={(e) =>
                             props.onUpdateObjects([dim.id], (o) => ({
                               ...(o as DimensionObject),

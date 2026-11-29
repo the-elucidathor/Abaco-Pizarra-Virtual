@@ -470,17 +470,17 @@ export const EquationEditorModal: React.FC<EquationEditorModalProps> = ({
                 </label>
                 <FontSizeInput
                   variant="inspector"
-                  min={8}
+                  min={5}
                   max={96}
                   value={fontSize}
                   onCommit={setFontSize}
-                  onStep={(d) => setFontSize((v) => Math.max(8, Math.min(96, v + d)))}
+                  onStep={(d) => setFontSize((v) => Math.max(5, Math.min(96, v + d)))}
                   ariaLabel="Tamaño de ecuación en modal"
                 />
               </div>
               <input
                 type="range"
-                min={8}
+                min={5}
                 max={96}
                 value={fontSize}
                 onChange={(e) => setFontSize(Number(e.target.value))}

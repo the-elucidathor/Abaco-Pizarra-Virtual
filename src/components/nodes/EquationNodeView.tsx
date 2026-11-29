@@ -15,21 +15,26 @@ import {
   applyBackspaceAtCursor,
   applyDeleteAtCursor,
   applyTextInputAtCursor,
+  copyLatexTextToClipboard,
   decodePath,
+  deleteLatexSelection,
   getInitialEditCursor,
+  getInternalLatexClipboard,
+  getLatexSelectionSlice,
   getSeqAtPath,
   insertMathSpaceAtCursor,
   jumpToNextSlotCursor,
   parseLatexToAst,
+  pasteLatexIntoEquation,
   renderInteractiveEquationHtml,
   stepCursorLeft,
   stepCursorRight,
   stepCursorVertical,
 } from '../../utils/latexEditorEngine';
 
-// V1.11.8-7e: Límites mínimo y máximo para autoajuste de ecuaciones con scroll interno
-const MIN_EQ_WIDTH = 64;
-const MIN_EQ_HEIGHT = 36;
+// V1.11.9-4: Límites compactos ajustados al contenido real renderizado para evitar cajas sobredimensionadas
+const MIN_EQ_WIDTH = 20;
+const MIN_EQ_HEIGHT = 18;
 const MAX_EQ_WIDTH = 680;
 const MAX_EQ_HEIGHT = 420;
 
@@ -122,12 +127,21 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
     }
   }, [obj.latex, isEditing, cursor, selection, katexReady]);
 
-  // V1.11.8-7e: Autoajuste bidireccional dentro de límites mínimo/máximo definidos
+  // V1.11.9-4: Autoajuste ceñido al bloque KaTeX real evitando invadir ecuaciones vecinas
   useLayoutEffect(() => {
     if (!isEditing || !katexWrapRef.current || !onAutoResize) return;
     const el = katexWrapRef.current;
-    const rawW = Math.ceil(el.scrollWidth + 28);
-    const rawH = Math.ceil(el.scrollHeight + 20);
+    const htmlNode = (el.querySelector('.katex-html') as HTMLElement | null) ?? el;
+    const rect = htmlNode.getBoundingClientRect();
+    const wrapRect = el.getBoundingClientRect();
+    const contentW = wrapRect.width > 0 && rect.width > 0
+      ? Math.max(el.scrollWidth, Math.ceil((rect.width / Math.max(0.1, wrapRect.width)) * el.offsetWidth))
+      : el.scrollWidth;
+    const contentH = wrapRect.height > 0 && rect.height > 0
+      ? Math.max(el.scrollHeight, Math.ceil((rect.height / Math.max(0.1, wrapRect.height)) * el.offsetHeight))
+      : el.scrollHeight;
+    const rawW = Math.ceil(contentW + 8);
+    const rawH = Math.ceil(contentH + 4);
     const neededW = Math.min(MAX_EQ_WIDTH, Math.max(MIN_EQ_WIDTH, rawW));
     const neededH = Math.min(MAX_EQ_HEIGHT, Math.max(MIN_EQ_HEIGHT, rawH));
     if (Math.abs(neededW - obj.width) > 2 || Math.abs(neededH - obj.height) > 2) {
@@ -254,8 +268,9 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
   const commitTextChunk = (raw: string) => {
     if (!raw || !onChangeLatex || !onCursorChange) return;
+    // V1.11.9-1: Respeta la subselección activa (p. ej. reemplazo o conversión a fracción con '/')
+    const next = applyTextInputAtCursor(obj.latex, cursor, raw, selection);
     onSelectionChange?.(null);
-    const next = applyTextInputAtCursor(obj.latex, cursor, raw);
     onChangeLatex(next.latex, false);
     onCursorChange(next.cursor);
   };
@@ -270,14 +285,41 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
       return;
     }
 
+    const ctrlOrMeta = e.ctrlKey || e.metaKey;
+    const lowerKey = e.key.toLowerCase();
+
     // V1.11.8-7d: Ctrl/Cmd+A selecciona toda la secuencia activa para aplicar estilo o color parcial
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+    if (ctrlOrMeta && lowerKey === 'a') {
       e.preventDefault();
       const ast = parseLatexToAst(obj.latex);
       const seq = getSeqAtPath(ast, cursor.path);
       if (seq && seq.length > 0) {
         onSelectionChange?.({ path: cursor.path, start: 0, end: seq.length });
         onCursorChange?.({ path: cursor.path, offset: seq.length });
+      }
+      return;
+    }
+
+    // V1.11.9-1: Copiar fragmento seleccionado en formato LaTeX reutilizable dentro o fuera de Ábaco
+    if (ctrlOrMeta && lowerKey === 'c') {
+      if (selection && selection.start !== selection.end) {
+        e.preventDefault();
+        const sliceTex = getLatexSelectionSlice(obj.latex, selection);
+        if (sliceTex) copyLatexTextToClipboard(sliceTex);
+      }
+      return;
+    }
+
+    // V1.11.9-1: Cortar fragmento seleccionado en formato LaTeX
+    if (ctrlOrMeta && lowerKey === 'x') {
+      if (selection && selection.start !== selection.end && onChangeLatex && onCursorChange) {
+        e.preventDefault();
+        const sliceTex = getLatexSelectionSlice(obj.latex, selection);
+        if (sliceTex) copyLatexTextToClipboard(sliceTex);
+        const del = deleteLatexSelection(obj.latex, cursor, selection);
+        onSelectionChange?.(null);
+        onChangeLatex(del.latex, true);
+        onCursorChange(del.cursor);
       }
       return;
     }
@@ -417,6 +459,13 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
     if (e.key === 'Backspace') {
       e.preventDefault();
       if (!onChangeLatex || !onCursorChange) return;
+      if (selection && selection.start !== selection.end) {
+        const del = deleteLatexSelection(obj.latex, cursor, selection);
+        onSelectionChange?.(null);
+        onChangeLatex(del.latex, false);
+        onCursorChange(del.cursor);
+        return;
+      }
       onSelectionChange?.(null);
       const next = applyBackspaceAtCursor(obj.latex, cursor);
       onChangeLatex(next.latex, false);
@@ -427,6 +476,13 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
     if (e.key === 'Delete') {
       e.preventDefault();
       if (!onChangeLatex || !onCursorChange) return;
+      if (selection && selection.start !== selection.end) {
+        const del = deleteLatexSelection(obj.latex, cursor, selection);
+        onSelectionChange?.(null);
+        onChangeLatex(del.latex, false);
+        onCursorChange(del.cursor);
+        return;
+      }
       onSelectionChange?.(null);
       const next = applyDeleteAtCursor(obj.latex, cursor);
       onChangeLatex(next.latex, false);
@@ -437,7 +493,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
   if (!isEditing) {
     return (
       <div
-        className={`w-full h-full flex items-center justify-center px-3 py-2 rounded-md overflow-hidden select-none katex-canvas-node transition-opacity duration-75 ${
+        className={`w-full h-full flex items-center justify-center px-1 py-0.5 rounded-md overflow-visible select-none katex-canvas-node transition-opacity duration-75 ${
           obj.backgroundColor === 'transparent'
             ? 'border border-transparent'
             : 'border border-slate-200/80 dark:border-slate-700/80 shadow-xs'
@@ -453,6 +509,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
         }}
       >
         <div
+          data-tight-content="eq"
           className="max-w-full overflow-visible canvas-no-scrollbar"
           dangerouslySetInnerHTML={{ __html: html }}
         />
@@ -460,10 +517,10 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
     );
   }
 
-  // V1.11.8-7b & 7e: Edición transparente con translucidez al arrastrar y scroll interno si supera límites
+  // V1.11.8-7b & 7e / V1.11.9-4: Edición transparente ceñida al contenido real
   return (
     <div
-      className={`relative w-full h-full flex items-center justify-center px-3 py-2 rounded-md overflow-visible select-none katex-canvas-node border border-blue-600 shadow-[0_0_0_1px_rgba(37,99,235,0.22)] transition-opacity duration-75 ${
+      className={`relative w-full h-full flex items-center justify-center px-1 py-0.5 rounded-md overflow-visible select-none katex-canvas-node border border-blue-600 shadow-[0_0_0_1px_rgba(37,99,235,0.22)] transition-opacity duration-75 ${
         isDragging ? 'opacity-65' : ''
       }`}
       style={{
@@ -502,10 +559,14 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
           if (val) commitTextChunk(val);
         }}
         onPaste={(e) => {
-          const text = e.clipboardData.getData('text');
-          if (text) {
+          const text = e.clipboardData?.getData('text/plain') || getInternalLatexClipboard();
+          if (text && onChangeLatex && onCursorChange) {
             e.preventDefault();
-            commitTextChunk(text);
+            e.stopPropagation();
+            const pasted = pasteLatexIntoEquation(obj.latex, cursor, selection, text);
+            onSelectionChange?.(null);
+            onChangeLatex(pasted.latex, true);
+            onCursorChange(pasted.cursor);
           }
         }}
         onKeyDown={handleHiddenKeyDown}

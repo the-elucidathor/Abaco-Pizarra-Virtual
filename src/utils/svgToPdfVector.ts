@@ -19,6 +19,7 @@ interface DrawStyle {
   fillOpacity: number;
   strokeOpacity: number;
   lineCap: 'butt' | 'round' | 'square';
+  lineJoin: 'miter' | 'round' | 'bevel';
   fontSize: number;
   fontWeight: string;
   fontStyle: string;
@@ -36,6 +37,7 @@ const DEFAULT_STYLE: DrawStyle = {
   fillOpacity: 1,
   strokeOpacity: 1,
   lineCap: 'butt',
+  lineJoin: 'round',
   fontSize: 10,
   fontWeight: 'normal',
   fontStyle: 'normal',
@@ -278,6 +280,9 @@ function mergeStyle(parent: DrawStyle, attrs: Record<string, string>): DrawStyle
   const cap = attrs['stroke-linecap'];
   const lineCap: DrawStyle['lineCap'] =
     cap === 'round' || cap === 'square' || cap === 'butt' ? cap : parent.lineCap;
+  const join = attrs['stroke-linejoin'];
+  const lineJoin: DrawStyle['lineJoin'] =
+    join === 'round' || join === 'bevel' || join === 'miter' ? join : parent.lineJoin;
 
   const anchor = attrs['text-anchor'];
   const textAnchor: DrawStyle['textAnchor'] =
@@ -297,6 +302,7 @@ function mergeStyle(parent: DrawStyle, attrs: Record<string, string>): DrawStyle
     fillOpacity: Number.isFinite(fillOpacity) ? fillOpacity : 1,
     strokeOpacity: Number.isFinite(strokeOpacity) ? strokeOpacity : 1,
     lineCap,
+    lineJoin,
     fontSize:
       attrs['font-size'] !== undefined
         ? parseFloat(attrs['font-size']) || parent.fontSize
@@ -445,6 +451,9 @@ function parseSvgPath(d: string): PathOp[] {
   let sx = 0;
   let sy = 0;
 
+  let lastCubicCp: [number, number] | null = null;
+  let lastQuadCp: [number, number] | null = null;
+
   const isCmd = (tok: string) => /^[a-zA-Z]$/.test(tok);
   const nextNum = () => {
     const val = parseFloat(tokens[idx++]);
@@ -458,6 +467,8 @@ function parseSvgPath(d: string): PathOp[] {
         ops.push({ op: 'Z' });
         cx = sx;
         cy = sy;
+        lastCubicCp = null;
+        lastQuadCp = null;
         continue;
       }
     } else if (cmd === 'M') {
@@ -472,6 +483,8 @@ function parseSvgPath(d: string): PathOp[] {
         cy = nextNum();
         sx = cx;
         sy = cy;
+        lastCubicCp = null;
+        lastQuadCp = null;
         ops.push({ op: 'M', x: cx, y: cy });
         break;
       }
@@ -480,38 +493,52 @@ function parseSvgPath(d: string): PathOp[] {
         cy += nextNum();
         sx = cx;
         sy = cy;
+        lastCubicCp = null;
+        lastQuadCp = null;
         ops.push({ op: 'M', x: cx, y: cy });
         break;
       }
       case 'L': {
         cx = nextNum();
         cy = nextNum();
+        lastCubicCp = null;
+        lastQuadCp = null;
         ops.push({ op: 'L', x: cx, y: cy });
         break;
       }
       case 'l': {
         cx += nextNum();
         cy += nextNum();
+        lastCubicCp = null;
+        lastQuadCp = null;
         ops.push({ op: 'L', x: cx, y: cy });
         break;
       }
       case 'H': {
         cx = nextNum();
+        lastCubicCp = null;
+        lastQuadCp = null;
         ops.push({ op: 'L', x: cx, y: cy });
         break;
       }
       case 'h': {
         cx += nextNum();
+        lastCubicCp = null;
+        lastQuadCp = null;
         ops.push({ op: 'L', x: cx, y: cy });
         break;
       }
       case 'V': {
         cy = nextNum();
+        lastCubicCp = null;
+        lastQuadCp = null;
         ops.push({ op: 'L', x: cx, y: cy });
         break;
       }
       case 'v': {
         cy += nextNum();
+        lastCubicCp = null;
+        lastQuadCp = null;
         ops.push({ op: 'L', x: cx, y: cy });
         break;
       }
@@ -522,6 +549,8 @@ function parseSvgPath(d: string): PathOp[] {
         const y2 = nextNum();
         cx = nextNum();
         cy = nextNum();
+        lastCubicCp = [x2, y2];
+        lastQuadCp = null;
         ops.push({ op: 'C', x1, y1, x2, y2, x: cx, y: cy });
         break;
       }
@@ -532,6 +561,25 @@ function parseSvgPath(d: string): PathOp[] {
         const y2 = cy + nextNum();
         cx += nextNum();
         cy += nextNum();
+        lastCubicCp = [x2, y2];
+        lastQuadCp = null;
+        ops.push({ op: 'C', x1, y1, x2, y2, x: cx, y: cy });
+        break;
+      }
+      // V1.11.9-16: Curvas cúbicas suaves S/s para exportación vectorial SVG completa
+      case 'S':
+      case 's': {
+        const rel = cmd === 's';
+        const x1 = lastCubicCp ? 2 * cx - lastCubicCp[0] : cx;
+        const y1 = lastCubicCp ? 2 * cy - lastCubicCp[1] : cy;
+        const x2 = (rel ? cx : 0) + nextNum();
+        const y2 = (rel ? cy : 0) + nextNum();
+        const nx = (rel ? cx : 0) + nextNum();
+        const ny = (rel ? cy : 0) + nextNum();
+        cx = nx;
+        cy = ny;
+        lastCubicCp = [x2, y2];
+        lastQuadCp = null;
         ops.push({ op: 'C', x1, y1, x2, y2, x: cx, y: cy });
         break;
       }
@@ -540,6 +588,8 @@ function parseSvgPath(d: string): PathOp[] {
         const qy = nextNum();
         const nx = nextNum();
         const ny = nextNum();
+        lastQuadCp = [qx, qy];
+        lastCubicCp = null;
         ops.push({
           op: 'C',
           x1: cx + (2 / 3) * (qx - cx),
@@ -558,6 +608,31 @@ function parseSvgPath(d: string): PathOp[] {
         const qy = cy + nextNum();
         const nx = cx + nextNum();
         const ny = cy + nextNum();
+        lastQuadCp = [qx, qy];
+        lastCubicCp = null;
+        ops.push({
+          op: 'C',
+          x1: cx + (2 / 3) * (qx - cx),
+          y1: cy + (2 / 3) * (qy - cy),
+          x2: nx + (2 / 3) * (qx - nx),
+          y2: ny + (2 / 3) * (qy - ny),
+          x: nx,
+          y: ny,
+        });
+        cx = nx;
+        cy = ny;
+        break;
+      }
+      // V1.11.9-16: Curvas cuadráticas suaves T/t
+      case 'T':
+      case 't': {
+        const rel = cmd === 't';
+        const qx: number = lastQuadCp ? 2 * cx - lastQuadCp[0] : cx;
+        const qy: number = lastQuadCp ? 2 * cy - lastQuadCp[1] : cy;
+        const nx = (rel ? cx : 0) + nextNum();
+        const ny = (rel ? cy : 0) + nextNum();
+        lastQuadCp = [qx, qy];
+        lastCubicCp = null;
         ops.push({
           op: 'C',
           x1: cx + (2 / 3) * (qx - cx),
@@ -586,6 +661,8 @@ function parseSvgPath(d: string): PathOp[] {
         }
         cx = nx;
         cy = ny;
+        lastCubicCp = null;
+        lastQuadCp = null;
         break;
       }
       default: {
@@ -612,6 +689,7 @@ function applyPaintStyle(
     doc.setDrawColor(...strokeCol.rgb);
     doc.setLineWidth(Math.max(0.12, style.strokeWidth * scaleAvg));
     doc.setLineCap(style.lineCap);
+    doc.setLineJoin(style.lineJoin);
     if (style.dashArray && style.dashArray.length > 0) {
       doc.setLineDashPattern(
         style.dashArray.map((n) => Math.max(0.2, n * scaleAvg)),
@@ -812,6 +890,9 @@ function renderNode(
 
     const fontPt = Math.max(4.5, style.fontSize * mScale * 2.83465);
     const isMono = /mono|courier|consolas/i.test(style.fontFamily);
+    const isSerif =
+      !isMono &&
+      /\b(?:times|georgia|serif)\b/i.test(style.fontFamily.replace(/sans-serif/gi, ''));
     const isBold = style.fontWeight === 'bold' || Number(style.fontWeight) >= 600;
     const isItalic = style.fontStyle === 'italic';
     const fontStyle =
@@ -823,7 +904,7 @@ function renderNode(
         ? 'italic'
         : 'normal';
 
-    doc.setFont(isMono ? 'courier' : 'helvetica', fontStyle);
+    doc.setFont(isMono ? 'courier' : isSerif ? 'times' : 'helvetica', fontStyle);
     doc.setFontSize(fontPt);
     doc.setTextColor(...fillCol.rgb);
 
@@ -839,7 +920,12 @@ function renderNode(
         ? (style.fontSize * mScale) * 0.34
         : 0;
 
-    doc.text(content, px, py + yOffset, { align });
+    const rotDeg = -(Math.atan2(matrix[1], matrix[0]) * 180) / Math.PI;
+    if (Math.abs(rotDeg) > 0.25) {
+      doc.text(content, px, py + yOffset, { align, angle: rotDeg });
+    } else {
+      doc.text(content, px, py + yOffset, { align });
+    }
   }
 }
 

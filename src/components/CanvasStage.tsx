@@ -122,13 +122,24 @@ import {
   getDimensionOffsetHandleCursor,
   getDimensionOffsetHandleWorld,
   resolveLinearAxisMode,
+  withDimensionTextOffsetX,
 } from '../utils/cad/cadDimensions';
+import {
+  getDefaultCapsForLineKind,
+  renderEndpointCapSvg,
+  resolveLineEndpointCaps,
+  resolveLineStrokeDash,
+  syncLineKindAndStrokeStyle,
+  trimPolylineEndpointsForCaps,
+  trimSegmentEndpointsForCaps,
+} from '../utils/lineCaps';
 import { DimensionSvgContent } from '../utils/cad/cadDimensionsSvg';
 import { expandSelectionToGroups, getTopLevelGroupId } from '../utils/cad/cadGroups';
 import {
   findTopTightHitObjectAtPoint,
   getCachedDimensionMetrics,
   getObjectTightCachedBounds,
+  isPointOnObjectTightHitbox,
 } from '../utils/cad/cadHitTest';
 import {
   getObjectsWorldBoundingBox,
@@ -325,6 +336,7 @@ interface InteractionState {
     | 'drag-vertex'
     | 'drag-line-point'
     | 'drag-dimension-offset'
+    | 'drag-dimension-text'
     | 'draw-cut';
   startClient: Point2D;
   startWorld: Point2D;
@@ -611,9 +623,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
   }, []);
 
+  // V1.11.9-17 / V1.11.9-fix: Ref estable para evitar que re-renders de App cambien la identidad de forceResetInteraction y aborten arrastres activos
+  const onResolvedCursorChangeRef = useRef(onResolvedCursorChange);
+  onResolvedCursorChangeRef.current = onResolvedCursorChange;
+
   const updateLiveCadCursor = (resolved: CadResolvedCursor | null) => {
     setLiveCadCursor(resolved);
-    onResolvedCursorChange?.(resolved);
+    onResolvedCursorChangeRef.current?.(resolved);
   };
 
   const clearAcquireDwellTimer = () => {
@@ -623,6 +639,49 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
     acquireCandidateRef.current = null;
   };
+
+  // V1.11.9-17: Referencia reactiva al modo actual y reinicio centralizado ante cualquier pérdida de puntero, foco o cancelación
+  const interactionModeRef = useRef<InteractionState['mode']>('none');
+  interactionModeRef.current = interaction.mode;
+
+  const forceResetInteraction = useCallback(() => {
+    try {
+      if (rafMoveRef.current !== null) {
+        cancelAnimationFrame(rafMoveRef.current);
+        rafMoveRef.current = null;
+      }
+      pendingPointerMoveRef.current = null;
+      pendingPenSamplesRef.current = [];
+      clearAcquireDwellTimer();
+      clearDragAlignmentGuides();
+      snapHysteresisRef.current = {};
+      preTransformSnapshotRef.current = null;
+      hasMovedRef.current = false;
+      eraserLastWorldRef.current = null;
+      if (draggingIdsRef.current) {
+        draggingIdsRef.current = null;
+        setDraggingIdSet(null);
+      }
+      clearTrackingSessionState(trackingStateRef.current);
+      setLiveCadCursor((prev) => {
+        if (prev !== null) onResolvedCursorChangeRef.current?.(null);
+        return null;
+      });
+      setAreaDrag(null);
+      setInteraction((prev) =>
+        prev.mode === 'none'
+          ? prev
+          : {
+              mode: 'none',
+              startClient: { x: 0, y: 0 },
+              startWorld: { x: 0, y: 0 },
+              startViewport: liveViewportRef.current,
+            }
+      );
+    } catch {
+      // fallback silencioso
+    }
+  }, [clearDragAlignmentGuides]);
 
   // Geometría y ajustes normalizados de hoja fija y marco (protegido contra datos incompletos)
   const fixedPage = isFixedSizeBoard(board)
@@ -689,36 +748,50 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
   }, [activeTool]);
 
-  // Limpia cualquier previsualización residual, guía temporal, rastreo o histéresis al cambiar de herramienta o modo
+  // Limpia cualquier previsualización residual, guía temporal, rastreo, histéresis o interacción activa al cambiar herramienta/modal/foco
   useEffect(() => {
-    if (rafMoveRef.current !== null) {
-      cancelAnimationFrame(rafMoveRef.current);
-      rafMoveRef.current = null;
-    }
-    clearAcquireDwellTimer();
-    pendingPointerMoveRef.current = null;
-    pendingPenSamplesRef.current = [];
-    snapHysteresisRef.current = {};
-    clearDragAlignmentGuides();
-    clearTrackingSessionState(trackingStateRef.current);
-    updateLiveCadCursor(null);
-    setInteraction((prev) =>
-      prev.mode === 'draw-shape' || prev.mode === 'draw-line' || prev.mode === 'draw-text'
-        ? {
-            mode: 'none',
-            startClient: { x: 0, y: 0 },
-            startWorld: { x: 0, y: 0 },
-            startViewport: prev.startViewport,
-          }
-        : prev
-    );
+    forceResetInteraction();
   }, [
+    forceResetInteraction,
     activeTool,
     toolOptions.shapeKind,
     cadSession.activeCommand,
     cadConfig.trackingEnabled,
     cadConfig.trackingMode,
   ]);
+
+  // V1.11.9-17: Limpia interacciones activas al abrir modales, perder foco de ventana, ocultarse la pestaña o pulsar Escape
+  useEffect(() => {
+    if (hasOpenModal) {
+      forceResetInteraction();
+    }
+  }, [hasOpenModal, forceResetInteraction]);
+
+  useEffect(() => {
+    const onBlur = () => {
+      if (interactionModeRef.current !== 'none') {
+        forceResetInteraction();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden && interactionModeRef.current !== 'none') {
+        forceResetInteraction();
+      }
+    };
+    const onWindowEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && interactionModeRef.current !== 'none') {
+        forceResetInteraction();
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('keydown', onWindowEscape, true);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('keydown', onWindowEscape, true);
+    };
+  }, [forceResetInteraction]);
 
   // Cierra menú contextual de elemento si cambia selección, herramienta, modo de edición o interacción
   useEffect(() => {
@@ -1344,6 +1417,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     setElementMenuAnchor(null);
+    // V1.11.9-17: Limpieza defensiva si quedó una interacción huérfana previa sin soltar
+    if (interactionModeRef.current !== 'none') {
+      forceResetInteraction();
+    }
 
     if (areaExportMode) {
       if (e.button !== 0) return;
@@ -2539,6 +2616,30 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
+    // V1.11.9-14: Arrastra horizontalmente la etiqueta de cota sin mover líneas ni provocar re-renders fuera del rAF
+    if (
+      interaction.mode === 'drag-dimension-text' &&
+      interaction.targetId &&
+      interaction.initialDimension
+    ) {
+      hasMovedRef.current = true;
+      const initDim = interaction.initialDimension;
+      const deltaWorldX = world.x - interaction.startWorld.x;
+      let rawNextOffsetX = (initDim.textOffsetX ?? 0) + deltaWorldX;
+      if (pending.shiftKey) {
+        rawNextOffsetX = Math.round(rawNextOffsetX / 10) * 10;
+      }
+      onUpdateObjects(
+        [interaction.targetId],
+        (obj) => {
+          if (obj.type !== 'dimension') return obj;
+          return withDimensionTextOffsetX(initDim, rawNextOffsetX, cadConfig);
+        },
+        false
+      );
+      return;
+    }
+
     if (interaction.mode === 'rotate' && interaction.targetId && interaction.initialObjects) {
       const init = interaction.initialObjects[interaction.targetId];
       if (!init) return;
@@ -2926,20 +3027,34 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         });
         return;
       }
+      // V1.11.9-20: Envolvente centrada simétricamente para líneas verticales/horizontales delgadas
       const minX = Math.min(p1.x, p2.x);
       const minY = Math.min(p1.y, p2.y);
-      const width = Math.max(16, Math.abs(p2.x - p1.x));
-      const height = Math.max(16, Math.abs(p2.y - p1.y));
-      const startPt = { x: p1.x - minX, y: p1.y - minY };
-      const endPt = { x: p2.x - minX, y: p2.y - minY };
+      const maxX = Math.max(p1.x, p2.x);
+      const maxY = Math.max(p1.y, p2.y);
+      const rawW = maxX - minX;
+      const rawH = maxY - minY;
+      const minExtent = Math.max(4, toolOptions.shapeStrokeWidth || 2);
+      const width = Math.max(minExtent, rawW);
+      const height = Math.max(minExtent, rawH);
+      const x = minX - (width - rawW) / 2;
+      const y = minY - (height - rawH) / 2;
+      const startPt = { x: p1.x - x, y: p1.y - y };
+      const endPt = { x: p2.x - x, y: p2.y - y };
 
+      const syncedLine = syncLineKindAndStrokeStyle(
+        toolOptions.lineKind,
+        toolOptions.shapeStrokeStyle,
+        {}
+      );
+      const defCaps = getDefaultCapsForLineKind(syncedLine.lineKind);
       const lineObj: LineObject = {
         id: uid('line'),
         type: 'line',
-        lineKind: toolOptions.lineKind,
+        lineKind: syncedLine.lineKind,
         layerId: board.activeLayerId,
-        x: minX,
-        y: minY,
+        x,
+        y,
         width,
         height,
         rotation: 0,
@@ -2949,13 +3064,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         startPoint: startPt,
         endPoint: endPt,
         controlPoint:
-          toolOptions.lineKind === 'connector'
+          syncedLine.lineKind === 'connector'
             ? { x: (startPt.x + endPt.x) / 2, y: Math.min(startPt.y, endPt.y) - 40 }
             : undefined,
         strokeColor: toolOptions.shapeStrokeColor,
         strokeWidth: toolOptions.shapeStrokeWidth,
-        strokeStyle:
-          toolOptions.lineKind === 'dashed-line' ? 'dashed' : toolOptions.shapeStrokeStyle,
+        strokeStyle: syncedLine.strokeStyle,
+        // V1.11.9-11: Puntas inicial y final configuradas antes de insertar
+        startCap: toolOptions.lineStartCap ?? defCaps.startCap,
+        endCap: toolOptions.lineEndCap ?? defCaps.endCap,
       };
       onAddObject(lineObj);
       onSelectIds([lineObj.id]);
@@ -2963,9 +3080,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     if (interaction.mode === 'marquee') {
-      const curW =
-        interaction.currentWorld ??
-        (pendingBeforeUp ? screenToWorld(pendingBeforeUp.clientX, pendingBeforeUp.clientY) : null);
+      // V1.11.9-fix: Usar punto final real o muestra pendiente para no perder selecciones rápidas antes del rAF
+      const curW = pendingBeforeUp
+        ? screenToWorld(pendingBeforeUp.clientX, pendingBeforeUp.clientY)
+        : screenToWorld(e.clientX, e.clientY);
       if (curW) {
         const x1 = Math.min(interaction.startWorld.x, curW.x);
         const y1 = Math.min(interaction.startWorld.y, curW.y);
@@ -3140,7 +3258,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         (interaction.mode === 'group-rotate' && hasMovedRef.current) ||
         (interaction.mode === 'drag-vertex' && hasMovedRef.current) ||
         (interaction.mode === 'drag-line-point' && hasMovedRef.current) ||
-        (interaction.mode === 'drag-dimension-offset' && hasMovedRef.current)) &&
+        (interaction.mode === 'drag-dimension-offset' && hasMovedRef.current) ||
+        (interaction.mode === 'drag-dimension-text' && hasMovedRef.current)) &&
       (interaction.initialObjects || interaction.groupFullObjects)
     ) {
       const ids = interaction.initialObjects
@@ -3179,7 +3298,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     } else {
       setLiveCadCursor((prev) => {
         const next = prev ? { ...prev, guide: null } : null;
-        onResolvedCursorChange?.(next);
+        onResolvedCursorChangeRef.current?.(next);
         return next;
       });
     }
@@ -3221,15 +3340,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
-    // V1.11.8-10 / V1.11.8-6 / V1.11.8-13: Hitbox ajustado al contorno visible; clics en zonas vacías traspasan al objeto subyacente o lienzo
+    // V1.11.9-4: Verifica hitbox geométrico y límites DOM reales de texto/ecuación (+3 px pantalla) para traspasar zonas vacías
     let targetObj = obj;
     if (!forceDragEvenIfEditing && (e.button === 0 || e.button === 2)) {
-      const tightHit = findTopTightHitObjectAtPoint(
+      const tightHit = findTopTightHitDomAware(
+        e.clientX,
+        e.clientY,
         world,
-        visibleObjects,
-        board.viewport.zoom,
-        cadConfig,
-        { includeRefBg: e.shiftKey }
+        e.shiftKey
       );
       if (!tightHit) {
         return;
@@ -3816,6 +3934,40 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     });
   };
 
+  // V1.11.9-14: Inicia arrastre horizontal del texto de cota (1 solo paso en historial al soltar)
+  const handleDimensionTextDown = (e: React.PointerEvent, obj: DimensionObject) => {
+    if (e.button !== 0 || isObjLocked(obj)) return;
+    e.stopPropagation();
+    preTransformSnapshotRef.current = captureBoardHistorySnapshot(
+      board.objects,
+      board.groups ?? []
+    ).objects;
+    hasMovedRef.current = false;
+    const world = screenToWorld(e.clientX, e.clientY);
+    try {
+      stageRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    setInteraction({
+      mode: 'drag-dimension-text',
+      targetId: obj.id,
+      initialDimension: { ...obj },
+      startClient: { x: e.clientX, y: e.clientY },
+      startWorld: world,
+      startViewport: board.viewport,
+      initialObjects: {
+        [obj.id]: {
+          x: obj.x,
+          y: obj.y,
+          width: obj.width,
+          height: obj.height,
+          rotation: obj.rotation,
+        },
+      },
+    });
+  };
+
   const renderShapeSvg = (obj: ShapeObject) => {
     const w = Math.max(10, obj.width);
     const h = Math.max(10, obj.height);
@@ -3835,29 +3987,24 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           customVertices: obj.customVertices,
           flipX: obj.flipX,
           flipY: obj.flipY,
+          // V1.11.9-11: Puntas inicial y final en polilíneas abiertas
+          startCap: obj.startCap,
+          endCap: obj.endCap,
         })}
       </svg>
     );
   };
 
   const renderLineSvg = (obj: LineObject) => {
-    const w = Math.max(10, obj.width);
-    const h = Math.max(10, obj.height);
+    // V1.11.9-20: Conserva viewBox proporcional cuando width/height reales son menores a 10
+    const w = Math.max(1, obj.width);
+    const h = Math.max(1, obj.height);
     const { startPoint: s, endPoint: end } = obj;
     const strokeCol = resolveDisplayStrokeColor(obj.strokeColor);
-    const baseDash =
-      obj.strokeStyle === 'dashed' ? '8 5' : obj.strokeStyle === 'dotted' ? '2 5' : undefined;
-    const dash = obj.lineKind === 'dashed-line' ? baseDash || '8 5' : baseDash;
-    const headLen = Math.max(9, obj.strokeWidth * 3.2);
-
-    const renderArrowHead = (from: Point2D, to: Point2D) => {
-      const ang = Math.atan2(to.y - from.y, to.x - from.x);
-      const p1x = to.x - headLen * Math.cos(ang - Math.PI / 6);
-      const p1y = to.y - headLen * Math.sin(ang - Math.PI / 6);
-      const p2x = to.x - headLen * Math.cos(ang + Math.PI / 6);
-      const p2y = to.y - headLen * Math.sin(ang + Math.PI / 6);
-      return <polygon points={`${to.x},${to.y} ${p1x},${p1y} ${p2x},${p2y}`} fill={strokeCol} />;
-    };
+    // V1.11.9-10: Respeta el estilo sólido aunque el tipo previo fuera discontinua
+    const dash = resolveLineStrokeDash(obj.strokeStyle, obj.lineKind);
+    // V1.11.9-11: Resuelve puntas configurables en ambos extremos
+    const { startCap, endCap } = resolveLineEndpointCaps(obj);
 
     const renderSegmentTick = (at: Point2D, other: Point2D) => {
       const ang = Math.atan2(other.y - at.y, other.x - at.x) + Math.PI / 2;
@@ -3881,62 +4028,159 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`} className="overflow-visible block">
         {obj.lineKind === 'connector' ? (
           <>
-            <path
-              d={`M ${s.x} ${s.y} Q ${ctrl.x} ${ctrl.y} ${end.x} ${end.y}`}
-              fill="none"
-              stroke={strokeCol}
-              strokeWidth={obj.strokeWidth}
-              strokeDasharray={dash}
-              strokeLinecap="round"
-            />
-            {renderArrowHead(ctrl, end)}
+            {(() => {
+              const [ts] = trimSegmentEndpointsForCaps(
+                s,
+                ctrl,
+                startCap,
+                'none',
+                obj.strokeWidth
+              );
+              const [, tend] = trimSegmentEndpointsForCaps(
+                ctrl,
+                end,
+                'none',
+                endCap,
+                obj.strokeWidth
+              );
+              return (
+                <path
+                  d={`M ${ts.x} ${ts.y} Q ${ctrl.x} ${ctrl.y} ${tend.x} ${tend.y}`}
+                  fill="none"
+                  stroke={strokeCol}
+                  strokeWidth={obj.strokeWidth}
+                  strokeDasharray={dash}
+                  strokeLinecap="round"
+                />
+              );
+            })()}
+            {renderEndpointCapSvg(startCap, ctrl, s, strokeCol, obj.strokeWidth, 'conn-s')}
+            {renderEndpointCapSvg(endCap, ctrl, end, strokeCol, obj.strokeWidth, 'conn-e')}
           </>
         ) : obj.lineKind === 'orthogonal' ? (
           <>
-            <polyline
-              points={`${s.x},${s.y} ${midX},${s.y} ${midX},${end.y} ${end.x},${end.y}`}
-              fill="none"
-              stroke={strokeCol}
-              strokeWidth={obj.strokeWidth}
-              strokeDasharray={dash}
-              strokeLinejoin="round"
-              strokeLinecap="round"
-            />
-            {renderArrowHead({ x: midX, y: end.y }, end)}
+            {(() => {
+              const orthoPts: Point2D[] = [
+                s,
+                { x: midX, y: s.y },
+                { x: midX, y: end.y },
+                end,
+              ];
+              const trimmedOrtho = trimPolylineEndpointsForCaps(
+                orthoPts,
+                startCap,
+                endCap,
+                obj.strokeWidth
+              );
+              const startDirTarget =
+                orthoPts.find((p, i) => i > 0 && Math.hypot(p.x - s.x, p.y - s.y) > 1e-4) ||
+                end;
+              const endDirSource =
+                [...orthoPts]
+                  .reverse()
+                  .find((p, i) => i > 0 && Math.hypot(p.x - end.x, p.y - end.y) > 1e-4) || s;
+              return (
+                <>
+                  <polyline
+                    points={trimmedOrtho.map((p) => `${p.x},${p.y}`).join(' ')}
+                    fill="none"
+                    stroke={strokeCol}
+                    strokeWidth={obj.strokeWidth}
+                    strokeDasharray={dash}
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                  />
+                  {renderEndpointCapSvg(
+                    startCap,
+                    startDirTarget,
+                    s,
+                    strokeCol,
+                    obj.strokeWidth,
+                    'ortho-s'
+                  )}
+                  {renderEndpointCapSvg(
+                    endCap,
+                    endDirSource,
+                    end,
+                    strokeCol,
+                    obj.strokeWidth,
+                    'ortho-e'
+                  )}
+                </>
+              );
+            })()}
           </>
         ) : (
           <>
-            {obj.lineKind === 'vector' && (
-              <circle
-                cx={s.x}
-                cy={s.y}
-                r={Math.max(3.5, obj.strokeWidth * 1.4)}
-                fill={strokeCol}
-              />
-            )}
-            <line
-              x1={s.x}
-              y1={s.y}
-              x2={end.x}
-              y2={end.y}
-              stroke={strokeCol}
-              strokeWidth={obj.strokeWidth}
-              strokeDasharray={dash}
-              strokeLinecap="round"
-            />
-            {(obj.lineKind === 'arrow' ||
-              obj.lineKind === 'double-arrow' ||
-              obj.lineKind === 'vector') &&
-              renderArrowHead(s, end)}
-            {obj.lineKind === 'double-arrow' && renderArrowHead(end, s)}
+            {(() => {
+              const [ts, tend] = trimSegmentEndpointsForCaps(
+                s,
+                end,
+                startCap,
+                endCap,
+                obj.strokeWidth
+              );
+              return (
+                <line
+                  x1={ts.x}
+                  y1={ts.y}
+                  x2={tend.x}
+                  y2={tend.y}
+                  stroke={strokeCol}
+                  strokeWidth={obj.strokeWidth}
+                  strokeDasharray={dash}
+                  strokeLinecap="round"
+                />
+              );
+            })()}
+            {renderEndpointCapSvg(startCap, end, s, strokeCol, obj.strokeWidth, 'line-s')}
+            {renderEndpointCapSvg(endCap, s, end, strokeCol, obj.strokeWidth, 'line-e')}
             {obj.lineKind === 'segment' && (
               <>
-                {renderSegmentTick(s, end)}
-                {renderSegmentTick(end, s)}
+                {startCap === 'none' && renderSegmentTick(s, end)}
+                {endCap === 'none' && renderSegmentTick(end, s)}
               </>
             )}
           </>
         )}
+      </svg>
+    );
+  };
+
+  // V1.11.9-11: Previsualización elástica con puntas elegidas y estilo activo sin estado adicional
+  const renderLiveDrawLinePreview = (p1: Point2D, p2: Point2D) => {
+    const synced = syncLineKindAndStrokeStyle(
+      toolOptions.lineKind,
+      toolOptions.shapeStrokeStyle,
+      {}
+    );
+    const defCaps = getDefaultCapsForLineKind(synced.lineKind);
+    const startCap = toolOptions.lineStartCap ?? defCaps.startCap;
+    const endCap = toolOptions.lineEndCap ?? defCaps.endCap;
+    const strokeCol = resolveDisplayStrokeColor(toolOptions.shapeStrokeColor);
+    const sw = toolOptions.shapeStrokeWidth;
+    const dash = resolveLineStrokeDash(synced.strokeStyle, synced.lineKind);
+    const [tp1, tp2] = trimSegmentEndpointsForCaps(p1, p2, startCap, endCap, sw);
+    return (
+      <svg
+        data-export-ignore="true"
+        shapeRendering="geometricPrecision"
+        className="overflow-visible pointer-events-none absolute top-0 left-0 z-30"
+        width={1}
+        height={1}
+      >
+        <line
+          x1={tp1.x}
+          y1={tp1.y}
+          x2={tp2.x}
+          y2={tp2.y}
+          stroke={strokeCol}
+          strokeWidth={sw}
+          strokeDasharray={dash}
+          strokeLinecap="round"
+        />
+        {renderEndpointCapSvg(startCap, p2, p1, strokeCol, sw, 'pv-line-s')}
+        {renderEndpointCapSvg(endCap, p1, p2, strokeCol, sw, 'pv-line-e')}
       </svg>
     );
   };
@@ -3966,6 +4210,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             strokeColor={resolveDisplayStrokeColor(obj.strokeColor)}
             textColor={resolveDisplayStrokeColor(obj.textColor)}
             fontSize={obj.fontSize}
+            fontFamily={obj.fontFamily}
             originX={obj.x}
             originY={obj.y}
             hideLabel={isEditing}
@@ -4010,6 +4255,81 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     onUpdateObjects([objectId], (o) => repairCorruptedTextObject(o as TextObject), true);
   };
 
+  // V1.11.9-4: Descarta clics en áreas transparentes sin contenido visual de texto o ecuación (~3 px de margen en pantalla)
+  const isClientPointInsideDomContent = (
+    obj: CanvasObject,
+    clientX: number,
+    clientY: number
+  ): boolean => {
+    try {
+      if (obj.type !== 'equation' && obj.type !== 'text') return true;
+      if (obj.backgroundColor && obj.backgroundColor !== 'transparent') return true;
+      const host = stageRef.current?.querySelector(
+        `[data-canvas-obj-id="${obj.id}"]`
+      ) as HTMLElement | null;
+      if (!host) return true;
+      const margin = 3;
+      const hitRect = (r: DOMRect) =>
+        r.width > 0.5 &&
+        r.height > 0.5 &&
+        clientX >= r.left - margin &&
+        clientX <= r.right + margin &&
+        clientY >= r.top - margin &&
+        clientY <= r.bottom + margin;
+
+      if (obj.type === 'equation') {
+        const tightEl =
+          (host.querySelector('.katex-html') as HTMLElement | null) ||
+          (host.querySelector('[data-tight-content="eq"]') as HTMLElement | null);
+        if (!tightEl) return true;
+        return hitRect(tightEl.getBoundingClientRect());
+      }
+
+      const contentSpans = Array.from(
+        host.querySelectorAll<HTMLElement>('[data-rt-r], [data-rt-math="1"]')
+      );
+      let checkedNonEmpty = false;
+      for (const sp of contentSpans) {
+        if ((sp.textContent || '').length === 0 && !sp.hasAttribute('data-rt-math')) {
+          continue;
+        }
+        checkedNonEmpty = true;
+        if (hitRect(sp.getBoundingClientRect())) return true;
+      }
+      if (!checkedNonEmpty) {
+        const fallbackEl = host.querySelector('[data-rt-content-measure="true"]') as HTMLElement | null;
+        return fallbackEl ? hitRect(fallbackEl.getBoundingClientRect()) : true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  };
+
+  const findTopTightHitDomAware = (
+    clientX: number,
+    clientY: number,
+    world: Point2D,
+    includeRefBg: boolean
+  ): CanvasObject | null => {
+    const excludeIds = new Set<string>();
+    for (let guard = 0; guard < 12; guard++) {
+      const hit = findTopTightHitObjectAtPoint(
+        world,
+        visibleObjects,
+        board.viewport.zoom,
+        cadConfig,
+        { includeRefBg, excludeIds }
+      );
+      if (!hit) return null;
+      if (isClientPointInsideDomContent(hit, clientX, clientY)) {
+        return hit;
+      }
+      excludeIds.add(hit.id);
+    }
+    return null;
+  };
+
   // OPT: 2.6 — Manejadores estables para preservar memoización React.memo de cada elemento en StaticObjectsLayer
   const handleObjectDoubleClick = (
     e: React.MouseEvent,
@@ -4018,13 +4338,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   ) => {
     if (cadSession.activeCommand || cadSession.pickingOrigin || arrayPickMode) return;
     const world = screenToWorld(e.clientX, e.clientY);
-    const tightHit = findTopTightHitObjectAtPoint(
-      world,
-      visibleObjects,
-      board.viewport.zoom,
-      cadConfig,
-      { includeRefBg: false }
-    );
+    const tightHit = findTopTightHitDomAware(e.clientX, e.clientY, world, false);
     if (!tightHit) return;
     const targetObj = tightHit;
     const targetLocked = targetObj.id === obj.id ? locked : isObjLocked(targetObj);
@@ -4050,8 +4364,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
   };
 
-  // V1.11.8-17: Helper unificado para abrir el menú contextual sobre cualquier elemento seleccionado
-  // o dentro del recuadro azul de selección múltiple (agrupada o sin agrupar), sin perder la selección.
+  // V1.11.8-17 / V1.11.9-4: Abre menú contextual solo si el clic derecho toca un elemento seleccionado (los interiores vacíos traspasan)
   const tryOpenSelectionContextMenu = (
     e: React.MouseEvent,
     candidateObj?: CanvasObject
@@ -4075,34 +4388,23 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return false;
     }
 
-    const tightHit = findTopTightHitObjectAtPoint(
+    const tightHit = findTopTightHitDomAware(
+      e.clientX,
+      e.clientY,
       world,
-      visibleObjects,
-      board.viewport.zoom,
-      cadConfig,
-      { includeRefBg: e.shiftKey }
+      e.shiftKey
     );
 
     const hitsSelectedObject = Boolean(
-      (tightHit && selectedIdSet.has(tightHit.id)) ||
-        (candidateObj && selectedIdSet.has(candidateObj.id))
+      tightHit
+        ? selectedIdSet.has(tightHit.id)
+        : candidateObj &&
+            selectedIdSet.has(candidateObj.id) &&
+            isClientPointInsideDomContent(candidateObj, e.clientX, e.clientY) &&
+            isPointOnObjectTightHitbox(world, candidateObj, board.viewport.zoom, cadConfig)
     );
 
-    let hitsMultiSelectionBox = false;
-    if (!hitsSelectedObject && selectedIdSet.size >= 2) {
-      const selObjs = visibleObjects.filter((o) => selectedIdSet.has(o.id));
-      const multiBox = selObjs.length >= 2 ? getObjectsWorldBoundingBox(selObjs) : null;
-      if (multiBox) {
-        const padWorld = 6 / Math.max(0.1, board.viewport.zoom);
-        hitsMultiSelectionBox =
-          world.x >= multiBox.x - padWorld &&
-          world.x <= multiBox.x + multiBox.width + padWorld &&
-          world.y >= multiBox.y - padWorld &&
-          world.y <= multiBox.y + multiBox.height + padWorld;
-      }
-    }
-
-    if (!hitsSelectedObject && !hitsMultiSelectionBox) {
+    if (!hitsSelectedObject) {
       return false;
     }
 
@@ -4206,6 +4508,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         {isEditingThis ? (
           <RichTextEditor
             ref={activeRichTextEditorRef}
+            showToolbar={false}
             paragraphs={paragraphs}
             defaults={defaults}
             defaultAlign={safeAlign}
@@ -4577,7 +4880,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       onPointerDown={handleStagePointerDown}
       onPointerMove={handleStagePointerMove}
       onPointerUp={handleStagePointerUp}
-      onPointerCancel={handleStagePointerUp}
+      onPointerCancel={forceResetInteraction}
+      onLostPointerCapture={forceResetInteraction}
       onContextMenu={(e) => {
         if (tryOpenSelectionContextMenu(e)) {
           return;
@@ -4622,7 +4926,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         cursor: stageCursorCss,
         backgroundColor: fixedPage ? boardTheme.surroundingBg : boardTheme.boardBg,
       }}
-      className="relative flex-1 overflow-hidden select-none touch-none"
+      // V1.11.9-fix: min-w-0 min-h-0 asegura que el lienzo conserve sus dimensiones dentro del contenedor flex-col
+      className="relative flex-1 min-w-0 min-h-0 overflow-hidden select-none touch-none"
     >
       {/* Regla de impresión exacta 1:1 para hojas de tamaño fijo sin escalado ni recorte de margen */}
       {fixedPage && (
@@ -5185,11 +5490,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                       disablePointerEvents={
                         activeTool === 'pen' || activeTool === 'eraser' || activeTool === 'cut'
                       }
-                      editingTextId={editingTextId}
-                      editingEquationId={editingEquationId}
-                      editingDimensionId={editingDimensionId}
-                      editingTableId={editingTableId}
-                      editingTableCell={editingTableCell}
+                      editingTextId={exportOrPrintActive || printActive ? null : editingTextId}
+                      editingEquationId={exportOrPrintActive || printActive ? null : editingEquationId}
+                      editingDimensionId={exportOrPrintActive || printActive ? null : editingDimensionId}
+                      editingTableId={exportOrPrintActive || printActive ? null : editingTableId}
+                      editingTableCell={exportOrPrintActive || printActive ? null : editingTableCell}
                       equationCursor={equationCursor}
                       equationSelection={equationSelection}
                       dimOverrideDraft={dimOverrideDraft}
@@ -5281,26 +5586,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                   </svg>
                 );
               })()}
-            {interaction.mode === 'draw-line' && interaction.currentWorld && (
-              <svg
-                data-export-ignore="true"
-                shapeRendering="geometricPrecision"
-                className="overflow-visible pointer-events-none absolute top-0 left-0 z-30"
-                width={1}
-                height={1}
-              >
-                <line
-                  x1={interaction.startWorld.x}
-                  y1={interaction.startWorld.y}
-                  x2={interaction.currentWorld.x}
-                  y2={interaction.currentWorld.y}
-                  stroke={resolveDisplayStrokeColor(toolOptions.shapeStrokeColor)}
-                  strokeWidth={toolOptions.shapeStrokeWidth}
-                  strokeDasharray="6 4"
-                  strokeLinecap="round"
-                />
-              </svg>
-            )}
+            {interaction.mode === 'draw-line' &&
+              interaction.currentWorld &&
+              renderLiveDrawLinePreview(interaction.startWorld, interaction.currentWorld)}
           </>
         ) : (
         <div
@@ -5344,11 +5632,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           disablePointerEvents={
             activeTool === 'pen' || activeTool === 'eraser' || activeTool === 'cut'
           }
-          editingTextId={editingTextId}
-          editingEquationId={editingEquationId}
-          editingDimensionId={editingDimensionId}
-          editingTableId={editingTableId}
-          editingTableCell={editingTableCell}
+          editingTextId={exportOrPrintActive || printActive ? null : editingTextId}
+          editingEquationId={exportOrPrintActive || printActive ? null : editingEquationId}
+          editingDimensionId={exportOrPrintActive || printActive ? null : editingDimensionId}
+          editingTableId={exportOrPrintActive || printActive ? null : editingTableId}
+          editingTableCell={exportOrPrintActive || printActive ? null : editingTableCell}
           equationCursor={equationCursor}
           equationSelection={equationSelection}
           dimOverrideDraft={dimOverrideDraft}
@@ -5438,26 +5726,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             );
           })()}
 
-        {interaction.mode === 'draw-line' && interaction.currentWorld && (
-          <svg
-            data-export-ignore="true"
-            shapeRendering="geometricPrecision"
-            className="overflow-visible pointer-events-none absolute top-0 left-0 z-30"
-            width={1}
-            height={1}
-          >
-            <line
-              x1={interaction.startWorld.x}
-              y1={interaction.startWorld.y}
-              x2={interaction.currentWorld.x}
-              y2={interaction.currentWorld.y}
-              stroke={resolveDisplayStrokeColor(toolOptions.shapeStrokeColor)}
-              strokeWidth={toolOptions.shapeStrokeWidth}
-              strokeDasharray="6 4"
-              strokeLinecap="round"
-            />
-          </svg>
-        )}
+        {interaction.mode === 'draw-line' &&
+          interaction.currentWorld &&
+          renderLiveDrawLinePreview(interaction.startWorld, interaction.currentWorld)}
           </div>
         </div>
         )}
@@ -5536,6 +5807,35 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             localToWorld({ x: lx, y: ly }, obj)
           );
 
+          // V1.11.9-20: Caja local centrada alrededor del trazo para líneas (inclusive heredadas con ancho asimétrico)
+          let selLocalX = 0;
+          let selLocalY = 0;
+          let selLocalW = obj.width;
+          let selLocalH = obj.height;
+          if (obj.type === 'line') {
+            const sp = obj.startPoint;
+            const ep = obj.endPoint;
+            const linePad = Math.max(2, (obj.strokeWidth || 2) / 2);
+            const lPts = [sp, ep];
+            if (obj.lineKind === 'connector' && obj.controlPoint) {
+              lPts.push(obj.controlPoint);
+            }
+            let lMinX = Infinity;
+            let lMinY = Infinity;
+            let lMaxX = -Infinity;
+            let lMaxY = -Infinity;
+            for (const p of lPts) {
+              lMinX = Math.min(lMinX, p.x - linePad);
+              lMinY = Math.min(lMinY, p.y - linePad);
+              lMaxX = Math.max(lMaxX, p.x + linePad);
+              lMaxY = Math.max(lMaxY, p.y + linePad);
+            }
+            selLocalX = lMinX;
+            selLocalY = lMinY;
+            selLocalW = Math.max(4, lMaxX - lMinX);
+            selLocalH = Math.max(4, lMaxY - lMinY);
+          }
+
           return (
             <div
               key={`sel-${obj.id}`}
@@ -5554,8 +5854,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             >
               {showSelectionOutline && (
                 <div
-                  className="absolute inset-0 pointer-events-none"
+                  className="absolute pointer-events-none"
                   style={{
+                    left: selLocalX,
+                    top: selLocalY,
+                    width: selLocalW,
+                    height: selLocalH,
                     borderStyle:
                       selectedVisibleObjects.length > 1 || locked || obj.type === 'dimension'
                         ? 'dashed'
@@ -5572,10 +5876,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 >
                   {handlesEnabled && obj.type !== 'dimension' && (
                     <>
-                      {/* Manejador de rotación (tamaño constante 10 px con zona de clic de 16 px) */}
+                      {/* Manejador de rotación centrado respecto al contorno visible (tamaño constante 10 px con zona de clic de 16 px) */}
                       <div
                         style={{
-                          left: obj.width / 2,
+                          left: selLocalW / 2,
                           top: -22 * invZ,
                           width: `${1.5 * invZ}px`,
                           height: `${22 * invZ}px`,
@@ -5587,7 +5891,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                         onPointerDown={(e) => handleRotateHandleDown(e, obj)}
                         title="Rotar objeto (Shift: múltiplos de 15°)"
                         style={{
-                          left: obj.width / 2,
+                          left: selLocalW / 2,
                           top: -24 * invZ,
                           width: 16,
                           height: 16,
@@ -5823,32 +6127,72 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                   const liveOffsetInfo = isDraggingOffset
                     ? getDimensionLineOffset(obj, cadConfig)
                     : null;
+                  const labelX = dm.textPos.x - obj.x;
+                  const labelY = dm.textPos.y - obj.y;
+                  const awaySign = dm.textPos.y <= handlePt.y ? -1 : 1;
+                  const textHandleTop =
+                    labelY + awaySign * ((obj.fontSize || 12) * 0.62 + 12) * invZ;
+                  const isDraggingText =
+                    interaction.mode === 'drag-dimension-text' && interaction.targetId === obj.id;
+                  const liveTextOffsetX = Math.round((obj.textOffsetX ?? 0) * 10) / 10;
                   return (
-                    <div
-                      onPointerDown={(e) => handleDimensionOffsetDown(e, obj)}
-                      title="Arrastrar para desplazar línea de cota (Shift: incrementos de 10 px)"
-                      style={{
-                        left: handlePt.x - obj.x,
-                        top: handlePt.y - obj.y,
-                        width: 18,
-                        height: 18,
-                        cursor: cursorStyle,
-                        transform: `translate(-50%, -50%) scale(${invZ})`,
-                      }}
-                      className="pointer-events-auto absolute flex items-center justify-center group/hdl z-20"
-                    >
-                      <span
-                        className="w-[10px] h-[10px] rotate-45 rounded-[2px] bg-[#0ea5e9] border-[1.5px] border-white transition-transform group-hover/hdl:scale-125"
-                        style={{ boxShadow: '0 0 0 1px #0f172a, 0 1px 3px rgba(0,0,0,0.32)' }}
-                      />
-                      {liveOffsetInfo && (
+                    <>
+                      <div
+                        onPointerDown={(e) => handleDimensionOffsetDown(e, obj)}
+                        title="Arrastrar para desplazar línea de cota (Shift: incrementos de 10 px)"
+                        style={{
+                          left: handlePt.x - obj.x,
+                          top: handlePt.y - obj.y,
+                          width: 18,
+                          height: 18,
+                          cursor: cursorStyle,
+                          transform: `translate(-50%, -50%) scale(${invZ})`,
+                        }}
+                        className="pointer-events-auto absolute flex items-center justify-center group/hdl z-20"
+                      >
                         <span
-                          className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-slate-900/90 text-white text-[10px] font-mono-tabular whitespace-nowrap shadow"
+                          className="w-[10px] h-[10px] rotate-45 rounded-[2px] bg-[#0ea5e9] border-[1.5px] border-white transition-transform group-hover/hdl:scale-125"
+                          style={{ boxShadow: '0 0 0 1px #0f172a, 0 1px 3px rgba(0,0,0,0.32)' }}
+                        />
+                        {liveOffsetInfo && (
+                          <span
+                            className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-slate-900/90 text-white text-[10px] font-mono-tabular whitespace-nowrap shadow"
+                          >
+                            {Math.round(liveOffsetInfo.value)} px
+                          </span>
+                        )}
+                      </div>
+                      {/* V1.11.9-14: Asa horizontal para desplazar el texto de cota */}
+                      <div
+                        onPointerDown={(e) => handleDimensionTextDown(e, obj)}
+                        title="Arrastrar horizontalmente para mover el texto de cota (Shift: incrementos de 10 px)"
+                        style={{
+                          left: labelX,
+                          top: textHandleTop,
+                          width: 24,
+                          height: 16,
+                          cursor: 'ew-resize',
+                          transform: `translate(-50%, -50%) scale(${invZ})`,
+                        }}
+                        className="pointer-events-auto absolute flex items-center justify-center group/hdl z-20"
+                      >
+                        <span
+                          className="px-1 h-[12px] rounded-full bg-indigo-500 border-[1.5px] border-white text-white text-[9px] leading-none font-bold flex items-center justify-center transition-transform group-hover/hdl:scale-115"
+                          style={{ boxShadow: '0 0 0 1px #0f172a, 0 1px 3px rgba(0,0,0,0.32)' }}
                         >
-                          {Math.round(liveOffsetInfo.value)} px
+                          ↔
                         </span>
-                      )}
-                    </div>
+                        {isDraggingText && (
+                          <span
+                            className={`pointer-events-none absolute ${
+                              awaySign < 0 ? '-top-6' : 'top-5'
+                            } left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-slate-900/90 text-white text-[10px] font-mono-tabular whitespace-nowrap shadow`}
+                          >
+                            {liveTextOffsetX > 0 ? `+${liveTextOffsetX}` : liveTextOffsetX} px
+                          </span>
+                        )}
+                      </div>
+                    </>
                   );
                 })()}
             </div>

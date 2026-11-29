@@ -17,6 +17,7 @@ import {
   localToWorld,
   worldToLocal,
 } from './geometryCad';
+import { resolveLineEndpointCaps, resolvePolylineCaps } from './lineCaps';
 
 // Longitud mínima en unidades del mundo para conservar fragmentos tras el borrado parcial
 const MIN_FRAGMENT_LENGTH = 2.0;
@@ -414,12 +415,26 @@ export function sliceLineWithCapsule(
       cornerRadius: 0,
     };
 
+    const { startCap, endCap } = resolveLineEndpointCaps(obj);
     for (const chain of chains) {
       if (polylineLength(chain) < MIN_FRAGMENT_LENGTH) continue;
+      const keepStart =
+        pts.length >= 2 &&
+        Math.hypot(chain[0].x - pts[0].x, chain[0].y - pts[0].y) <= 0.5
+          ? startCap
+          : 'none';
+      const keepEnd =
+        pts.length >= 2 &&
+        Math.hypot(
+          chain[chain.length - 1].x - pts[pts.length - 1].x,
+          chain[chain.length - 1].y - pts[pts.length - 1].y
+        ) <= 0.5
+          ? endCap
+          : 'none';
       if (chain.length === 2) {
         out.push(
           buildLineObjectFromWorldEndpoints(
-            { ...obj, lineKind: 'line' },
+            { ...obj, lineKind: 'line', startCap: keepStart, endCap: keepEnd },
             chain[0],
             chain[1],
             uid('line'),
@@ -427,7 +442,14 @@ export function sliceLineWithCapsule(
           )
         );
       } else {
-        out.push(buildPolylineShapeFromWorldPoints(baseShapeTemplate, chain, uid('shp'), z++));
+        out.push(
+          buildPolylineShapeFromWorldPoints(
+            { ...baseShapeTemplate, startCap: keepStart, endCap: keepEnd },
+            chain,
+            uid('shp'),
+            z++
+          )
+        );
       }
     }
     return out;
@@ -446,6 +468,7 @@ export function sliceLineWithCapsule(
 
   if (!removed) return null;
 
+  const { startCap, endCap } = resolveLineEndpointCaps(obj);
   const out: LineObject[] = [];
   let z = startZIndex;
   for (let i = 0; i < surviving.length; i++) {
@@ -454,7 +477,9 @@ export function sliceLineWithCapsule(
     const p1 = lerpPoint2D(sWorld, eWorld, t1);
     if (Math.hypot(p1.x - p0.x, p1.y - p0.y) < MIN_FRAGMENT_LENGTH) continue;
 
-    // Si es flecha direccional partida al centro, evitar duplicar la punta en el corte interior
+    // V1.11.9-11: Conserva cada punta solo si sobrevive ese extremo original
+    const fragStartCap = t0 <= EPS ? startCap : 'none';
+    const fragEndCap = t1 >= 1 - EPS ? endCap : 'none';
     let nextKind = obj.lineKind;
     if (obj.lineKind === 'arrow' && t1 < 1 - EPS) {
       nextKind = 'line';
@@ -465,7 +490,7 @@ export function sliceLineWithCapsule(
     }
 
     const seg = buildLineObjectFromWorldEndpoints(
-      { ...obj, lineKind: nextKind },
+      { ...obj, lineKind: nextKind, startCap: fragStartCap, endCap: fragEndCap },
       p0,
       p1,
       uid('line'),
@@ -679,10 +704,15 @@ export function slicePolygonOrRectWithCapsule(
     edges.push([worldVerts[worldVerts.length - 1], worldVerts[0]]);
   }
 
+  const { startCap: polyStartCap, endCap: polyEndCap } =
+    !geom.closed && obj.shapeKind === 'polyline'
+      ? resolvePolylineCaps(obj)
+      : { startCap: 'none' as const, endCap: 'none' as const };
+  const survivingSegMeta: { pts: [Point2D, Point2D]; keepStart: boolean; keepEnd: boolean }[] = [];
   let anyErased = false;
-  const survivingSegs: [Point2D, Point2D][] = [];
 
-  for (const [ea, eb] of edges) {
+  for (let ei = 0; ei < edges.length; ei++) {
+    const [ea, eb] = edges[ei];
     const { removed, surviving } = computeSurvivingSegmentIntervals(
       ea,
       eb,
@@ -697,7 +727,11 @@ export function slicePolygonOrRectWithCapsule(
       const p0 = lerpPoint2D(ea, eb, t0);
       const p1 = lerpPoint2D(ea, eb, t1);
       if (Math.hypot(p1.x - p0.x, p1.y - p0.y) >= MIN_FRAGMENT_LENGTH) {
-        survivingSegs.push([p0, p1]);
+        survivingSegMeta.push({
+          pts: [p0, p1],
+          keepStart: ei === 0 && t0 <= EPS,
+          keepEnd: ei === edges.length - 1 && t1 >= 1 - EPS,
+        });
       }
     }
   }
@@ -726,8 +760,18 @@ export function slicePolygonOrRectWithCapsule(
   };
 
   let z = startZIndex;
-  return survivingSegs.map(([p0, p1]) =>
-    buildLineObjectFromWorldEndpoints(lineTemplate, p0, p1, uid('line'), z++)
+  return survivingSegMeta.map(({ pts: [p0, p1], keepStart, keepEnd }) =>
+    buildLineObjectFromWorldEndpoints(
+      {
+        ...lineTemplate,
+        startCap: keepStart ? polyStartCap : 'none',
+        endCap: keepEnd ? polyEndCap : 'none',
+      },
+      p0,
+      p1,
+      uid('line'),
+      z++
+    )
   );
 }
 

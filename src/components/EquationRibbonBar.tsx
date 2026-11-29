@@ -285,13 +285,13 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
             </button>
           )}
 
-          {/* V1.11.8-7c: Control numérico unificado de tamaño (8-96 px) */}
+          {/* V1.11.9-15: Control numérico unificado de tamaño (5-96 px) */}
           <div className="hidden sm:flex items-center gap-0.5 border theme-border rounded theme-surface px-1 py-0.5">
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() =>
-                onUpdateMeta({ fontSize: Math.max(8, equation.fontSize - 2) })
+                onUpdateMeta({ fontSize: Math.max(5, equation.fontSize - 2) })
               }
               className="px-1 py-0.5 text-[11px] rounded hover:bg-black/5 dark:hover:bg-white/10"
               title="Reducir tamaño"
@@ -300,15 +300,15 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
             </button>
             <FontSizeInput
               variant="toolbar"
-              min={8}
+              min={5}
               max={96}
               value={equation.fontSize}
               onCommit={(nextSize) => onUpdateMeta({ fontSize: nextSize })}
               onStep={(delta) =>
-                onUpdateMeta({ fontSize: Math.max(8, Math.min(96, equation.fontSize + delta)) })
+                onUpdateMeta({ fontSize: Math.max(5, Math.min(96, equation.fontSize + delta)) })
               }
               ariaLabel="Tamaño de ecuación (px)"
-              title="Tamaño de ecuación (8–96 px)"
+              title="Tamaño de ecuación (5–96 px)"
             />
             <button
               type="button"

@@ -62,7 +62,8 @@ const VALID_FONTS = new Set<TextFontFamily>([
   'alatsi',
 ]);
 
-export const MIN_TEXT_FONT_SIZE = 8;
+// V1.11.9-15: Tamaño mínimo de texto reducido a 5 px (máximo 96 px intacto)
+export const MIN_TEXT_FONT_SIZE = 5;
 export const MAX_TEXT_FONT_SIZE = 96;
 
 // Redondea el tamaño de fuente a máximo 1 decimal evitando imprecisiones de punto flotante
@@ -71,7 +72,7 @@ export function roundFontSizeDecimal(size: number): number {
   return Math.round(size * 10) / 10;
 }
 
-// Conserva tamaños existentes válidos (incluidos heredados fuera de 8..96) al cargar o dibujar
+// Conserva tamaños existentes válidos (incluidos heredados fuera de 5..96) al cargar o dibujar
 export function sanitizeStoredFontSize(size: number, fallback = 18): number {
   if (typeof size !== 'number' || !Number.isFinite(size) || size <= 0) {
     return fallback;
@@ -79,7 +80,7 @@ export function sanitizeStoredFontSize(size: number, fallback = 18): number {
   return roundFontSizeDecimal(size);
 }
 
-// Limita valores nuevos elegidos por el usuario al rango 8..96 px con máximo 1 decimal
+// Limita valores nuevos elegidos por el usuario al rango 5..96 px con máximo 1 decimal
 export function clampTextFontSize(size: number): number {
   if (!Number.isFinite(size)) return 18;
   return roundFontSizeDecimal(
@@ -97,7 +98,7 @@ export function formatFontSizeDisplay(size: number): string {
   return String(roundFontSizeDecimal(size));
 }
 
-// Analiza entrada manual de tamaño de fuente (acepta '.' o ',', máx. 1 decimal, rango 8..96 px)
+// Analiza entrada manual de tamaño de fuente (acepta '.' o ',', máx. 1 decimal, rango 5..96 px)
 export function parseFontSizeInput(
   raw: string
 ): { valid: boolean; value?: number; clamped?: boolean } {

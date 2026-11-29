@@ -1,0 +1,1790 @@
+// V1.11.9-16: Exportador PDF híbrido (vectores nativos + texto seleccionable + respaldo DOM selectivo por objeto)
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { jsPDF } from 'jspdf';
+import type {
+  AppSettings,
+  Board,
+  CanvasObject,
+  DimensionObject,
+  DocumentObject,
+  EquationObject,
+  ImageObject,
+  LineObject,
+  Point2D,
+  ShapeObject,
+  StickyObject,
+  StrokeObject,
+  TextFontFamily,
+  TextObject,
+  TextRun,
+} from '../types/whiteboard';
+import { DEFAULT_CAD_CONFIG, type CadDraftingConfig } from '../types/cad';
+import {
+  type PageFrameGeometry,
+  computePageFrameGeometry,
+  findSheetIndexForObject,
+  normalizarAjustesHoja,
+} from './boardSizes';
+import { computeDimensionMetrics } from './cad/cadDimensions';
+import { DimensionSvgContent } from './cad/cadDimensionsSvg';
+import { getRotatedObjectWorldBounds } from './cad/cadTransform';
+import {
+  renderEndpointCapSvg,
+  resolveLineEndpointCaps,
+  resolveLineStrokeDash,
+  trimPolylineEndpointsForCaps,
+  trimSegmentEndpointsForCaps,
+} from './lineCaps';
+import {
+  getDefaultRunStyle,
+  normalizarContenidoTexto,
+  normalizeTextAlign,
+  resolveRunStyle,
+  resolveTextWidthMode,
+  type ResolvedTextRunStyle,
+} from './richText';
+import { renderShapeSvgElement } from './shapeRenderer';
+import { getStrokeSvgPath } from './strokePathCache';
+import { renderSvgToPdf } from './svgToPdfVector';
+import {
+  adaptStrokeColorForCanvasBg,
+  getEffectiveBoardColors,
+  getFrameBorderStroke,
+} from './themePalette';
+
+const TEXT_AUTO_MAX_WIDTH = 600;
+
+export type PdfExportBgMode = 'board' | 'transparent' | 'white';
+
+export interface PdfExportContext {
+  board: Board;
+  settings?: AppSettings;
+  cadConfig?: CadDraftingConfig;
+}
+
+export interface PdfViewportSpec {
+  worldOriginX: number;
+  worldOriginY: number;
+  worldW: number;
+  worldH: number;
+  widthMm: number;
+  heightMm: number;
+  scalePxToMm: number;
+  isFixedPage: boolean;
+  sheetIndex?: number;
+  totalSheets?: number;
+  excludeFrame?: boolean;
+}
+
+export interface PdfRasterCaptureOptions {
+  colorOverride?: string;
+}
+
+export interface PdfRasterCaptureResult {
+  dataUrl: string;
+  widthPx: number;
+  heightPx: number;
+  offsetX?: number;
+  offsetY?: number;
+}
+
+export interface PdfRasterCaptureHelper {
+  captureObjectFallback: (
+    obj: CanvasObject,
+    options?: PdfRasterCaptureOptions
+  ) => Promise<PdfRasterCaptureResult | null>;
+}
+
+type Rgb = [number, number, number];
+
+const DECORATIVE_FONTS = new Set<TextFontFamily>([
+  'comic-sans',
+  'tahoma',
+  'acme',
+  'alatsi',
+]);
+
+function mapFontToPdf(ff: TextFontFamily | undefined): 'helvetica' | 'times' | 'courier' {
+  if (ff === 'mono') return 'courier';
+  if (ff === 'serif' || ff === 'times') return 'times';
+  return 'helvetica';
+}
+
+function pdfFontStyle(bold: boolean, italic: boolean): 'normal' | 'bold' | 'italic' | 'bolditalic' {
+  if (bold && italic) return 'bolditalic';
+  if (bold) return 'bold';
+  if (italic) return 'italic';
+  return 'normal';
+}
+
+function parseColorRgb(raw: string, bgRgb: Rgb = [255, 255, 255]): { rgb: Rgb; visible: boolean } {
+  const val = (raw || '').trim().toLowerCase();
+  if (!val || val === 'none' || val === 'transparent') {
+    return { rgb: bgRgb, visible: false };
+  }
+  const blend = (r: number, g: number, b: number, a: number): Rgb => {
+    const k = Math.max(0, Math.min(1, a));
+    return [
+      Math.round(bgRgb[0] * (1 - k) + r * k),
+      Math.round(bgRgb[1] * (1 - k) + g * k),
+      Math.round(bgRgb[2] * (1 - k) + b * k),
+    ];
+  };
+
+  if (val.startsWith('#')) {
+    const h = val.slice(1);
+    let r = 15;
+    let g = 23;
+    let b = 42;
+    if (h.length === 3) {
+      r = parseInt(h[0] + h[0], 16);
+      g = parseInt(h[1] + h[1], 16);
+      b = parseInt(h[2] + h[2], 16);
+    } else if (h.length >= 6) {
+      r = parseInt(h.slice(0, 2), 16);
+      g = parseInt(h.slice(2, 4), 16);
+      b = parseInt(h.slice(4, 6), 16);
+    }
+    return { rgb: [r || 0, g || 0, b || 0], visible: true };
+  }
+
+  const m = val.match(
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/
+  );
+  if (m) {
+    const r = Number(m[1]);
+    const g = Number(m[2]);
+    const b = Number(m[3]);
+    const a = m[4] !== undefined ? Number(m[4]) : 1;
+    return { rgb: blend(r, g, b, a), visible: a > 0.01 };
+  }
+
+  return { rgb: [15, 23, 42], visible: true };
+}
+
+function getTextDomMeasure(obj: TextObject): { width: number; height: number } | null {
+  if (typeof document === 'undefined') return null;
+  // V1.11.9-16: CanvasStageLayers etiqueta los nodos del lienzo con data-canvas-obj-id
+  const escapedId = CSS.escape(obj.id);
+  const el = (document.querySelector(`[data-canvas-obj-id="${escapedId}"]`) ||
+    document.querySelector(`[data-object-id="${escapedId}"]`)) as HTMLElement | null;
+  if (!el) return null;
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  if (w > 4 && h > 4) return { width: w, height: h };
+  return null;
+}
+
+const WINANSI_SPECIAL_MAP: Record<string, string> = {
+  '∑': 'sum',
+  '∫': 'int',
+  '∬': 'iint',
+  '∭': 'iiint',
+  '∮': 'oint',
+  '∏': 'prod',
+  '√': 'sqrt',
+  '∞': 'inf',
+  '≤': '<=',
+  '≥': '>=',
+  '≠': '!=',
+  '≈': '~=',
+  '≡': '===',
+  '→': '->',
+  '←': '<-',
+  '↔': '<->',
+  '⇒': '=>',
+  '⇔': '<=>',
+  '∆': 'Delta',
+  'Δ': 'Delta',
+  'Σ': 'Sigma',
+  'Ω': 'Omega',
+  'Π': 'Pi',
+  'Θ': 'Theta',
+  'Φ': 'Phi',
+  'Ψ': 'Psi',
+  'α': 'alpha',
+  'β': 'beta',
+  'γ': 'gamma',
+  'δ': 'delta',
+  'ε': 'epsilon',
+  'θ': 'theta',
+  'λ': 'lambda',
+  'μ': 'mu',
+  'π': 'pi',
+  'ρ': 'rho',
+  'σ': 'sigma',
+  'τ': 'tau',
+  'φ': 'phi',
+  'ω': 'omega',
+  '₀': '0',
+  '₁': '1',
+  '₂': '2',
+  '₃': '3',
+  '₄': '4',
+  '₅': '5',
+  '₆': '6',
+  '₇': '7',
+  '₈': '8',
+  '₉': '9',
+  '⁰': '0',
+  '⁴': '4',
+  '⁵': '5',
+  '⁶': '6',
+  '⁷': '7',
+  '⁸': '8',
+  '⁹': '9',
+  '−': '-',
+  '–': '-',
+  '—': '-',
+  '•': '-',
+  '\uFFFC': '',
+};
+
+const WINANSI_ALLOWED_HIGH = new Set(['€', '•', '–', '—', '‘', '’', '“', '”', '™', '…', '‰']);
+
+export function sanitizePdfWinAnsiText(raw: string): string {
+  if (!raw) return '';
+  let out = '';
+  for (const ch of raw) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 32 && code <= 255) {
+      out += ch;
+    } else if (WINANSI_ALLOWED_HIGH.has(ch)) {
+      out += ch;
+    } else if (WINANSI_SPECIAL_MAP[ch] !== undefined) {
+      out += WINANSI_SPECIAL_MAP[ch];
+    } else if (ch === '\n' || ch === '\r' || ch === '\t') {
+      out += ' ';
+    }
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function readBalancedGroup(src: string, openIdx: number, openCh = '{', closeCh = '}'): { content: string; endIdx: number } | null {
+  if (src[openIdx] !== openCh) return null;
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === '\\' && i + 1 < src.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) {
+        return { content: src.slice(openIdx + 1, i), endIdx: i + 1 };
+      }
+    }
+  }
+  return null;
+}
+
+function replaceCommandWithArgs(
+  src: string,
+  cmd: string,
+  argCount: number,
+  replacer: (args: string[]) => string
+): string {
+  let result = '';
+  let i = 0;
+  while (i < src.length) {
+    if (src.startsWith(cmd, i)) {
+      const nextCh = src[i + cmd.length];
+      if (!nextCh || !/[a-zA-Z]/.test(nextCh)) {
+        let cur = i + cmd.length;
+        const args: string[] = [];
+        let ok = true;
+        for (let a = 0; a < argCount; a += 1) {
+          while (cur < src.length && /\s/.test(src[cur])) cur += 1;
+          const grp = readBalancedGroup(src, cur, '{', '}');
+          if (!grp) {
+            ok = false;
+            break;
+          }
+          args.push(grp.content);
+          cur = grp.endIdx;
+        }
+        if (ok) {
+          result += replacer(args);
+          i = cur;
+          continue;
+        }
+      }
+    }
+    result += src[i];
+    i += 1;
+  }
+  return result;
+}
+
+// V1.11.9-16: Convierte LaTeX a texto legible compatible con WinAnsi para capa buscable/seleccionable en PDF
+export function latexToSearchablePdfText(rawLatex: string): string {
+  if (!rawLatex || typeof rawLatex !== 'string') return '';
+  let s = rawLatex.trim();
+  if (!s) return '';
+
+  // Expande comandos estructurales anidados iterativamente
+  for (let pass = 0; pass < 4; pass += 1) {
+    const prev = s;
+    s = replaceCommandWithArgs(s, '\\frac', 2, ([num, den]) => {
+      const n = num.trim();
+      const d = den.trim();
+      const wrapN = n.length > 1 && !/^[a-zA-Z0-9._]+$/.test(n) ? `(${n})` : n;
+      const wrapD = d.length > 1 && !/^[a-zA-Z0-9._]+$/.test(d) ? `(${d})` : d;
+      return `${wrapN}/${wrapD}`;
+    });
+    s = replaceCommandWithArgs(s, '\\dfrac', 2, ([num, den]) => `(${num.trim()})/(${den.trim()})`);
+    s = replaceCommandWithArgs(s, '\\tfrac', 2, ([num, den]) => `${num.trim()}/${den.trim()}`);
+    s = replaceCommandWithArgs(s, '\\binom', 2, ([top, bot]) => `C(${top.trim()}, ${bot.trim()})`);
+    for (const txtCmd of ['\\text', '\\textbf', '\\textit', '\\mathrm', '\\mathbf', '\\mathcal', '\\mathbb', '\\operatorname']) {
+      s = replaceCommandWithArgs(s, txtCmd, 1, ([inner]) => ` ${inner} `);
+    }
+    for (const accCmd of ['\\vec', '\\overrightarrow', '\\hat', '\\overline', '\\underline', '\\dot', '\\ddot']) {
+      s = replaceCommandWithArgs(s, accCmd, 1, ([inner]) => inner);
+    }
+    s = replaceCommandWithArgs(s, '\\sqrt', 1, ([rad]) => `sqrt(${rad.trim()})`);
+    if (s === prev) break;
+  }
+
+  s = s
+    .replace(/\\sqrt\s*\[([^\]]+)\]\s*\{([^}]*)\}/g, 'sqrt[$1]($2)')
+    .replace(/\\left\s*\./g, '')
+    .replace(/\\right\s*\./g, '')
+    .replace(/\\(?:left|right|big|Big|bigg|Bigg)\b/g, '')
+    .replace(/\\(?:displaystyle|textstyle|scriptstyle|tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)\b/g, '')
+    .replace(/\\color\s*\{[^}]*\}/g, '')
+    .replace(/\\square\b/g, '')
+    .replace(/\\begin\{[^}]+\}/g, ' ')
+    .replace(/\\end\{[^}]+\}/g, ' ')
+    .replace(/\\\\/g, ' ; ')
+    .replace(/&/g, ' ');
+
+  const cmdMap: Record<string, string> = {
+    '\\sum': 'sum',
+    '\\int': 'int',
+    '\\iint': 'iint',
+    '\\iiint': 'iiint',
+    '\\oint': 'oint',
+    '\\prod': 'prod',
+    '\\lim': 'lim',
+    '\\max': 'max',
+    '\\min': 'min',
+    '\\sin': 'sin',
+    '\\cos': 'cos',
+    '\\tan': 'tan',
+    '\\cot': 'cot',
+    '\\sec': 'sec',
+    '\\csc': 'csc',
+    '\\log': 'log',
+    '\\ln': 'ln',
+    '\\exp': 'exp',
+    '\\times': '×',
+    '\\cdot': '·',
+    '\\div': '÷',
+    '\\pm': '±',
+    '\\mp': '-/+',
+    '\\leq': '<=',
+    '\\le': '<=',
+    '\\geq': '>=',
+    '\\ge': '>=',
+    '\\neq': '!=',
+    '\\ne': '!=',
+    '\\approx': '~=',
+    '\\equiv': '===',
+    '\\infty': 'inf',
+    '\\rightarrow': '->',
+    '\\to': '->',
+    '\\leftarrow': '<-',
+    '\\leftrightarrow': '<->',
+    '\\Rightarrow': '=>',
+    '\\Leftrightarrow': '<=>',
+    '\\circ': '°',
+    '\\degree': '°',
+    '\\alpha': 'alpha',
+    '\\beta': 'beta',
+    '\\gamma': 'gamma',
+    '\\delta': 'delta',
+    '\\epsilon': 'epsilon',
+    '\\varepsilon': 'epsilon',
+    '\\theta': 'theta',
+    '\\vartheta': 'theta',
+    '\\lambda': 'lambda',
+    '\\mu': 'mu',
+    '\\nu': 'nu',
+    '\\xi': 'xi',
+    '\\pi': 'pi',
+    '\\rho': 'rho',
+    '\\sigma': 'sigma',
+    '\\tau': 'tau',
+    '\\phi': 'phi',
+    '\\varphi': 'phi',
+    '\\psi': 'psi',
+    '\\omega': 'omega',
+    '\\Gamma': 'Gamma',
+    '\\Delta': 'Delta',
+    '\\Theta': 'Theta',
+    '\\Lambda': 'Lambda',
+    '\\Xi': 'Xi',
+    '\\Pi': 'Pi',
+    '\\Sigma': 'Sigma',
+    '\\Phi': 'Phi',
+    '\\Psi': 'Psi',
+    '\\Omega': 'Omega',
+    '\\partial': 'd',
+    '\\nabla': 'nabla',
+    '\\forall': 'forall',
+    '\\exists': 'exists',
+    '\\in': 'in',
+    '\\notin': 'notin',
+    '\\subset': 'subset',
+    '\\cup': 'U',
+    '\\cap': 'cap',
+    '\\quad': ' ',
+    '\\qquad': ' ',
+  };
+
+  s = s.replace(/\\[a-zA-Z]+/g, (tok) => (cmdMap[tok] !== undefined ? ` ${cmdMap[tok]} ` : ` ${tok.slice(1)} `));
+  s = s
+    .replace(/\\[,;:!\s]/g, ' ')
+    .replace(/\\([%$#&_{}])/g, '$1')
+    .replace(/[{}]/g, '')
+    .replace(/\^\s*°/g, '°')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return sanitizePdfWinAnsiText(s);
+}
+
+// V1.11.9-16: Detecta símbolos fuera de WinAnsi (∑, ≤, α, →, −, etc.) para capturarlos fielmente desde DOM
+const NON_WINANSI_TEXT_RE = /[^\u0000-\u00FF€•–—‘’“”™…‰\r\n\t]/;
+
+function toWinAnsiPreservingSpaces(raw: string): string {
+  if (!raw || !NON_WINANSI_TEXT_RE.test(raw)) return raw;
+  let out = '';
+  for (const ch of raw) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 255 || WINANSI_ALLOWED_HIGH.has(ch) || ch === '\n' || ch === '\r' || ch === '\t') {
+      out += ch;
+    } else if (WINANSI_SPECIAL_MAP[ch] !== undefined) {
+      out += WINANSI_SPECIAL_MAP[ch];
+    }
+  }
+  return out;
+}
+
+export function needsTextRasterFallback(obj: TextObject): boolean {
+  const defaults = getDefaultRunStyle(obj);
+  if (DECORATIVE_FONTS.has(defaults.fontFamily)) return true;
+  const paragraphs = normalizarContenidoTexto(
+    Array.isArray(obj.paragraphs) && obj.paragraphs.length > 0 ? obj.paragraphs : obj.content,
+    defaults,
+    normalizeTextAlign(obj.align, 'left')
+  );
+  for (const p of paragraphs) {
+    for (const run of p.runs || []) {
+      if (run.math) return true;
+      if (run.text && NON_WINANSI_TEXT_RE.test(run.text)) return true;
+      const st = resolveRunStyle(run, defaults);
+      if (DECORATIVE_FONTS.has(st.fontFamily)) return true;
+    }
+  }
+  return false;
+}
+
+export function needsDimensionRasterFallback(obj: DimensionObject): boolean {
+  return Boolean(obj.fontFamily && DECORATIVE_FONTS.has(obj.fontFamily));
+}
+
+function boxesIntersect(
+  ax: number,
+  ay: number,
+  aw: number,
+  ah: number,
+  bx: number,
+  by: number,
+  bw: number,
+  bh: number
+): boolean {
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+
+function rotatePointAround(px: number, py: number, cx: number, cy: number, angleDeg: number): [number, number] {
+  const rad = (angleDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = px - cx;
+  const dy = py - cy;
+  return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
+}
+
+function drawPolygonWorld(
+  doc: jsPDF,
+  ptsWorld: [number, number][],
+  toX: (wx: number) => number,
+  toY: (wy: number) => number,
+  flag: 'F' | 'S' | 'FD'
+): void {
+  if (ptsWorld.length < 3) return;
+  doc.moveTo(toX(ptsWorld[0][0]), toY(ptsWorld[0][1]));
+  for (let i = 1; i < ptsWorld.length; i += 1) {
+    doc.lineTo(toX(ptsWorld[i][0]), toY(ptsWorld[i][1]));
+  }
+  doc.close();
+  if (flag === 'FD') doc.fillStroke();
+  else if (flag === 'F') doc.fill();
+  else doc.stroke();
+}
+
+function renderBackgroundPatternAndAxesVector(
+  doc: jsPDF,
+  board: Board,
+  settings: AppSettings | undefined,
+  bgMode: PdfExportBgMode,
+  vp: PdfViewportSpec
+): { sheetBgRgb: Rgb; sheetBgHex: string; hasFrame: boolean; shouldClipToFrame: boolean; pageFrame: PageFrameGeometry | null } {
+  const theme = settings?.theme ?? 'light';
+  const boardTheme = getEffectiveBoardColors(
+    theme,
+    settings?.canvasBgMode ?? 'auto',
+    settings?.canvasBgCustomColor ?? '#ffffff',
+    settings?.customThemeColors
+  );
+  const frameBorderStroke = getFrameBorderStroke(boardTheme);
+
+  const sheetBgHex = bgMode === 'board' ? boardTheme.boardBg : '#ffffff';
+  const sheetBgRgb = parseColorRgb(sheetBgHex, [255, 255, 255]).rgb;
+
+  if (bgMode !== 'transparent') {
+    doc.setFillColor(...sheetBgRgb);
+    doc.rect(0, 0, vp.widthMm, vp.heightMm, 'F');
+  }
+
+  const sheetSettings = normalizarAjustesHoja(board);
+  const pageFrame = vp.isFixedPage
+    ? computePageFrameGeometry(
+        vp.worldW,
+        vp.worldH,
+        board.gridSize || 28,
+        sheetSettings.frameMarginMm,
+        board.backgroundPattern
+      )
+    : null;
+  const hasFrame = Boolean(
+    vp.isFixedPage &&
+      bgMode !== 'transparent' &&
+      !vp.excludeFrame &&
+      sheetSettings.showFrame &&
+      pageFrame
+  );
+  const shouldClipToFrame = Boolean(
+    vp.isFixedPage &&
+      !vp.excludeFrame &&
+      sheetSettings.showFrame &&
+      sheetSettings.clipToFrame &&
+      pageFrame
+  );
+
+  if (bgMode === 'transparent') {
+    return { sheetBgRgb, sheetBgHex, hasFrame: false, shouldClipToFrame, pageFrame };
+  }
+
+  const gSize = Math.max(8, Math.min(100, board.gridSize || 24));
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+
+  const gridStrokeStr =
+    bgMode === 'white' ? 'rgba(15, 23, 42, 0.14)' : boardTheme.gridStroke;
+  const linedStrokeStr =
+    bgMode === 'white' ? 'rgba(37, 99, 235, 0.22)' : boardTheme.linedStroke;
+  const dotFillStr =
+    bgMode === 'white' ? 'rgba(15, 23, 42, 0.28)' : boardTheme.dotFill;
+  const axisStrokeStr =
+    bgMode === 'white' ? 'rgba(15, 23, 42, 0.50)' : boardTheme.axisStroke;
+  const axisTextStr = bgMode === 'white' ? '#334155' : boardTheme.axisText;
+
+  const areaX = vp.isFixedPage
+    ? vp.worldOriginX + (hasFrame && pageFrame ? pageFrame.x : 0)
+    : vp.worldOriginX;
+  const areaY = vp.isFixedPage
+    ? vp.worldOriginY + (hasFrame && pageFrame ? pageFrame.y : 0)
+    : vp.worldOriginY;
+  const areaW = vp.isFixedPage && hasFrame && pageFrame ? pageFrame.width : vp.worldW;
+  const areaH = vp.isFixedPage && hasFrame && pageFrame ? pageFrame.height : vp.worldH;
+
+  if (board.backgroundPattern !== 'blank') {
+    doc.saveGraphicsState();
+    doc.rect(toX(areaX), toY(areaY), areaW * vp.scalePxToMm, areaH * vp.scalePxToMm, null);
+    doc.clip();
+    doc.discardPath();
+
+    if (board.backgroundPattern === 'grid') {
+      const col = parseColorRgb(gridStrokeStr, sheetBgRgb);
+      if (col.visible) {
+        doc.setDrawColor(...col.rgb);
+        doc.setLineWidth(Math.max(0.1, 0.8 * vp.scalePxToMm));
+        const startX = vp.isFixedPage
+          ? areaX
+          : Math.floor(areaX / gSize) * gSize;
+        const startY = vp.isFixedPage
+          ? areaY
+          : Math.floor(areaY / gSize) * gSize;
+        for (let x = startX; x <= areaX + areaW + 0.5; x += gSize) {
+          doc.line(toX(x), toY(areaY), toX(x), toY(areaY + areaH));
+        }
+        for (let y = startY; y <= areaY + areaH + 0.5; y += gSize) {
+          doc.line(toX(areaX), toY(y), toX(areaX + areaW), toY(y));
+        }
+      }
+    } else if (board.backgroundPattern === 'lined') {
+      const col = parseColorRgb(linedStrokeStr, sheetBgRgb);
+      if (col.visible) {
+        doc.setDrawColor(...col.rgb);
+        doc.setLineWidth(Math.max(0.1, 0.85 * vp.scalePxToMm));
+        const startY = vp.isFixedPage
+          ? areaY + gSize
+          : Math.floor(areaY / gSize) * gSize;
+        for (let y = startY; y <= areaY + areaH + 0.5; y += gSize) {
+          doc.line(toX(areaX), toY(y), toX(areaX + areaW), toY(y));
+        }
+      }
+    } else if (board.backgroundPattern === 'dotted') {
+      const col = parseColorRgb(dotFillStr, sheetBgRgb);
+      if (col.visible) {
+        doc.setFillColor(...col.rgb);
+        const dotR = (gSize <= 12 ? 0.95 : 1.25) * vp.scalePxToMm;
+        const startX = vp.isFixedPage
+          ? areaX + 1.5
+          : Math.floor(areaX / gSize) * gSize + 1.5;
+        const startY = vp.isFixedPage
+          ? areaY + 1.5
+          : Math.floor(areaY / gSize) * gSize + 1.5;
+        for (let x = startX; x <= areaX + areaW; x += gSize) {
+          for (let y = startY; y <= areaY + areaH; y += gSize) {
+            doc.circle(toX(x), toY(y), dotR, 'F');
+          }
+        }
+      }
+    } else if (board.backgroundPattern === 'isometric') {
+      const col = parseColorRgb(gridStrokeStr, sheetBgRgb);
+      if (col.visible) {
+        doc.setDrawColor(...col.rgb);
+        doc.setLineWidth(Math.max(0.1, 0.75 * vp.scalePxToMm));
+        const isoW = gSize * 1.732;
+        const isoH = gSize;
+        const baseX = vp.isFixedPage ? areaX : Math.floor(areaX / isoW) * isoW;
+        const baseY = vp.isFixedPage ? areaY : Math.floor(areaY / isoH) * isoH;
+        for (let x = baseX - isoW; x <= areaX + areaW + isoW; x += isoW) {
+          for (let y = baseY - isoH; y <= areaY + areaH + isoH; y += isoH) {
+            doc.line(toX(x), toY(y), toX(x + isoW), toY(y + isoH));
+            doc.line(toX(x + isoW), toY(y), toX(x), toY(y + isoH));
+            doc.line(toX(x + isoW / 2), toY(y), toX(x + isoW / 2), toY(y + isoH));
+          }
+        }
+      }
+    }
+    doc.restoreGraphicsState();
+  }
+
+  if (board.showCoordinates) {
+    const axisCol = parseColorRgb(axisStrokeStr, sheetBgRgb);
+    const axisTxtCol = parseColorRgb(axisTextStr, sheetBgRgb);
+    const cx = vp.isFixedPage ? vp.worldOriginX + vp.worldW / 2 : 0;
+    const cy = vp.isFixedPage ? vp.worldOriginY + vp.worldH / 2 : 0;
+
+    if (axisCol.visible) {
+      doc.setDrawColor(...axisCol.rgb);
+      doc.setLineWidth(Math.max(0.14, 1.1 * vp.scalePxToMm));
+      if (cy >= areaY && cy <= areaY + areaH) {
+        doc.line(toX(areaX), toY(cy), toX(areaX + areaW), toY(cy));
+        for (let x = cx; x <= areaX + areaW; x += gSize) {
+          if (x >= areaX) doc.line(toX(x), toY(cy - 4), toX(x), toY(cy + 4));
+        }
+        for (let x = cx - gSize; x >= areaX; x -= gSize) {
+          if (x <= areaX + areaW) doc.line(toX(x), toY(cy - 4), toX(x), toY(cy + 4));
+        }
+      }
+      if (cx >= areaX && cx <= areaX + areaW) {
+        doc.line(toX(cx), toY(areaY), toX(cx), toY(areaY + areaH));
+        for (let y = cy; y <= areaY + areaH; y += gSize) {
+          if (y >= areaY) doc.line(toX(cx - 4), toY(y), toX(cx + 4), toY(y));
+        }
+        for (let y = cy - gSize; y >= areaY; y -= gSize) {
+          if (y <= areaY + areaH) doc.line(toX(cx - 4), toY(y), toX(cx + 4), toY(y));
+        }
+      }
+    }
+
+    if (axisTxtCol.visible && cx >= areaX && cx <= areaX + areaW && cy >= areaY && cy <= areaY + areaH) {
+      doc.setFont('courier', 'normal');
+      doc.setFontSize(Math.max(5.5, 10 * vp.scalePxToMm * 2.83465));
+      doc.setTextColor(...axisTxtCol.rgb);
+      doc.text('(0,0)', toX(cx + 6), toY(cy - 6));
+    }
+  }
+
+  return { sheetBgRgb, sheetBgHex, hasFrame, shouldClipToFrame, pageFrame };
+}
+
+function buildLineSvgMarkup(
+  line: LineObject,
+  resolveColor: (c: string) => string
+): { markup: string; w: number; h: number } {
+  const w = Math.max(1, line.width);
+  const h = Math.max(1, line.height);
+  const { startPoint: s, endPoint: end } = line;
+  const strokeCol = resolveColor(line.strokeColor);
+  const dash = resolveLineStrokeDash(line.strokeStyle, line.lineKind);
+  const { startCap, endCap } = resolveLineEndpointCaps(line);
+  const ctrl = line.controlPoint || { x: (s.x + end.x) / 2, y: (s.y + end.y) / 2 - 36 };
+  const midX = (s.x + end.x) / 2;
+
+  const renderSegmentTick = (at: Point2D, other: Point2D, key: string) => {
+    const ang = Math.atan2(other.y - at.y, other.x - at.x) + Math.PI / 2;
+    const tick = 6;
+    return React.createElement('line', {
+      key,
+      x1: at.x - tick * Math.cos(ang),
+      y1: at.y - tick * Math.sin(ang),
+      x2: at.x + tick * Math.cos(ang),
+      y2: at.y + tick * Math.sin(ang),
+      stroke: strokeCol,
+      strokeWidth: line.strokeWidth,
+    });
+  };
+
+  let inner: React.ReactNode = null;
+  if (line.lineKind === 'connector') {
+    const [ts] = trimSegmentEndpointsForCaps(s, ctrl, startCap, 'none', line.strokeWidth);
+    const [, tend] = trimSegmentEndpointsForCaps(ctrl, end, 'none', endCap, line.strokeWidth);
+    inner = React.createElement(
+      React.Fragment,
+      null,
+      React.createElement('path', {
+        d: `M ${ts.x} ${ts.y} Q ${ctrl.x} ${ctrl.y} ${tend.x} ${tend.y}`,
+        fill: 'none',
+        stroke: strokeCol,
+        strokeWidth: line.strokeWidth,
+        strokeDasharray: dash,
+        strokeLinecap: 'round',
+      }),
+      renderEndpointCapSvg(startCap, ctrl, s, strokeCol, line.strokeWidth, 'cs'),
+      renderEndpointCapSvg(endCap, ctrl, end, strokeCol, line.strokeWidth, 'ce')
+    );
+  } else if (line.lineKind === 'orthogonal') {
+    const orthoPts: Point2D[] = [s, { x: midX, y: s.y }, { x: midX, y: end.y }, end];
+    const trimmed = trimPolylineEndpointsForCaps(orthoPts, startCap, endCap, line.strokeWidth);
+    const startDirTarget =
+      orthoPts.find((p, i) => i > 0 && Math.hypot(p.x - s.x, p.y - s.y) > 1e-4) || end;
+    const endDirSource =
+      [...orthoPts]
+        .reverse()
+        .find((p, i) => i > 0 && Math.hypot(p.x - end.x, p.y - end.y) > 1e-4) || s;
+    inner = React.createElement(
+      React.Fragment,
+      null,
+      React.createElement('polyline', {
+        points: trimmed.map((p) => `${p.x},${p.y}`).join(' '),
+        fill: 'none',
+        stroke: strokeCol,
+        strokeWidth: line.strokeWidth,
+        strokeDasharray: dash,
+        strokeLinejoin: 'round',
+        strokeLinecap: 'round',
+      }),
+      renderEndpointCapSvg(startCap, startDirTarget, s, strokeCol, line.strokeWidth, 'os'),
+      renderEndpointCapSvg(endCap, endDirSource, end, strokeCol, line.strokeWidth, 'oe')
+    );
+  } else {
+    const [ts, tend] = trimSegmentEndpointsForCaps(s, end, startCap, endCap, line.strokeWidth);
+    inner = React.createElement(
+      React.Fragment,
+      null,
+      React.createElement('line', {
+        x1: ts.x,
+        y1: ts.y,
+        x2: tend.x,
+        y2: tend.y,
+        stroke: strokeCol,
+        strokeWidth: line.strokeWidth,
+        strokeDasharray: dash,
+        strokeLinecap: 'round',
+      }),
+      renderEndpointCapSvg(startCap, end, s, strokeCol, line.strokeWidth, 'ls'),
+      renderEndpointCapSvg(endCap, s, end, strokeCol, line.strokeWidth, 'le'),
+      line.lineKind === 'segment' && startCap === 'none'
+        ? renderSegmentTick(s, end, 'ts')
+        : null,
+      line.lineKind === 'segment' && endCap === 'none'
+        ? renderSegmentTick(end, s, 'te')
+        : null
+    );
+  }
+
+  const content =
+    line.rotation && Math.abs(line.rotation) > 0.1
+      ? React.createElement('g', { transform: `rotate(${line.rotation} ${w / 2} ${h / 2})` }, inner)
+      : inner;
+
+  const markup = renderToStaticMarkup(
+    React.createElement(
+      'svg',
+      { xmlns: 'http://www.w3.org/2000/svg', width: w, height: h, viewBox: `0 0 ${w} ${h}` },
+      content
+    )
+  );
+  return { markup, w, h };
+}
+
+function buildShapeSvgMarkup(
+  shape: ShapeObject,
+  resolveColor: (c: string) => string
+): { markup: string; w: number; h: number } {
+  const w = Math.max(10, shape.width);
+  const h = Math.max(10, shape.height);
+  const inner = renderShapeSvgElement(shape.shapeKind, w, h, {
+    strokeColor: resolveColor(shape.strokeColor),
+    fillColor: shape.fillColor,
+    strokeWidth: shape.strokeWidth,
+    strokeStyle: shape.strokeStyle,
+    cornerRadius: shape.cornerRadius,
+    polygonSides: shape.polygonSides,
+    arcStartAngle: shape.arcStartAngle,
+    arcEndAngle: shape.arcEndAngle,
+    customPoints: shape.customPoints,
+    customVertices: shape.customVertices,
+    flipX: shape.flipX,
+    flipY: shape.flipY,
+    startCap: shape.startCap,
+    endCap: shape.endCap,
+  });
+
+  const content =
+    shape.rotation && Math.abs(shape.rotation) > 0.1
+      ? React.createElement('g', { transform: `rotate(${shape.rotation} ${w / 2} ${h / 2})` }, inner)
+      : inner;
+
+  const markup = renderToStaticMarkup(
+    React.createElement(
+      'svg',
+      { xmlns: 'http://www.w3.org/2000/svg', width: w, height: h, viewBox: `0 0 ${w} ${h}` },
+      content
+    )
+  );
+  return { markup, w, h };
+}
+
+function buildStrokeSvgMarkup(
+  stroke: StrokeObject,
+  resolveColor: (c: string) => string
+): { markup: string; w: number; h: number } | null {
+  const d = getStrokeSvgPath(stroke.points);
+  if (!d) return null;
+  const w = Math.max(1, stroke.width);
+  const h = Math.max(1, stroke.height);
+  const dash =
+    stroke.strokeStyle === 'dashed'
+      ? `${stroke.strokeWidth * 2.5} ${stroke.strokeWidth * 2}`
+      : stroke.strokeStyle === 'dotted'
+      ? `1 ${stroke.strokeWidth * 2.2}`
+      : undefined;
+  const pathEl = React.createElement('path', {
+    d,
+    fill: 'none',
+    stroke: resolveColor(stroke.color),
+    strokeWidth: stroke.strokeWidth,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    strokeDasharray: dash,
+  });
+  const content =
+    stroke.rotation && Math.abs(stroke.rotation) > 0.1
+      ? React.createElement(
+          'g',
+          { transform: `rotate(${stroke.rotation} ${w / 2} ${h / 2})` },
+          pathEl
+        )
+      : pathEl;
+  const markup = renderToStaticMarkup(
+    React.createElement(
+      'svg',
+      { xmlns: 'http://www.w3.org/2000/svg', width: w, height: h, viewBox: `0 0 ${w} ${h}` },
+      content
+    )
+  );
+  return { markup, w, h };
+}
+
+function buildDimensionSvgMarkup(
+  dim: DimensionObject,
+  cadConfig: CadDraftingConfig,
+  resolveColor: (c: string) => string
+): { markup: string; w: number; h: number } {
+  const w = Math.max(10, dim.width);
+  const h = Math.max(10, dim.height);
+  const metrics = computeDimensionMetrics(dim, cadConfig);
+  const inner = React.createElement(DimensionSvgContent, {
+    metrics,
+    strokeColor: resolveColor(dim.strokeColor),
+    textColor: resolveColor(dim.textColor),
+    fontSize: dim.fontSize,
+    fontFamily: dim.fontFamily,
+    originX: dim.x,
+    originY: dim.y,
+  });
+  const content =
+    dim.rotation && Math.abs(dim.rotation) > 0.1
+      ? React.createElement('g', { transform: `rotate(${dim.rotation} ${w / 2} ${h / 2})` }, inner)
+      : inner;
+  const markup = renderToStaticMarkup(
+    React.createElement(
+      'svg',
+      { xmlns: 'http://www.w3.org/2000/svg', width: w, height: h, viewBox: `0 0 ${w} ${h}` },
+      content
+    )
+  );
+  return { markup, w, h };
+}
+
+interface StyledTokenSegment {
+  text: string;
+  style: ResolvedTextRunStyle;
+}
+
+function wrapStyledRunsToLines(
+  doc: jsPDF,
+  runs: TextRun[],
+  prefix: string,
+  defaults: ResolvedTextRunStyle,
+  maxWidthWorld: number,
+  scalePxToMm: number
+): StyledTokenSegment[][] {
+  const maxWidthMm = Math.max(4, maxWidthWorld * scalePxToMm);
+  const firstStyle = resolveRunStyle(runs[0] || { text: '' }, defaults);
+
+  // V1.11.9-16: Convierte runs en tokens preservando saltos explícitos y sangría inicial como whitespace-pre-wrap
+  const tokens: StyledTokenSegment[] = [];
+  if (prefix) {
+    tokens.push({ text: prefix, style: firstStyle });
+  }
+  for (const run of runs) {
+    if (run.math) continue;
+    const style = resolveRunStyle(run, defaults);
+    const normalized = toWinAnsiPreservingSpaces((run.text || '').replace(/\r\n?/g, '\n').replace(/\t/g, '    '));
+    const parts = normalized.split(/(\n|[ ]+)/);
+    for (const part of parts) {
+      if (part.length > 0) {
+        tokens.push({ text: part, style });
+      }
+    }
+  }
+
+  if (tokens.length === 0) return [[]];
+
+  const measureSegMm = (seg: StyledTokenSegment): number => {
+    const pt = Math.max(1.5, seg.style.fontSize * scalePxToMm * 2.83465);
+    doc.setFont(mapFontToPdf(seg.style.fontFamily), pdfFontStyle(seg.style.bold, seg.style.italic));
+    doc.setFontSize(pt);
+    return doc.getTextWidth(seg.text);
+  };
+
+  const lines: StyledTokenSegment[][] = [];
+  let curLine: StyledTokenSegment[] = [];
+  let curWidthMm = 0;
+  let atExplicitLineStart = true;
+
+  for (const tok of tokens) {
+    if (tok.text === '\n') {
+      lines.push(curLine);
+      curLine = [];
+      curWidthMm = 0;
+      atExplicitLineStart = true;
+      continue;
+    }
+
+    const wMm = measureSegMm(tok);
+    const isSpace = /^[ ]+$/.test(tok.text);
+
+    if (curLine.length > 0 && curWidthMm + wMm > maxWidthMm && !isSpace) {
+      lines.push(curLine);
+      curLine = [tok];
+      curWidthMm = wMm;
+      atExplicitLineStart = false;
+    } else if (!isSpace || curLine.length > 0 || atExplicitLineStart) {
+      // Fusiona con segmento adyacente si comparte exactamente el mismo estilo
+      const prev = curLine[curLine.length - 1];
+      if (
+        prev &&
+        prev.style.fontFamily === tok.style.fontFamily &&
+        prev.style.fontSize === tok.style.fontSize &&
+        prev.style.bold === tok.style.bold &&
+        prev.style.italic === tok.style.italic &&
+        prev.style.underline === tok.style.underline &&
+        prev.style.color === tok.style.color
+      ) {
+        prev.text += tok.text;
+      } else {
+        curLine.push({ text: tok.text, style: tok.style });
+      }
+      curWidthMm += wMm;
+      if (!isSpace) {
+        atExplicitLineStart = false;
+      }
+    }
+  }
+  if (curLine.length > 0 || lines.length === 0 || atExplicitLineStart) {
+    lines.push(curLine);
+  }
+  return lines;
+}
+
+function renderTextObjectVector(
+  doc: jsPDF,
+  obj: TextObject,
+  vp: PdfViewportSpec,
+  sheetBgRgb: Rgb,
+  resolveColor: (c: string) => string
+): void {
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+
+  const domMeasure = getTextDomMeasure(obj);
+  const isAuto = resolveTextWidthMode(obj) === 'auto';
+  const boxW = domMeasure
+    ? domMeasure.width
+    : isAuto
+    ? Math.max(64, Math.min(TEXT_AUTO_MAX_WIDTH, obj.width || TEXT_AUTO_MAX_WIDTH))
+    : Math.max(20, obj.width);
+  const boxH = domMeasure ? domMeasure.height : Math.max(20, obj.height);
+  const rotDeg = obj.rotation || 0;
+  const cxWorld = obj.x + boxW / 2;
+  const cyWorld = obj.y + boxH / 2;
+
+  const hasBg = obj.backgroundColor && obj.backgroundColor !== 'transparent';
+  if (hasBg) {
+    const bgCol = parseColorRgb(obj.backgroundColor, sheetBgRgb);
+    if (bgCol.visible) {
+      doc.setFillColor(...bgCol.rgb);
+      if (Math.abs(rotDeg) > 0.25) {
+        const corners: [number, number][] = [
+          rotatePointAround(obj.x, obj.y, cxWorld, cyWorld, rotDeg),
+          rotatePointAround(obj.x + boxW, obj.y, cxWorld, cyWorld, rotDeg),
+          rotatePointAround(obj.x + boxW, obj.y + boxH, cxWorld, cyWorld, rotDeg),
+          rotatePointAround(obj.x, obj.y + boxH, cxWorld, cyWorld, rotDeg),
+        ];
+        drawPolygonWorld(doc, corners, toX, toY, 'F');
+      } else {
+        doc.roundedRect(
+          toX(obj.x),
+          toY(obj.y),
+          boxW * vp.scalePxToMm,
+          boxH * vp.scalePxToMm,
+          4 * vp.scalePxToMm,
+          4 * vp.scalePxToMm,
+          'F'
+        );
+      }
+    }
+  }
+
+  const defaults = getDefaultRunStyle(obj);
+  const safeAlign = normalizeTextAlign(obj.align, 'left');
+  const paragraphs = normalizarContenidoTexto(
+    Array.isArray(obj.paragraphs) && obj.paragraphs.length > 0 ? obj.paragraphs : obj.content,
+    defaults,
+    safeAlign
+  );
+
+  // RichTextViewer usa border-2 (2px) + p-1.5 (6px) = 8 px de relleno
+  const padPx = 8;
+  const contentMaxW = Math.max(12, boxW - padPx * 2);
+  // V1.11.9-16: Tolerancia de +2 px en cajas auto ajustadas por DOM para evitar saltos espurios entre métricas web y Type1
+  const wrapMaxW = isAuto && domMeasure && boxW < TEXT_AUTO_MAX_WIDTH - 4 ? contentMaxW + 2 : contentMaxW;
+  let cursorYWorld = obj.y + padPx;
+
+  paragraphs.forEach((p, pIdx) => {
+    const prefix =
+      obj.listStyle === 'bullet' ? '• ' : obj.listStyle === 'numbered' ? `${pIdx + 1}. ` : '';
+    const runs = Array.isArray(p.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
+    const wrappedLines = wrapStyledRunsToLines(
+      doc,
+      runs,
+      prefix,
+      defaults,
+      wrapMaxW,
+      vp.scalePxToMm
+    );
+
+    const storedAlign = normalizeTextAlign(p.align, safeAlign);
+    const visualAlign = isAuto && storedAlign === 'justify' ? 'left' : storedAlign;
+
+    for (const lineSegs of wrappedLines) {
+      const maxFsPx = lineSegs.reduce(
+        (m, s) => Math.max(m, s.style.fontSize),
+        defaults.fontSize
+      );
+      const lineHeightPx = maxFsPx * 1.375;
+
+      if (lineSegs.length === 0) {
+        cursorYWorld += maxFsPx * 1.35;
+        continue;
+      }
+
+      // Medición total de la línea en mm para aplicar alineación (izquierda, centro, derecha)
+      let totalLineWidthMm = 0;
+      const segWidthsMm = lineSegs.map((seg) => {
+        const pt = Math.max(1.5, seg.style.fontSize * vp.scalePxToMm * 2.83465);
+        doc.setFont(
+          mapFontToPdf(seg.style.fontFamily),
+          pdfFontStyle(seg.style.bold, seg.style.italic)
+        );
+        doc.setFontSize(pt);
+        const w = doc.getTextWidth(seg.text);
+        totalLineWidthMm += w;
+        return w;
+      });
+
+      const totalLineWidthWorld = totalLineWidthMm / vp.scalePxToMm;
+      let startXWorld = obj.x + padPx;
+      if (visualAlign === 'center') {
+        startXWorld = obj.x + padPx + Math.max(0, (contentMaxW - totalLineWidthWorld) / 2);
+      } else if (visualAlign === 'right') {
+        startXWorld = obj.x + padPx + Math.max(0, contentMaxW - totalLineWidthWorld);
+      }
+
+      // Línea base dentro del renglón (~80% del tamaño de fuente desde el tope de línea)
+      const baselineYWorld = cursorYWorld + maxFsPx * 0.92;
+      let xRunWorld = startXWorld;
+
+      lineSegs.forEach((seg, sIdx) => {
+        const pt = Math.max(1.5, seg.style.fontSize * vp.scalePxToMm * 2.83465);
+        const rawCol = hasBg ? seg.style.color : resolveColor(seg.style.color);
+        const col = parseColorRgb(rawCol, sheetBgRgb);
+        doc.setFont(
+          mapFontToPdf(seg.style.fontFamily),
+          pdfFontStyle(seg.style.bold, seg.style.italic)
+        );
+        doc.setFontSize(pt);
+        doc.setTextColor(...col.rgb);
+
+        const segWidthWorld = segWidthsMm[sIdx] / vp.scalePxToMm;
+        const [rx, ry] =
+          Math.abs(rotDeg) > 0.25
+            ? rotatePointAround(xRunWorld, baselineYWorld, cxWorld, cyWorld, rotDeg)
+            : [xRunWorld, baselineYWorld];
+
+        if (Math.abs(rotDeg) > 0.25) {
+          doc.text(seg.text, toX(rx), toY(ry), { angle: -rotDeg });
+        } else {
+          doc.text(seg.text, toX(rx), toY(ry));
+        }
+
+        if (seg.style.underline && seg.text.trim().length > 0) {
+          const uy = baselineYWorld + Math.max(1, seg.style.fontSize * 0.12);
+          const [ux1, uy1] =
+            Math.abs(rotDeg) > 0.25
+              ? rotatePointAround(xRunWorld, uy, cxWorld, cyWorld, rotDeg)
+              : [xRunWorld, uy];
+          const [ux2, uy2] =
+            Math.abs(rotDeg) > 0.25
+              ? rotatePointAround(xRunWorld + segWidthWorld, uy, cxWorld, cyWorld, rotDeg)
+              : [xRunWorld + segWidthWorld, uy];
+          doc.setDrawColor(...col.rgb);
+          doc.setLineWidth(Math.max(0.14, seg.style.fontSize * 0.06 * vp.scalePxToMm));
+          doc.line(toX(ux1), toY(uy1), toX(ux2), toY(uy2));
+        }
+
+        xRunWorld += segWidthWorld;
+      });
+
+      cursorYWorld += lineHeightPx;
+    }
+  });
+}
+
+function renderStickyObjectVector(
+  doc: jsPDF,
+  obj: StickyObject,
+  vp: PdfViewportSpec,
+  sheetBgRgb: Rgb
+): void {
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+  const w = Math.max(20, obj.width);
+  const h = Math.max(20, obj.height);
+  const rotDeg = obj.rotation || 0;
+  const cxWorld = obj.x + w / 2;
+  const cyWorld = obj.y + h / 2;
+
+  const bgCol = parseColorRgb(obj.backgroundColor || '#fef08a', sheetBgRgb);
+  doc.setFillColor(...bgCol.rgb);
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(Math.max(0.15, 0.8 * vp.scalePxToMm));
+
+  if (Math.abs(rotDeg) > 0.25) {
+    const corners: [number, number][] = [
+      rotatePointAround(obj.x, obj.y, cxWorld, cyWorld, rotDeg),
+      rotatePointAround(obj.x + w, obj.y, cxWorld, cyWorld, rotDeg),
+      rotatePointAround(obj.x + w, obj.y + h, cxWorld, cyWorld, rotDeg),
+      rotatePointAround(obj.x, obj.y + h, cxWorld, cyWorld, rotDeg),
+    ];
+    drawPolygonWorld(doc, corners, toX, toY, 'FD');
+  } else {
+    doc.roundedRect(
+      toX(obj.x),
+      toY(obj.y),
+      w * vp.scalePxToMm,
+      h * vp.scalePxToMm,
+      6 * vp.scalePxToMm,
+      6 * vp.scalePxToMm,
+      'FD'
+    );
+  }
+
+  const text = typeof obj.content === 'string' ? obj.content : '';
+  if (!text.trim()) return;
+  const fs = obj.fontSize || 14;
+  const pt = Math.max(4.5, fs * vp.scalePxToMm * 2.83465);
+  const txtCol = parseColorRgb(obj.textColor || '#1e293b', bgCol.rgb);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(pt);
+  doc.setTextColor(...txtCol.rgb);
+
+  const pad = 12;
+  const maxWidthMm = Math.max(8, (w - pad * 2) * vp.scalePxToMm);
+  const lineH = fs * 1.375;
+  let curY = obj.y + pad + fs * 0.92;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const lines: string[] = rawLine.length === 0 ? [''] : doc.splitTextToSize(rawLine, maxWidthMm);
+    for (const ln of lines) {
+      if (curY > obj.y + h - pad * 0.3) break;
+      if (ln) {
+        const [rx, ry] =
+          Math.abs(rotDeg) > 0.25
+            ? rotatePointAround(obj.x + pad, curY, cxWorld, cyWorld, rotDeg)
+            : [obj.x + pad, curY];
+        if (Math.abs(rotDeg) > 0.25) {
+          doc.text(ln, toX(rx), toY(ry), { angle: -rotDeg });
+        } else {
+          doc.text(ln, toX(rx), toY(ry));
+        }
+      }
+      curY += lineH;
+    }
+  }
+}
+
+function detectImageFormat(src: string): 'PNG' | 'JPEG' | 'WEBP' {
+  const lower = src.slice(0, 48).toLowerCase();
+  if (lower.includes('image/jpeg') || lower.includes('image/jpg')) return 'JPEG';
+  if (lower.includes('image/webp')) return 'WEBP';
+  return 'PNG';
+}
+
+async function embedFallbackRaster(
+  doc: jsPDF,
+  obj: CanvasObject,
+  dataUrl: string,
+  boxW: number,
+  boxH: number,
+  vp: PdfViewportSpec,
+  offsetX = 0,
+  offsetY = 0
+): Promise<void> {
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+  const fmt = detectImageFormat(dataUrl);
+  const rotDeg = obj.rotation || 0;
+  const drawX = obj.x + offsetX;
+  const drawY = obj.y + offsetY;
+
+  if (Math.abs(rotDeg) <= 0.25) {
+    doc.addImage(
+      dataUrl,
+      fmt,
+      toX(drawX),
+      toY(drawY),
+      boxW * vp.scalePxToMm,
+      boxH * vp.scalePxToMm
+    );
+    return;
+  }
+
+  // Si está rotado y hay DOM disponible, rasteriza rotación centrada limpia
+  if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
+    try {
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = (e) => reject(e);
+        img.src = dataUrl;
+      });
+      const rad = (rotDeg * Math.PI) / 180;
+      const absCos = Math.abs(Math.cos(rad));
+      const absSin = Math.abs(Math.sin(rad));
+      const rotW = boxW * absCos + boxH * absSin;
+      const rotH = boxW * absSin + boxH * absCos;
+      const scale = Math.max(1, Math.min(3, img.width / Math.max(1, boxW)));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(rotW * scale));
+      canvas.height = Math.max(1, Math.round(rotH * scale));
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.rotate(rad);
+        ctx.drawImage(
+          img,
+          (-boxW * scale) / 2,
+          (-boxH * scale) / 2,
+          boxW * scale,
+          boxH * scale
+        );
+        const rotDataUrl = canvas.toDataURL('image/png');
+        canvas.width = 0;
+        canvas.height = 0;
+        // V1.11.9-16: Centrar usando drawX/drawY para respetar offsetX/offsetY en objetos rotados
+        const cx = drawX + boxW / 2;
+        const cy = drawY + boxH / 2;
+        doc.addImage(
+          rotDataUrl,
+          'PNG',
+          toX(cx - rotW / 2),
+          toY(cy - rotH / 2),
+          rotW * vp.scalePxToMm,
+          rotH * vp.scalePxToMm
+        );
+        return;
+      }
+    } catch {
+      // Si falla rotación en canvas, incrusta caja base sin girar
+    }
+  }
+
+  doc.addImage(
+    dataUrl,
+    fmt,
+    toX(drawX),
+    toY(drawY),
+    boxW * vp.scalePxToMm,
+    boxH * vp.scalePxToMm
+  );
+}
+
+// V1.11.9-16: Capa de texto invisible seleccionable/buscable sobre ecuaciones rasterizadas
+function renderEquationSearchableTextLayer(
+  doc: jsPDF,
+  obj: EquationObject,
+  vp: PdfViewportSpec
+): void {
+  const searchText = latexToSearchablePdfText(obj.latex || '');
+  if (!searchText) return;
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+  const boxW = Math.max(16, obj.width);
+  const boxH = Math.max(14, obj.height);
+  const maxWidthMm = Math.max(4, (boxW - 4) * vp.scalePxToMm);
+  const basePt = Math.max(4.5, (obj.fontSize || 14) * vp.scalePxToMm * 2.83465);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(basePt);
+  const rawWidthMm = doc.getTextWidth(searchText);
+  const fitPt =
+    rawWidthMm > maxWidthMm && rawWidthMm > 0
+      ? Math.max(3.5, basePt * (maxWidthMm / rawWidthMm))
+      : basePt;
+  doc.setFontSize(fitPt);
+
+  const cx = obj.x + boxW / 2;
+  const baselineWorldY = obj.y + boxH / 2 + (fitPt / (vp.scalePxToMm * 2.83465)) * 0.34;
+  const rotDeg = obj.rotation || 0;
+  const [rx, ry] =
+    Math.abs(rotDeg) > 0.25
+      ? rotatePointAround(cx, baselineWorldY, obj.x + boxW / 2, obj.y + boxH / 2, rotDeg)
+      : [cx, baselineWorldY];
+
+  doc.text(searchText, toX(rx), toY(ry), {
+    align: 'center',
+    renderingMode: 'invisible',
+    ...(Math.abs(rotDeg) > 0.25 ? { angle: -rotDeg } : {}),
+  });
+}
+
+// V1.11.9-16: Respaldo vectorial/textual cuando una ecuación se exporta sin DOM disponible
+function renderEquationVectorFallback(
+  doc: jsPDF,
+  obj: EquationObject,
+  vp: PdfViewportSpec,
+  sheetBgRgb: Rgb,
+  resolveColor: (c: string) => string
+): void {
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+  const w = Math.max(16, obj.width);
+  const h = Math.max(14, obj.height);
+  const hasBg = obj.backgroundColor && obj.backgroundColor !== 'transparent';
+  if (hasBg) {
+    const bgCol = parseColorRgb(obj.backgroundColor, sheetBgRgb);
+    if (bgCol.visible) {
+      doc.setFillColor(...bgCol.rgb);
+      doc.roundedRect(
+        toX(obj.x),
+        toY(obj.y),
+        w * vp.scalePxToMm,
+        h * vp.scalePxToMm,
+        3 * vp.scalePxToMm,
+        3 * vp.scalePxToMm,
+        'F'
+      );
+    }
+  }
+  const label = latexToSearchablePdfText(obj.latex || '') || sanitizePdfWinAnsiText(obj.latex || '');
+  if (!label) return;
+  const rawCol = hasBg ? obj.color : resolveColor(obj.color);
+  const col = parseColorRgb(rawCol, sheetBgRgb);
+  const basePt = Math.max(5, (obj.fontSize || 14) * vp.scalePxToMm * 2.83465);
+  doc.setFont('times', 'italic');
+  doc.setFontSize(basePt);
+  const maxWidthMm = Math.max(6, (w - 4) * vp.scalePxToMm);
+  const measured = doc.getTextWidth(label);
+  const fitPt =
+    measured > maxWidthMm && measured > 0 ? Math.max(4, basePt * (maxWidthMm / measured)) : basePt;
+  doc.setFontSize(fitPt);
+  doc.setTextColor(...col.rgb);
+  const rotDeg = obj.rotation || 0;
+  doc.text(label, toX(obj.x + w / 2), toY(obj.y + h / 2 + (obj.fontSize || 14) * 0.34), {
+    align: 'center',
+    ...(Math.abs(rotDeg) > 0.25 ? { angle: -rotDeg } : {}),
+  });
+}
+
+// V1.11.9-16: Capa de texto invisible seleccionable/buscable para cajas de texto con matemáticas inline o fuentes decorativas
+function renderTextSearchableFallbackLayer(
+  doc: jsPDF,
+  obj: TextObject,
+  vp: PdfViewportSpec
+): void {
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+  const domMeasure = getTextDomMeasure(obj);
+  const isAuto = resolveTextWidthMode(obj) === 'auto';
+  const boxW = domMeasure
+    ? domMeasure.width
+    : isAuto
+    ? Math.max(64, Math.min(TEXT_AUTO_MAX_WIDTH, obj.width || TEXT_AUTO_MAX_WIDTH))
+    : Math.max(20, obj.width);
+  const boxH = domMeasure ? domMeasure.height : Math.max(20, obj.height);
+  const defaults = getDefaultRunStyle(obj);
+  const safeAlign = normalizeTextAlign(obj.align, 'left');
+  const paragraphs = normalizarContenidoTexto(
+    Array.isArray(obj.paragraphs) && obj.paragraphs.length > 0 ? obj.paragraphs : obj.content,
+    defaults,
+    safeAlign
+  );
+  const padPx = 8;
+  const maxWidthMm = Math.max(8, (boxW - padPx * 2) * vp.scalePxToMm);
+  const rotDeg = obj.rotation || 0;
+  const cxWorld = obj.x + boxW / 2;
+  const cyWorld = obj.y + boxH / 2;
+  let cursorYWorld = obj.y + padPx;
+
+  paragraphs.forEach((p, pIdx) => {
+    const prefix =
+      obj.listStyle === 'bullet' ? '- ' : obj.listStyle === 'numbered' ? `${pIdx + 1}. ` : '';
+    const runs = Array.isArray(p.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
+    const plain =
+      prefix +
+      runs
+        .map((r) => (r.math ? latexToSearchablePdfText(r.math.latex) : sanitizePdfWinAnsiText(r.text || '')))
+        .join('');
+    const fs = runs.reduce((m, r) => Math.max(m, resolveRunStyle(r, defaults).fontSize), defaults.fontSize);
+    const pt = Math.max(4, fs * vp.scalePxToMm * 2.83465);
+    doc.setFont(mapFontToPdf(defaults.fontFamily), pdfFontStyle(defaults.bold, defaults.italic));
+    doc.setFontSize(pt);
+    const wrapped: string[] = plain.trim() ? doc.splitTextToSize(plain.trim(), maxWidthMm) : [''];
+    for (const line of wrapped) {
+      if (line.trim()) {
+        const baselineYWorld = cursorYWorld + fs * 0.92;
+        const [rx, ry] =
+          Math.abs(rotDeg) > 0.25
+            ? rotatePointAround(obj.x + padPx, baselineYWorld, cxWorld, cyWorld, rotDeg)
+            : [obj.x + padPx, baselineYWorld];
+        doc.text(line, toX(rx), toY(ry), {
+          renderingMode: 'invisible',
+          ...(Math.abs(rotDeg) > 0.25 ? { angle: -rotDeg } : {}),
+        });
+      }
+      cursorYWorld += fs * 1.375;
+    }
+  });
+}
+
+/**
+ * V1.11.9-16: Renderiza una página completa del PDF mediante vectores puros, texto seleccionable
+ * y respaldo rasterizado selectivo únicamente para objetos complejos (ecuaciones, gráficas, tablas, fuentes decorativas).
+ */
+export async function renderBoardPageToVectorPdf(
+  doc: jsPDF,
+  ctx: PdfExportContext,
+  vp: PdfViewportSpec,
+  bgMode: PdfExportBgMode,
+  captureHelper?: PdfRasterCaptureHelper
+): Promise<void> {
+  const { board, settings, cadConfig = DEFAULT_CAD_CONFIG } = ctx;
+  const { sheetBgRgb, sheetBgHex, hasFrame, shouldClipToFrame, pageFrame } =
+    renderBackgroundPatternAndAxesVector(doc, board, settings, bgMode, vp);
+
+  const adaptStrokeColors = Boolean(settings?.adaptStrokeColorsToCanvasBg ?? true);
+  const resolveColor = (color: string): string => {
+    if (!adaptStrokeColors) return color;
+    const refBg = bgMode === 'board' ? sheetBgHex : '#ffffff';
+    return adaptStrokeColorForCanvasBg(color, refBg);
+  };
+
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+
+  const hiddenLayerIds = new Set(
+    (board.layers || []).filter((l) => !l.visible).map((l) => l.id)
+  );
+  const totalSheets = vp.totalSheets ?? 1;
+  const pageWidthPx = vp.worldW;
+  const pageHeightPx = vp.worldH;
+
+  const objectsToRender = board.objects
+    .filter((o) => {
+      if (hiddenLayerIds.has(o.layerId)) return false;
+      if (
+        shouldClipToFrame &&
+        vp.isFixedPage &&
+        vp.sheetIndex !== undefined &&
+        totalSheets > 1
+      ) {
+        const ownerIdx = findSheetIndexForObject(o, totalSheets, pageWidthPx, pageHeightPx);
+        if (ownerIdx >= 0 && ownerIdx !== vp.sheetIndex) return false;
+      }
+      const bounds = getRotatedObjectWorldBounds(o);
+      return boxesIntersect(
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        vp.worldOriginX - 40,
+        vp.worldOriginY - 40,
+        vp.worldW + 80,
+        vp.worldH + 80
+      );
+    })
+    .sort((a, b) => a.zIndex - b.zIndex);
+
+  if (shouldClipToFrame && pageFrame) {
+    doc.saveGraphicsState();
+    doc.rect(
+      pageFrame.x * vp.scalePxToMm,
+      pageFrame.y * vp.scalePxToMm,
+      pageFrame.width * vp.scalePxToMm,
+      pageFrame.height * vp.scalePxToMm,
+      null
+    );
+    doc.clip();
+    doc.discardPath();
+  }
+
+  const GStateCtor = (doc as unknown as { GState?: new (p: Record<string, unknown>) => unknown })
+    .GState;
+
+  for (const obj of objectsToRender) {
+    const opacity = typeof obj.opacity === 'number' ? Math.max(0, Math.min(1, obj.opacity)) : 1;
+    const useOpacityState = Boolean(opacity < 0.99 && GStateCtor);
+    if (useOpacityState && GStateCtor) {
+      doc.saveGraphicsState();
+      doc.setGState(
+        new GStateCtor({
+          opacity,
+          'stroke-opacity': opacity,
+        }) as never
+      );
+    }
+
+    try {
+      if (obj.type === 'stroke') {
+        const svg = buildStrokeSvgMarkup(obj, resolveColor);
+        if (svg) {
+          renderSvgToPdf(
+            doc,
+            svg.markup,
+            toX(obj.x),
+            toY(obj.y),
+            svg.w * vp.scalePxToMm,
+            svg.h * vp.scalePxToMm
+          );
+        }
+      } else if (obj.type === 'shape') {
+        const svg = buildShapeSvgMarkup(obj, resolveColor);
+        renderSvgToPdf(
+          doc,
+          svg.markup,
+          toX(obj.x),
+          toY(obj.y),
+          svg.w * vp.scalePxToMm,
+          svg.h * vp.scalePxToMm
+        );
+      } else if (obj.type === 'line') {
+        const svg = buildLineSvgMarkup(obj, resolveColor);
+        renderSvgToPdf(
+          doc,
+          svg.markup,
+          toX(obj.x),
+          toY(obj.y),
+          svg.w * vp.scalePxToMm,
+          svg.h * vp.scalePxToMm
+        );
+      } else if (obj.type === 'dimension') {
+        if (!needsDimensionRasterFallback(obj)) {
+          const svg = buildDimensionSvgMarkup(obj, cadConfig, resolveColor);
+          renderSvgToPdf(
+            doc,
+            svg.markup,
+            toX(obj.x),
+            toY(obj.y),
+            svg.w * vp.scalePxToMm,
+            svg.h * vp.scalePxToMm
+          );
+        } else if (captureHelper) {
+          const cap = await captureHelper.captureObjectFallback(obj);
+          if (cap) {
+            await embedFallbackRaster(doc, obj, cap.dataUrl, cap.widthPx, cap.heightPx, vp);
+          }
+        }
+      } else if (obj.type === 'text') {
+        if (!needsTextRasterFallback(obj)) {
+          renderTextObjectVector(doc, obj, vp, sheetBgRgb, resolveColor);
+        } else if (captureHelper) {
+          const cap = await captureHelper.captureObjectFallback(obj);
+          if (cap) {
+            await embedFallbackRaster(
+              doc,
+              obj,
+              cap.dataUrl,
+              cap.widthPx,
+              cap.heightPx,
+              vp,
+              cap.offsetX,
+              cap.offsetY
+            );
+            renderTextSearchableFallbackLayer(doc, obj, vp);
+          } else {
+            renderTextObjectVector(doc, obj, vp, sheetBgRgb, resolveColor);
+          }
+        } else {
+          renderTextObjectVector(doc, obj, vp, sheetBgRgb, resolveColor);
+        }
+      } else if (obj.type === 'equation') {
+        const eqObj = obj as EquationObject;
+        const colorOverride =
+          eqObj.backgroundColor === 'transparent' ? resolveColor(eqObj.color) : undefined;
+        const cap = captureHelper
+          ? await captureHelper.captureObjectFallback(eqObj, { colorOverride })
+          : null;
+        if (cap) {
+          await embedFallbackRaster(
+            doc,
+            eqObj,
+            cap.dataUrl,
+            cap.widthPx,
+            cap.heightPx,
+            vp,
+            cap.offsetX,
+            cap.offsetY
+          );
+          renderEquationSearchableTextLayer(doc, eqObj, vp);
+        } else {
+          renderEquationVectorFallback(doc, eqObj, vp, sheetBgRgb, resolveColor);
+        }
+      } else if (obj.type === 'sticky') {
+        renderStickyObjectVector(doc, obj, vp, sheetBgRgb);
+      } else if (obj.type === 'image') {
+        const imgObj = obj as ImageObject;
+        if (imgObj.src) {
+          await embedFallbackRaster(doc, imgObj, imgObj.src, imgObj.width, imgObj.height, vp);
+        }
+      } else if (obj.type === 'document') {
+        const docObj = obj as DocumentObject;
+        if (docObj.renderedPageDataUrl) {
+          await embedFallbackRaster(
+            doc,
+            docObj,
+            docObj.renderedPageDataUrl,
+            docObj.width,
+            docObj.height,
+            vp
+          );
+        } else if (captureHelper) {
+          const cap = await captureHelper.captureObjectFallback(docObj);
+          if (cap) {
+            await embedFallbackRaster(
+              doc,
+              docObj,
+              cap.dataUrl,
+              cap.widthPx,
+              cap.heightPx,
+              vp,
+              cap.offsetX,
+              cap.offsetY
+            );
+          }
+        }
+      } else if (captureHelper) {
+        // Objetos complejos (graph, table) usan respaldo selectivo por objeto
+        const cap = await captureHelper.captureObjectFallback(obj);
+        if (cap) {
+          await embedFallbackRaster(
+            doc,
+            obj,
+            cap.dataUrl,
+            cap.widthPx,
+            cap.heightPx,
+            vp,
+            cap.offsetX,
+            cap.offsetY
+          );
+        }
+      }
+    } finally {
+      if (useOpacityState) {
+        doc.restoreGraphicsState();
+      }
+    }
+  }
+
+  if (shouldClipToFrame && pageFrame) {
+    doc.restoreGraphicsState();
+  }
+
+  if (hasFrame && pageFrame) {
+    const theme = settings?.theme ?? 'light';
+    const boardTheme = getEffectiveBoardColors(
+      theme,
+      settings?.canvasBgMode ?? 'auto',
+      settings?.canvasBgCustomColor ?? '#ffffff',
+      settings?.customThemeColors
+    );
+    const frameStr =
+      bgMode === 'white' ? 'rgba(15, 23, 42, 0.34)' : getFrameBorderStroke(boardTheme);
+    const frameCol = parseColorRgb(frameStr, sheetBgRgb);
+    if (frameCol.visible) {
+      doc.setDrawColor(...frameCol.rgb);
+      doc.setLineWidth(Math.max(0.2, 1.5 * vp.scalePxToMm));
+      doc.setLineDashPattern([], 0);
+      doc.rect(
+        pageFrame.x * vp.scalePxToMm,
+        pageFrame.y * vp.scalePxToMm,
+        pageFrame.width * vp.scalePxToMm,
+        pageFrame.height * vp.scalePxToMm,
+        'S'
+      );
+    }
+  }
+}

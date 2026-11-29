@@ -1,5 +1,12 @@
 import React from 'react';
-import type { LineKind, Point2D, ShapeKind, StrokeStyle } from '../types/whiteboard';
+import type {
+  LineEndpointCap,
+  LineKind,
+  Point2D,
+  ShapeKind,
+  StrokeStyle,
+} from '../types/whiteboard';
+import { renderEndpointCapSvg, trimPolylineEndpointsForCaps } from './lineCaps';
 
 export interface ShapeCatalogItem {
   kind: ShapeKind;
@@ -160,6 +167,9 @@ export interface ShapeRenderOptions {
   customVertices?: Point2D[];
   flipX?: boolean;
   flipY?: boolean;
+  // V1.11.9-11: Puntas configurables en polilíneas abiertas
+  startCap?: LineEndpointCap;
+  endCap?: LineEndpointCap;
 }
 
 export function renderShapeSvgElement(
@@ -480,20 +490,47 @@ function renderShapeSvgElementInner(
       );
     }
     case 'polyline': {
-      const pts =
+      const rawPts =
         opts.customPoints && opts.customPoints.length > 0
-          ? opts.customPoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
-          : `${pad},${h - pad} ${w * 0.38},${pad} ${w * 0.65},${h * 0.68} ${w - pad},${pad + 4}`;
+          ? opts.customPoints
+          : [
+              { x: pad, y: h - pad },
+              { x: w * 0.38, y: pad },
+              { x: w * 0.65, y: h * 0.68 },
+              { x: w - pad, y: pad + 4 },
+            ];
+      const startCap = opts.startCap ?? 'none';
+      const endCap = opts.endCap ?? 'none';
+      const trimmed =
+        rawPts.length >= 2 && (startCap !== 'none' || endCap !== 'none')
+          ? trimPolylineEndpointsForCaps(rawPts, startCap, endCap, sw)
+          : rawPts;
+      const pts = trimmed.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
       return (
-        <polyline
-          points={pts}
-          fill="none"
-          stroke={stroke}
-          strokeWidth={sw}
-          strokeDasharray={dash}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
+        <g>
+          <polyline
+            points={pts}
+            fill="none"
+            stroke={stroke}
+            strokeWidth={sw}
+            strokeDasharray={dash}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          {rawPts.length >= 2 &&
+            startCap !== 'none' &&
+            renderEndpointCapSvg(startCap, rawPts[1], rawPts[0], stroke, sw, 'pl-cap-s')}
+          {rawPts.length >= 2 &&
+            endCap !== 'none' &&
+            renderEndpointCapSvg(
+              endCap,
+              rawPts[rawPts.length - 2],
+              rawPts[rawPts.length - 1],
+              stroke,
+              sw,
+              'pl-cap-e'
+            )}
+        </g>
       );
     }
 

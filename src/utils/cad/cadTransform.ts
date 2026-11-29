@@ -17,11 +17,17 @@ import {
   buildLineObjectFromWorldEndpoints,
   buildPolylineShapeFromWorldPoints,
   buildShapeObjectFromWorldPolygon,
+  getLineWorldSegments,
   getShapeCutPolygonWorld,
   getShapeEditableGeometry,
   localToWorld,
 } from '../geometryCad';
 import { is3DSolidShape } from '../shapeRenderer';
+import {
+  expandBoundsForEndpointCap,
+  resolveLineEndpointCaps,
+  resolvePolylineCaps,
+} from '../lineCaps';
 import {
   clampTextFontSize,
   getDefaultRunStyle,
@@ -540,6 +546,7 @@ export function joinCompatibleSegments(
     ) {
       const s = localToWorld(obj.startPoint, obj);
       const e = localToWorld(obj.endPoint, obj);
+      const { startCap, endCap } = resolveLineEndpointCaps(obj);
       chains.push({
         sourceIds: [obj.id],
         pts: [s, e],
@@ -561,16 +568,19 @@ export function joinCompatibleSegments(
           fillColor: 'transparent',
           strokeWidth: obj.strokeWidth,
           strokeStyle: obj.strokeStyle,
+          startCap,
+          endCap,
         },
       });
     } else if (obj.type === 'shape' && obj.shapeKind === 'polyline') {
       const geom = getShapeCutPolygonWorld(obj);
       if (geom && !geom.closed && geom.pts.length >= 2) {
+        const { startCap, endCap } = resolvePolylineCaps(obj);
         chains.push({
           sourceIds: [obj.id],
           pts: [...geom.pts],
           groupId: obj.groupId,
-          template: { ...obj, rotation: 0 },
+          template: { ...obj, rotation: 0, startCap, endCap },
         });
       }
     }
@@ -593,25 +603,41 @@ export function joinCompatibleSegments(
         const aTail = A.pts[A.pts.length - 1];
         const bHead = B.pts[0];
         const bTail = B.pts[B.pts.length - 1];
+        const aCaps = resolvePolylineCaps(A.template);
+        const bCaps = resolvePolylineCaps(B.template);
 
         let combinedPts: Point2D[] | null = null;
+        let nextStartCap = aCaps.startCap;
+        let nextEndCap = bCaps.endCap;
         if (dist(aTail, bHead) <= tol) {
           combinedPts = [...A.pts, ...B.pts.slice(1)];
+          nextStartCap = aCaps.startCap;
+          nextEndCap = bCaps.endCap;
         } else if (dist(aTail, bTail) <= tol) {
           const revB = [...B.pts].reverse();
           combinedPts = [...A.pts, ...revB.slice(1)];
+          nextStartCap = aCaps.startCap;
+          nextEndCap = bCaps.startCap;
         } else if (dist(aHead, bTail) <= tol) {
           combinedPts = [...B.pts, ...A.pts.slice(1)];
+          nextStartCap = bCaps.startCap;
+          nextEndCap = aCaps.endCap;
         } else if (dist(aHead, bHead) <= tol) {
           const revA = [...A.pts].reverse();
           combinedPts = [...revA, ...B.pts.slice(1)];
+          nextStartCap = aCaps.endCap;
+          nextEndCap = bCaps.endCap;
         }
 
         if (combinedPts) {
           chains[i] = {
             sourceIds: [...A.sourceIds, ...B.sourceIds],
             pts: combinedPts,
-            template: A.template,
+            template: {
+              ...A.template,
+              startCap: nextStartCap,
+              endCap: nextEndCap,
+            },
             groupId: A.groupId && A.groupId === B.groupId ? A.groupId : undefined,
           };
           chains.splice(j, 1);
@@ -705,6 +731,7 @@ export function createPolylineFromSelectedSegments(
     if (obj.type === 'line' && obj.lineKind !== 'connector' && obj.lineKind !== 'orthogonal') {
       const s = localToWorld(obj.startPoint, obj);
       const e = localToWorld(obj.endPoint, obj);
+      const { startCap, endCap } = resolveLineEndpointCaps(obj);
       segItems.push({
         id: obj.id,
         pts: [s, e],
@@ -726,16 +753,19 @@ export function createPolylineFromSelectedSegments(
           fillColor: 'transparent',
           strokeWidth: obj.strokeWidth,
           strokeStyle: obj.strokeStyle,
+          startCap,
+          endCap,
         },
       });
     } else if (obj.type === 'shape' && obj.shapeKind === 'polyline') {
       const geom = getShapeCutPolygonWorld(obj);
       if (geom && !geom.closed && geom.pts.length >= 2) {
+        const { startCap, endCap } = resolvePolylineCaps(obj);
         segItems.push({
           id: obj.id,
           pts: [...geom.pts],
           groupId: obj.groupId,
-          template: { ...obj, rotation: 0 },
+          template: { ...obj, rotation: 0, startCap, endCap },
         });
       }
     }
@@ -748,6 +778,8 @@ export function createPolylineFromSelectedSegments(
   const dist = (a: Point2D, b: Point2D) => Math.hypot(a.x - b.x, a.y - b.y);
   const used = new Set<number>([0]);
   const combinedPts: Point2D[] = [...segItems[0].pts];
+  const headCap = resolvePolylineCaps(segItems[0].template).startCap;
+  let tailCap = resolvePolylineCaps(segItems[0].template).endCap;
 
   while (used.size < segItems.length) {
     const tail = combinedPts[combinedPts.length - 1];
@@ -775,6 +807,8 @@ export function createPolylineFromSelectedSegments(
     if (bestIdx === -1) break;
     used.add(bestIdx);
     const nextPts = bestReverse ? [...segItems[bestIdx].pts].reverse() : segItems[bestIdx].pts;
+    const itemCaps = resolvePolylineCaps(segItems[bestIdx].template);
+    tailCap = bestReverse ? itemCaps.startCap : itemCaps.endCap;
     for (const pt of nextPts) {
       if (dist(combinedPts[combinedPts.length - 1], pt) > 0.5) {
         combinedPts.push(pt);
@@ -788,7 +822,7 @@ export function createPolylineFromSelectedSegments(
     : undefined;
 
   const newPoly = buildPolylineShapeFromWorldPoints(
-    segItems[0].template,
+    { ...segItems[0].template, startCap: headCap, endCap: tailCap },
     combinedPts,
     uid('shp'),
     startZIndex
@@ -927,6 +961,96 @@ export interface WorldBoxRect {
  * Calcula la envolvente AABB en coordenadas de mundo teniendo en cuenta la rotación del objeto.
  */
 export function getRotatedObjectWorldBounds(obj: CanvasObject): WorldBoxRect {
+  // V1.11.9-20 / V1.11.9-11: En líneas, calcula envolvente exacta incluyendo cualquier tipo de punta
+  if (obj.type === 'line') {
+    const { pts } = getLineWorldSegments(obj);
+    if (pts.length > 0) {
+      const strokePad = Math.max(2, (obj.strokeWidth || 2) / 2);
+      const b = {
+        minX: Infinity,
+        minY: Infinity,
+        maxX: -Infinity,
+        maxY: -Infinity,
+      };
+      for (const p of pts) {
+        b.minX = Math.min(b.minX, p.x - strokePad);
+        b.minY = Math.min(b.minY, p.y - strokePad);
+        b.maxX = Math.max(b.maxX, p.x + strokePad);
+        b.maxY = Math.max(b.maxY, p.y + strokePad);
+      }
+      if (pts.length >= 2) {
+        const { startCap, endCap } = resolveLineEndpointCaps(obj);
+        const startFrom =
+          pts.find((p, i) => i > 0 && Math.hypot(p.x - pts[0].x, p.y - pts[0].y) > 1e-4) ||
+          pts[1];
+        const endFrom =
+          [...pts]
+            .reverse()
+            .find(
+              (p, i) =>
+                i > 0 &&
+                Math.hypot(p.x - pts[pts.length - 1].x, p.y - pts[pts.length - 1].y) > 1e-4
+            ) || pts[pts.length - 2];
+        expandBoundsForEndpointCap(b, startCap, startFrom, pts[0], obj.strokeWidth);
+        expandBoundsForEndpointCap(
+          b,
+          endCap,
+          endFrom,
+          pts[pts.length - 1],
+          obj.strokeWidth
+        );
+      }
+      return {
+        x: b.minX,
+        y: b.minY,
+        width: Math.max(1, b.maxX - b.minX),
+        height: Math.max(1, b.maxY - b.minY),
+      };
+    }
+  }
+
+  if (obj.type === 'shape' && obj.shapeKind === 'polyline') {
+    const rawPts =
+      obj.customPoints && obj.customPoints.length >= 2 ? obj.customPoints : [];
+    const { startCap, endCap } = resolvePolylineCaps(obj);
+    if (rawPts.length >= 2 && (startCap !== 'none' || endCap !== 'none')) {
+      const worldPts = rawPts.map((pt) => localToWorld(pt, obj));
+      const strokePad = Math.max(2, (obj.strokeWidth || 2) / 2);
+      const b = {
+        minX: Infinity,
+        minY: Infinity,
+        maxX: -Infinity,
+        maxY: -Infinity,
+      };
+      for (const p of worldPts) {
+        b.minX = Math.min(b.minX, p.x - strokePad);
+        b.minY = Math.min(b.minY, p.y - strokePad);
+        b.maxX = Math.max(b.maxX, p.x + strokePad);
+        b.maxY = Math.max(b.maxY, p.y + strokePad);
+      }
+      expandBoundsForEndpointCap(
+        b,
+        startCap,
+        worldPts[1],
+        worldPts[0],
+        obj.strokeWidth
+      );
+      expandBoundsForEndpointCap(
+        b,
+        endCap,
+        worldPts[worldPts.length - 2],
+        worldPts[worldPts.length - 1],
+        obj.strokeWidth
+      );
+      return {
+        x: b.minX,
+        y: b.minY,
+        width: Math.max(1, b.maxX - b.minX),
+        height: Math.max(1, b.maxY - b.minY),
+      };
+    }
+  }
+
   const rot = obj.rotation || 0;
   if (Math.abs(rot % 360) < 1e-5) {
     return {

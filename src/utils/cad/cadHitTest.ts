@@ -16,6 +16,11 @@ import {
 } from '../geometryCad';
 import { computeDimensionMetrics, type DimensionMetrics } from './cadDimensions';
 import { getObjectExpandedBounds, queryObjectsInWorldBox } from './cadSpatialIndex';
+import {
+  isPointOnEndpointCap,
+  resolveLineEndpointCaps,
+  resolvePolylineCaps,
+} from '../lineCaps';
 
 export interface TightWorldBounds {
   minX: number;
@@ -52,6 +57,7 @@ export function getCachedDimensionMetrics(
     dim.fontSize ?? 12,
     dim.fontFamily ?? '',
     dim.textOverride ?? '',
+    dim.textOffsetX ?? 0,
     cadConfig.unit,
     cadConfig.decimals,
     cadConfig.originX,
@@ -702,7 +708,30 @@ function isPointOnShapeHitbox(
             { x: w * 0.65, y: h * 0.68 },
             { x: w - pad, y: pad + 4 },
           ];
-    return minDistanceToPolyline(lp, pts, false) <= tolWorld;
+    if (minDistanceToPolyline(lp, pts, false) <= tolWorld) return true;
+    const { startCap, endCap } = resolvePolylineCaps(obj);
+    if (pts.length >= 2) {
+      if (
+        startCap !== 'none' &&
+        isPointOnEndpointCap(lp, startCap, pts[1], pts[0], sw, safeZoom)
+      ) {
+        return true;
+      }
+      if (
+        endCap !== 'none' &&
+        isPointOnEndpointCap(
+          lp,
+          endCap,
+          pts[pts.length - 2],
+          pts[pts.length - 1],
+          sw,
+          safeZoom
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   if (obj.shapeKind === 'semicircle') {
@@ -763,6 +792,10 @@ function isPointOnShapeHitbox(
     return minDistanceToPolyline(rawLocal, editable.vertices, editable.closed) <= tolWorld;
   }
 
+  if (!hasFill) {
+    return distanceToRoundedRectBorderLocal(rawLocal, pad, pad, iw, ih, 0) <= tolWorld;
+  }
+
   return (
     rawLocal.x >= -tolWorld &&
     rawLocal.x <= w + tolWorld &&
@@ -771,36 +804,81 @@ function isPointOnShapeHitbox(
   );
 }
 
+// V1.11.9-20: Prueba geométrica exacta sobre el triángulo real de cada punta de flecha
+function isPointInArrowHeadPolygon(
+  worldPt: Point2D,
+  from: Point2D,
+  to: Point2D,
+  headLen: number,
+  edgeTol: number
+): boolean {
+  const ang = Math.atan2(to.y - from.y, to.x - from.x);
+  const tri: Point2D[] = [
+    to,
+    {
+      x: to.x - headLen * Math.cos(ang - Math.PI / 6),
+      y: to.y - headLen * Math.sin(ang - Math.PI / 6),
+    },
+    {
+      x: to.x - headLen * Math.cos(ang + Math.PI / 6),
+      y: to.y - headLen * Math.sin(ang + Math.PI / 6),
+    },
+  ];
+  return pointInPolygon(worldPt, tri) || minDistanceToPolyline(worldPt, tri, true) <= edgeTol;
+}
+
 function isPointOnLineHitbox(
   worldPt: Point2D,
   obj: LineObject,
   safeZoom: number
 ): boolean {
+  // V1.11.9-20 / V1.11.9-11: Hitbox centrado en el trazo visible y sus puntas configurables
   const sw = Math.max(1, obj.strokeWidth || 2);
-  const tolWorld = Math.max(5 / safeZoom, sw / 2 + 4 / safeZoom);
+  const tolWorld = sw / 2 + 3.5 / safeZoom;
   const { pts } = getLineWorldSegments(obj);
+  if (pts.length === 0) return false;
   if (minDistanceToPolyline(worldPt, pts, false) <= tolWorld) {
     return true;
   }
-  if (
-    obj.lineKind === 'arrow' ||
-    obj.lineKind === 'double-arrow' ||
-    obj.lineKind === 'vector'
-  ) {
-    const headLen = Math.max(8, sw * 3.5);
-    if (pts.length >= 2) {
-      const a = pts[pts.length - 2];
-      const b = pts[pts.length - 1];
-      if (Math.hypot(worldPt.x - b.x, worldPt.y - b.y) <= headLen * 0.75 + tolWorld) {
-        return true;
-      }
-      if (obj.lineKind === 'double-arrow') {
-        const s = pts[0];
-        if (Math.hypot(worldPt.x - s.x, worldPt.y - s.y) <= headLen * 0.75 + tolWorld) {
-          return true;
-        }
-      }
-      void a;
+  const { startCap, endCap } = resolveLineEndpointCaps(obj);
+  if (pts.length >= 2) {
+    const startFrom =
+      pts.find((p, i) => i > 0 && Math.hypot(p.x - pts[0].x, p.y - pts[0].y) > 1e-4) || pts[1];
+    const endFrom =
+      [...pts]
+        .reverse()
+        .find(
+          (p, i) =>
+            i > 0 &&
+            Math.hypot(p.x - pts[pts.length - 1].x, p.y - pts[pts.length - 1].y) > 1e-4
+        ) || pts[pts.length - 2];
+
+    if (
+      startCap !== 'none' &&
+      isPointOnEndpointCap(worldPt, startCap, startFrom, pts[0], sw, safeZoom)
+    ) {
+      return true;
+    }
+    if (
+      endCap !== 'none' &&
+      isPointOnEndpointCap(worldPt, endCap, endFrom, pts[pts.length - 1], sw, safeZoom)
+    ) {
+      return true;
+    }
+  }
+  if (obj.lineKind === 'segment' && pts.length >= 2) {
+    const checkTick = (at: Point2D, other: Point2D) => {
+      const ang = Math.atan2(other.y - at.y, other.x - at.x) + Math.PI / 2;
+      const tick = 6;
+      const tA = { x: at.x - tick * Math.cos(ang), y: at.y - tick * Math.sin(ang) };
+      const tB = { x: at.x + tick * Math.cos(ang), y: at.y + tick * Math.sin(ang) };
+      return pointToSegmentDistance(worldPt, tA, tB).dist <= tolWorld;
+    };
+    if (
+      (startCap === 'none' && checkTick(pts[0], pts[1])) ||
+      (endCap === 'none' && checkTick(pts[pts.length - 1], pts[pts.length - 2]))
+    ) {
+      return true;
     }
   }
   return false;
@@ -852,8 +930,8 @@ export function isPointOnObjectTightHitbox(
       return minDistanceToPolyline(lp, obj.points, false) <= tolWorld;
     }
 
-    // Textos, ecuaciones, notas, imágenes, documentos, gráficas y tablas usan su caja rotada (+ tolerancia ligera)
-    const boxTol = 5 / safeZoom;
+    // V1.11.9-4: Textos, ecuaciones, notas, imágenes, documentos, gráficas y tablas con margen ajustado de ~3 px en pantalla
+    const boxTol = 3 / safeZoom;
     const lp = worldToLocal(worldPt, obj);
     const w = Math.max(1, obj.width);
     const h = Math.max(1, obj.height);

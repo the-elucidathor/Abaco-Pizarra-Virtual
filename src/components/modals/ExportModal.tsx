@@ -12,7 +12,13 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import type { Board, CanvasObject, WhiteboardProject } from '../../types/whiteboard';
+import type {
+  AppSettings,
+  Board,
+  CanvasObject,
+  WhiteboardProject,
+} from '../../types/whiteboard';
+import type { CadDraftingConfig } from '../../types/cad';
 import {
   type ExportBackgroundMode,
   copyElementAsPngToClipboard,
@@ -43,6 +49,8 @@ export interface ExportCropRect {
 interface ExportModalProps {
   project: WhiteboardProject;
   board: Board;
+  settings?: AppSettings;
+  cadConfig?: CadDraftingConfig;
   activeSheetIndex?: number;
   selectedIds: string[];
   stageElement: HTMLElement | null;
@@ -55,6 +63,8 @@ interface ExportModalProps {
 export const ExportModal: React.FC<ExportModalProps> = ({
   project,
   board,
+  settings,
+  cadConfig,
   activeSheetIndex = 0,
   selectedIds,
   stageElement,
@@ -186,6 +196,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     try {
       const cropRect = resolveActiveCropRect();
       const captureOpts = { excludeFrame: scope === 'selection' };
+      const pdfContext = { board, settings, cadConfig };
       if (!cropRect && isFixedPage && board.pageWidth && board.pageHeight) {
         await exportFixedSheetsToPdf(
           stageElement,
@@ -194,7 +205,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           sheetYs,
           `${safeBaseName}.pdf`,
           bgMode,
-          scale
+          scale,
+          pdfContext
         );
       } else {
         await exportElementToPdf(
@@ -203,13 +215,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           cropRect,
           bgMode,
           scale,
-          captureOpts
+          captureOpts,
+          pdfContext
         );
       }
       setFeedback(
         !cropRect && isFixedPage && totalSheets > 1
-          ? `PDF de ${totalSheets} hojas exportado correctamente.`
-          : 'Documento PDF exportado correctamente.'
+          ? `PDF vectorial de ${totalSheets} hojas exportado correctamente.`
+          : 'Documento PDF vectorial exportado correctamente.'
       );
     } finally {
       setBusy(false);

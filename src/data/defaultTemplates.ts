@@ -39,6 +39,9 @@ export const DEFAULT_TOOL_OPTIONS: ToolOptions = {
   eraserRadius: 18,
   shapeKind: 'rectangle',
   lineKind: 'arrow',
+  // V1.11.9-11: Puntas por defecto coherentes con la herramienta Flecha
+  lineStartCap: 'none',
+  lineEndCap: 'arrow',
   shapeStrokeColor: '#1e293b',
   shapeFillColor: 'transparent',
   shapeStrokeWidth: 2,

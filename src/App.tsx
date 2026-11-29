@@ -6,6 +6,7 @@ import { RightInspector } from './components/RightInspector';
 import { BottomBar } from './components/BottomBar';
 import { CanvasStage } from './components/CanvasStage';
 import { EquationRibbonBar } from './components/EquationRibbonBar';
+import { TextRibbonBar } from './components/TextRibbonBar';
 import type { ExportCropRect } from './components/modals/ExportModal';
 import type {
   ArrayModalKind,
@@ -89,12 +90,19 @@ import type {
   GraphObject,
   GroupRecord,
   Layer,
+  LineKind,
   Point2D,
   TextObject,
   ToolId,
   ToolOptions,
   WhiteboardProject,
 } from './types/whiteboard';
+import {
+  LINE_QUICK_VARIANTS,
+  type LineQuickVariantId,
+  getDefaultCapsForLineKind,
+  syncLineKindAndStrokeStyle,
+} from './utils/lineCaps';
 import type {
   ActiveInlineEquationSession,
   InlineEquationRequest,
@@ -310,6 +318,10 @@ export default function App() {
   const handleContextMenuWorldPos = useCallback((pt: Point2D | null) => {
     contextMenuWorldRef.current = pt;
   }, []);
+  // V1.11.9-fix: Callback estable para evitar re-renders o reinicios de interacción en CanvasStage
+  const handleResolvedCursorChange = useCallback((cursor: CadResolvedCursor | null) => {
+    lastResolvedCursorRef.current = cursor;
+  }, []);
   const lastSeenImageDigestRef = useRef<{ digest: string; seenAt: number } | null>(null);
   const [cursorWorld, setCursorWorld] = useState<Point2D>({ x: 0, y: 0 });
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
@@ -346,6 +358,13 @@ export default function App() {
   // V1.11.8-7d / V1.11.8-8: Subselección en editor de ecuaciones e instantánea para vista previa de color en cinta
   const [equationSelection, setEquationSelection] = useState<MathSelectionRange | null>(null);
   const eqRibbonColorSnapRef = useRef<CanvasObject[] | null>(null);
+  // V1.11.9-18 / V1.11.9-19: Cinta de texto, instantánea de color y desplazamiento mínimo sin salto de lienzo
+  const textRibbonColorSnapRef = useRef<TextObject['paragraphs'] | null>(null);
+  const topRibbonOverlayRef = useRef<HTMLDivElement | null>(null);
+  const lastRibbonPanKeyRef = useRef<string | null>(null);
+  // V1.11.9-5: Temporizador para agrupar ráfagas de movimiento con flechas (<600 ms) en 1 paso de historial
+  const arrowBurstTimerRef = useRef<number | null>(null);
+  const arrowBurstActiveRef = useRef(false);
   const [areaExportMode, setAreaExportMode] = useState(false);
   const [exportAreaRect, setExportAreaRect] = useState<ExportCropRect | null>(null);
   const [arrayModal, setArrayModal] = useState<{
@@ -642,6 +661,15 @@ export default function App() {
     );
   }, [activeBoard.objects, editingEquationId]);
 
+  const editingText = useMemo(() => {
+    if (!editingTextId) return null;
+    return (
+      activeBoard.objects.find(
+        (o): o is TextObject => o.id === editingTextId && o.type === 'text'
+      ) || null
+    );
+  }, [activeBoard.objects, editingTextId]);
+
   useEffect(() => {
     if (activeInlineEquation && editingTextId !== activeInlineEquation.objId) {
       setActiveInlineEquation(null);
@@ -652,6 +680,35 @@ export default function App() {
     setEquationSelection(null);
     eqRibbonColorSnapRef.current = null;
   }, [editingEquationId]);
+
+  // V1.11.9-19: Compensa mínimamente panY una única vez al abrir la cinta si el objeto editado quedaría tapado arriba
+  useEffect(() => {
+    const editedObj = editingEquation || editingText;
+    if (!editedObj) {
+      lastRibbonPanKeyRef.current = null;
+      return;
+    }
+    const key = `${activeBoard.id}|${editedObj.id}`;
+    if (lastRibbonPanKeyRef.current === key) return;
+    lastRibbonPanKeyRef.current = key;
+    const raf = requestAnimationFrame(() => {
+      const ribbonH = topRibbonOverlayRef.current?.offsetHeight || 56;
+      const objScreenTop = editedObj.y * activeBoard.viewport.zoom + activeBoard.viewport.panY;
+      if (objScreenTop < ribbonH + 8) {
+        const deltaScreenY = Math.ceil(ribbonH + 8 - objScreenTop);
+        mutateActiveBoard(
+          (b) => ({
+            ...b,
+            viewport: { ...b.viewport, panY: b.viewport.panY + deltaScreenY },
+          }),
+          false,
+          { persistViewport: true }
+        );
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingEquationId, editingTextId, activeBoard.id]);
 
   const inlineRibbonEquation = useMemo<EquationObject | null>(() => {
     if (!activeInlineEquation || editingEquation) return null;
@@ -875,6 +932,12 @@ export default function App() {
       snapshotGroups?: GroupRecord[],
       snapshotSheets?: BoardSheet[]
     ) => {
+      // V1.11.9-5: Cierra cualquier ráfaga de flechas activa al registrar un paso nuevo en historial
+      if (arrowBurstTimerRef.current !== null) {
+        window.clearTimeout(arrowBurstTimerRef.current);
+        arrowBurstTimerRef.current = null;
+      }
+      arrowBurstActiveRef.current = false;
       // OPT: 2.7 — Captura estructural segura para evitar JSON.stringify/parse en cada trazo
       const clonedSnap = captureBoardHistorySnapshot(
         snapshotObjects,
@@ -1078,6 +1141,18 @@ export default function App() {
       );
       if (removable.length === 0) return;
       const removeSet = new Set(removable.map((r) => r.id));
+      // V1.11.9-7: Elimina automáticamente cotas desbloqueadas asociadas a los objetos borrados en la misma acción
+      for (const o of activeBoard.objects) {
+        if (o.type !== 'dimension' || removeSet.has(o.id)) continue;
+        if (o.locked || lockedMap.get(o.layerId)) continue;
+        if (
+          (o.anchor1 && removeSet.has(o.anchor1.objectId)) ||
+          (o.anchor2 && removeSet.has(o.anchor2.objectId)) ||
+          (o.anchor3 && removeSet.has(o.anchor3.objectId))
+        ) {
+          removeSet.add(o.id);
+        }
+      }
       pushHistory(activeBoard.objects, activeBoard.groups);
       mutateActiveBoard((b) => {
         const remaining = recomputeAssociativeDimensions(
@@ -1644,9 +1719,24 @@ export default function App() {
     setEditingDimensionId(null);
     setAreaExportMode(false);
     if (cmd === 'line') {
+      // V1.11.9-11: Restablece las puntas por defecto de LIN al activar la herramienta desde el historial/CAD
+      setToolOptions((p) => {
+        const defCaps = getDefaultCapsForLineKind(p.lineKind);
+        return {
+          ...p,
+          lineStartCap: defCaps.startCap,
+          lineEndCap: defCaps.endCap,
+        };
+      });
       setActiveTool('line');
     } else if (cmd === 'pline') {
-      setToolOptions((p) => ({ ...p, shapeKind: 'polyline' }));
+      // V1.11.9-11: Restablece las puntas por defecto de PL ('none') al iniciar polilínea
+      setToolOptions((p) => ({
+        ...p,
+        shapeKind: 'polyline',
+        lineStartCap: 'none',
+        lineEndCap: 'none',
+      }));
       setActiveTool('shape');
     } else if (
       cmd === 'rectangle' ||
@@ -1659,6 +1749,47 @@ export default function App() {
     } else {
       setActiveTool('select');
     }
+  }, []);
+
+  // V1.11.9-10 / V1.11.9-11: Selecciona tipo de línea sincronizando estilo y restableciendo sus puntas por defecto
+  const handleSelectLineKind = useCallback((kind: LineKind) => {
+    setCadSession(INITIAL_CAD_SESSION);
+    setCadInputValue('');
+    setToolOptions((p) => {
+      const synced = syncLineKindAndStrokeStyle(p.lineKind, p.shapeStrokeStyle, {
+        lineKind: kind,
+      });
+      const defCaps = getDefaultCapsForLineKind(synced.lineKind);
+      return {
+        ...p,
+        lineKind: synced.lineKind,
+        shapeStrokeStyle: synced.strokeStyle,
+        lineStartCap: defCaps.startCap,
+        lineEndCap: defCaps.endCap,
+      };
+    });
+  }, []);
+
+  // V1.11.9-11: Aplica una variante rápida de línea con puntas desde barra lateral, menú Insertar o inspector
+  const handleSelectLineVariant = useCallback((variantId: LineQuickVariantId) => {
+    const variant = LINE_QUICK_VARIANTS.find((v) => v.id === variantId);
+    if (!variant) return;
+    setEditingTextId(null);
+    setEditingEquationId(null);
+    setEditingDimensionId(null);
+    setEditingTableCell(null);
+    setPendingTableSize(null);
+    setAreaExportMode(false);
+    setCadSession(INITIAL_CAD_SESSION);
+    setCadInputValue('');
+    setToolOptions((p) => ({
+      ...p,
+      lineKind: variant.lineKind,
+      shapeStrokeStyle: variant.strokeStyle,
+      lineStartCap: variant.startCap,
+      lineEndCap: variant.endCap,
+    }));
+    setActiveTool('line');
   }, []);
 
   const buildCadCtx = useCallback(
@@ -3183,6 +3314,49 @@ export default function App() {
         return;
       }
 
+      // V1.11.9-5: Mover objetos seleccionados desbloqueados con flechas (1 u; Shift = 10 u) agrupando ráfagas (<600 ms) en 1 entrada
+      if (
+        !ctrl &&
+        !e.altKey &&
+        !anyBlockingModal &&
+        !cadSession.activeCommand &&
+        !cadSession.pickingOrigin &&
+        (e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown') &&
+        selectedIds.length > 0
+      ) {
+        const lockedLayerMap = new Map(activeBoard.layers.map((l) => [l.id, l.locked]));
+        const movableIds = selectedObjects
+          .filter((o) => !o.locked && !lockedLayerMap.get(o.layerId))
+          .map((o) => o.id);
+        if (movableIds.length > 0) {
+          e.preventDefault();
+          const step = e.shiftKey ? 10 : 1;
+          const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+          const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+          const shouldPushInitial = !arrowBurstActiveRef.current;
+          if (arrowBurstTimerRef.current !== null) {
+            window.clearTimeout(arrowBurstTimerRef.current);
+          }
+          if (shouldPushInitial) {
+            pushHistory(activeBoard.objects, activeBoard.groups);
+          }
+          arrowBurstActiveRef.current = true;
+          arrowBurstTimerRef.current = window.setTimeout(() => {
+            arrowBurstTimerRef.current = null;
+            arrowBurstActiveRef.current = false;
+          }, 600);
+          handleUpdateObjects(
+            movableIds,
+            (o) => translateCanvasObject(o, dx, dy),
+            false
+          );
+          return;
+        }
+      }
+
       if (!ctrl && !e.altKey) {
         switch (e.key.toLowerCase()) {
           case 'v':
@@ -3254,6 +3428,10 @@ export default function App() {
     zoomReset,
     selectedIds,
     selectedObjects,
+    activeBoard.layers,
+    activeBoard.objects,
+    activeBoard.groups,
+    pushHistory,
     handleUpdateObjects,
     handleDeleteObjects,
     startLiveEquation,
@@ -3597,6 +3775,7 @@ export default function App() {
           onInsertGraph={() => setGraphModal({ open: true, editing: null })}
           onInsertSticky={handleInsertStickyObject}
           onInsertText={handleInsertTextObject}
+          onSelectLineVariant={handleSelectLineVariant}
         />
       )}
 
@@ -3750,6 +3929,8 @@ export default function App() {
               activeTool={activeTool}
               activeShapeKind={toolOptions.shapeKind}
               activeLineKind={toolOptions.lineKind}
+              activeLineStartCap={toolOptions.lineStartCap}
+              activeLineEndCap={toolOptions.lineEndCap}
               collapsed={leftCollapsed}
               onToggleCollapse={() => setLeftCollapsed((v) => !v)}
               onSelectTool={(t) => {
@@ -3768,11 +3949,8 @@ export default function App() {
                 setCadInputValue('');
                 setToolOptions((p) => ({ ...p, shapeKind: kind }));
               }}
-              onSelectLineKind={(kind) => {
-                setCadSession(INITIAL_CAD_SESSION);
-                setCadInputValue('');
-                setToolOptions((p) => ({ ...p, lineKind: kind }));
-              }}
+              onSelectLineKind={handleSelectLineKind}
+              onSelectLineVariant={handleSelectLineVariant}
               onOpenEquationModal={startLiveEquation}
               onOpenGraphModal={() => setGraphModal({ open: true, editing: null })}
               onImportFileClick={() => fileImportInputRef.current?.click()}
@@ -3781,189 +3959,275 @@ export default function App() {
           </div>
         )}
 
-        <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-          {editingEquation ? (
-            <EquationRibbonBar
-              equation={editingEquation}
-              placeholderCount={(editingEquation.latex.match(/\\square/g) || []).length}
-              hasSubselection={Boolean(
-                equationSelection && equationSelection.start !== equationSelection.end
-              )}
-              customSwatches={settings.customColorSwatches}
-              onUpdateCustomSwatches={(next) =>
-                setSettings((s) => ({ ...s, customColorSwatches: next }))
-              }
-              onStartColorPreview={() => {
-                eqRibbonColorSnapRef.current = activeBoard.objects;
-              }}
-              onPreviewColor={(color) => {
-                handleUpdateObjects(
-                  [editingEquation.id],
-                  (o) => ({ ...(o as EquationObject), color }),
-                  false
-                );
-              }}
-              onCommitColor={(color) => {
-                const snap = eqRibbonColorSnapRef.current;
-                eqRibbonColorSnapRef.current = null;
-                if (snap) {
-                  pushHistory(snap, activeBoard.groups);
-                  handleUpdateObjects(
-                    [editingEquation.id],
-                    (o) => ({ ...(o as EquationObject), color }),
-                    false
-                  );
-                } else {
-                  handleUpdateObjects(
-                    [editingEquation.id],
-                    (o) => ({ ...(o as EquationObject), color }),
-                    true
-                  );
-                }
-                requestAnimationFrame(() => {
-                  equationInputRef.current?.focus();
-                });
-              }}
-              onCancelColorPreview={() => {
-                const snap = eqRibbonColorSnapRef.current;
-                eqRibbonColorSnapRef.current = null;
-                if (!snap) return;
-                const snapMap = new Map(snap.map((o) => [o.id, o]));
-                handleUpdateObjects(
-                  snap.map((o) => o.id),
-                  (o) => snapMap.get(o.id) ?? o,
-                  false
-                );
-              }}
-              onApplySelectionColor={(color) => {
-                try {
-                  const res = applyStyleToLatexSelection(
-                    editingEquation.latex,
-                    equationCursor,
-                    equationSelection,
-                    { color }
-                  );
-                  handleUpdateObjects(
-                    [editingEquation.id],
-                    (o) => ({ ...(o as EquationObject), latex: res.latex }),
-                    true
-                  );
-                  setEquationCursor(res.cursor);
-                  setEquationSelection(null);
-                  requestAnimationFrame(() => {
-                    equationInputRef.current?.focus();
-                  });
-                } catch {
-                  // noop
-                }
-              }}
-              onApplySelectionRelativeSize={(sizeCmd) => {
-                try {
-                  const res = applyStyleToLatexSelection(
-                    editingEquation.latex,
-                    equationCursor,
-                    equationSelection,
-                    { sizeCmd }
-                  );
-                  handleUpdateObjects(
-                    [editingEquation.id],
-                    (o) => ({ ...(o as EquationObject), latex: res.latex }),
-                    true
-                  );
-                  setEquationCursor(res.cursor);
-                  setEquationSelection(null);
-                  requestAnimationFrame(() => {
-                    equationInputRef.current?.focus();
-                  });
-                } catch {
-                  // noop
-                }
-              }}
-              onInsertSnippet={insertEquationSnippet}
-              onReplaceLatex={(latex) => {
-                handleUpdateObjects(
-                  [editingEquation.id],
-                  (o) => ({ ...(o as EquationObject), latex }),
-                  true
-                );
-                setEquationCursor(getInitialEditCursor(latex));
-                setEquationSelection(null);
-                requestAnimationFrame(() => {
-                  equationInputRef.current?.focus();
-                });
-              }}
-              onUpdateMeta={(patch) => {
-                handleUpdateObjects(
-                  [editingEquation.id],
-                  (o) => ({ ...(o as EquationObject), ...patch }),
-                  true
-                );
-                requestAnimationFrame(() => {
-                  equationInputRef.current?.focus();
-                });
-              }}
-              onJumpNextPlaceholder={jumpNextEquationPlaceholder}
-              onOpenExpandedModal={() => {
-                const eq = editingEquation;
-                setEditingEquationId(null);
-                setEquationSelection(null);
-                setEquationModal({ open: true, editing: eq });
-              }}
-              onFinish={() => {
-                handleUpdateObjects([editingEquation.id], (o) => o, true);
-                setEquationSelection(null);
-                setEditingEquationId(null);
-              }}
-            />
-          ) : (
-            inlineRibbonEquation &&
-            activeInlineEquation && (
-              <EquationRibbonBar
-                equation={inlineRibbonEquation}
-                placeholderCount={(inlineRibbonEquation.latex.match(/\\square/g) || []).length}
-                inlineMode
-                displayMode={activeInlineEquation.session.displayMode}
-                customSwatches={settings.customColorSwatches}
-                onUpdateCustomSwatches={(next) =>
-                  setSettings((s) => ({ ...s, customColorSwatches: next }))
-                }
-                onToggleDisplayMode={(displayMode) => {
-                  activeRichTextEditorRef.current?.updateInlineEquationMeta({ displayMode });
-                }}
-                onInsertSnippet={(snippet) => {
-                  activeRichTextEditorRef.current?.insertInlineEquationSnippet(snippet);
-                }}
-                onReplaceLatex={(latex) => {
-                  activeRichTextEditorRef.current?.replaceInlineEquationLatex(latex);
-                }}
-                onUpdateMeta={(patch) => {
-                  activeRichTextEditorRef.current?.updateInlineEquationMeta({
-                    ...(patch.fontSize !== undefined ? { fontSize: patch.fontSize } : {}),
-                    ...(patch.color ? { color: patch.color } : {}),
-                  });
-                }}
-                onJumpNextPlaceholder={() => {
-                  activeRichTextEditorRef.current?.jumpNextInlineEquationPlaceholder();
-                }}
-                onOpenExpandedModal={() => {
-                  const { objId, session } = activeInlineEquation;
-                  setInlineTextEquationModal({
-                    objId,
-                    req: {
-                      initialLatex: session.latex,
-                      displayMode: session.displayMode,
-                      fontSize: session.fontSize,
-                      color: session.color,
-                      selectionRange: session.selectionRange,
-                      isEditingExisting: true,
-                    },
-                  });
-                }}
-                onFinish={() => {
-                  activeRichTextEditorRef.current?.finishInlineEquationEditing(true);
-                }}
-              />
-            )
+        {/* V1.11.9-fix: Restaurar flex-col en el área central para que CanvasStage ocupe el espacio disponible y CadCommandBar quede anclada abajo */}
+        <div className="relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+          {/* V1.11.9-19: Capa superpuesta sin desplazamiento vertical del lienzo */}
+          {(editingEquation || (inlineRibbonEquation && activeInlineEquation) || editingText) && (
+            <div
+              ref={topRibbonOverlayRef}
+              data-export-ignore="true"
+              className="no-print absolute top-0 left-0 right-0 z-30 pointer-events-none"
+            >
+              <div className="pointer-events-auto">
+                {editingEquation ? (
+                  <EquationRibbonBar
+                    equation={editingEquation}
+                    placeholderCount={(editingEquation.latex.match(/\\square/g) || []).length}
+                    hasSubselection={Boolean(
+                      equationSelection && equationSelection.start !== equationSelection.end
+                    )}
+                    customSwatches={settings.customColorSwatches}
+                    onUpdateCustomSwatches={(next) =>
+                      setSettings((s) => ({ ...s, customColorSwatches: next }))
+                    }
+                    onStartColorPreview={() => {
+                      eqRibbonColorSnapRef.current = activeBoard.objects;
+                    }}
+                    onPreviewColor={(color) => {
+                      handleUpdateObjects(
+                        [editingEquation.id],
+                        (o) => ({ ...(o as EquationObject), color }),
+                        false
+                      );
+                    }}
+                    onCommitColor={(color) => {
+                      const snap = eqRibbonColorSnapRef.current;
+                      eqRibbonColorSnapRef.current = null;
+                      if (snap) {
+                        pushHistory(snap, activeBoard.groups);
+                        handleUpdateObjects(
+                          [editingEquation.id],
+                          (o) => ({ ...(o as EquationObject), color }),
+                          false
+                        );
+                      } else {
+                        handleUpdateObjects(
+                          [editingEquation.id],
+                          (o) => ({ ...(o as EquationObject), color }),
+                          true
+                        );
+                      }
+                      requestAnimationFrame(() => {
+                        equationInputRef.current?.focus();
+                      });
+                    }}
+                    onCancelColorPreview={() => {
+                      const snap = eqRibbonColorSnapRef.current;
+                      eqRibbonColorSnapRef.current = null;
+                      if (!snap) return;
+                      const snapMap = new Map(snap.map((o) => [o.id, o]));
+                      handleUpdateObjects(
+                        snap.map((o) => o.id),
+                        (o) => snapMap.get(o.id) ?? o,
+                        false
+                      );
+                    }}
+                    onApplySelectionColor={(color) => {
+                      try {
+                        const res = applyStyleToLatexSelection(
+                          editingEquation.latex,
+                          equationCursor,
+                          equationSelection,
+                          { color }
+                        );
+                        handleUpdateObjects(
+                          [editingEquation.id],
+                          (o) => ({ ...(o as EquationObject), latex: res.latex }),
+                          true
+                        );
+                        setEquationCursor(res.cursor);
+                        setEquationSelection(null);
+                        requestAnimationFrame(() => {
+                          equationInputRef.current?.focus();
+                        });
+                      } catch {
+                        // noop
+                      }
+                    }}
+                    onApplySelectionRelativeSize={(sizeCmd) => {
+                      try {
+                        const res = applyStyleToLatexSelection(
+                          editingEquation.latex,
+                          equationCursor,
+                          equationSelection,
+                          { sizeCmd }
+                        );
+                        handleUpdateObjects(
+                          [editingEquation.id],
+                          (o) => ({ ...(o as EquationObject), latex: res.latex }),
+                          true
+                        );
+                        setEquationCursor(res.cursor);
+                        setEquationSelection(null);
+                        requestAnimationFrame(() => {
+                          equationInputRef.current?.focus();
+                        });
+                      } catch {
+                        // noop
+                      }
+                    }}
+                    onInsertSnippet={insertEquationSnippet}
+                    onReplaceLatex={(latex) => {
+                      handleUpdateObjects(
+                        [editingEquation.id],
+                        (o) => ({ ...(o as EquationObject), latex }),
+                        true
+                      );
+                      setEquationCursor(getInitialEditCursor(latex));
+                      setEquationSelection(null);
+                      requestAnimationFrame(() => {
+                        equationInputRef.current?.focus();
+                      });
+                    }}
+                    onUpdateMeta={(patch) => {
+                      handleUpdateObjects(
+                        [editingEquation.id],
+                        (o) => ({ ...(o as EquationObject), ...patch }),
+                        true
+                      );
+                      requestAnimationFrame(() => {
+                        equationInputRef.current?.focus();
+                      });
+                    }}
+                    onJumpNextPlaceholder={jumpNextEquationPlaceholder}
+                    onOpenExpandedModal={() => {
+                      const eq = editingEquation;
+                      setEditingEquationId(null);
+                      setEquationSelection(null);
+                      setEquationModal({ open: true, editing: eq });
+                    }}
+                    onFinish={() => {
+                      handleUpdateObjects([editingEquation.id], (o) => o, true);
+                      setEquationSelection(null);
+                      setEditingEquationId(null);
+                    }}
+                  />
+                ) : inlineRibbonEquation && activeInlineEquation ? (
+                  <EquationRibbonBar
+                    equation={inlineRibbonEquation}
+                    placeholderCount={(inlineRibbonEquation.latex.match(/\\square/g) || []).length}
+                    inlineMode
+                    displayMode={activeInlineEquation.session.displayMode}
+                    customSwatches={settings.customColorSwatches}
+                    onUpdateCustomSwatches={(next) =>
+                      setSettings((s) => ({ ...s, customColorSwatches: next }))
+                    }
+                    onToggleDisplayMode={(displayMode) => {
+                      activeRichTextEditorRef.current?.updateInlineEquationMeta({ displayMode });
+                    }}
+                    onInsertSnippet={(snippet) => {
+                      activeRichTextEditorRef.current?.insertInlineEquationSnippet(snippet);
+                    }}
+                    onReplaceLatex={(latex) => {
+                      activeRichTextEditorRef.current?.replaceInlineEquationLatex(latex);
+                    }}
+                    onUpdateMeta={(patch) => {
+                      activeRichTextEditorRef.current?.updateInlineEquationMeta({
+                        ...(patch.fontSize !== undefined ? { fontSize: patch.fontSize } : {}),
+                        ...(patch.color ? { color: patch.color } : {}),
+                      });
+                    }}
+                    onJumpNextPlaceholder={() => {
+                      activeRichTextEditorRef.current?.jumpNextInlineEquationPlaceholder();
+                    }}
+                    onOpenExpandedModal={() => {
+                      const { objId, session } = activeInlineEquation;
+                      setInlineTextEquationModal({
+                        objId,
+                        req: {
+                          initialLatex: session.latex,
+                          displayMode: session.displayMode,
+                          fontSize: session.fontSize,
+                          color: session.color,
+                          selectionRange: session.selectionRange,
+                          isEditingExisting: true,
+                        },
+                      });
+                    }}
+                    onFinish={() => {
+                      activeRichTextEditorRef.current?.finishInlineEquationEditing(true);
+                    }}
+                  />
+                ) : (
+                  editingText && (
+                    <TextRibbonBar
+                      textObject={editingText}
+                      summary={richTextSummary}
+                      lang={editingText.lang ?? getRememberedTextLang(settings.spellcheckDefaultLang)}
+                      customSwatches={settings.customColorSwatches}
+                      onUpdateCustomSwatches={(next) =>
+                        setSettings((s) => ({ ...s, customColorSwatches: next }))
+                      }
+                      onApplyStyle={(patch, opts) =>
+                        activeRichTextEditorRef.current?.applyStyle(patch, opts)
+                      }
+                      onStepFontSize={(delta) =>
+                        activeRichTextEditorRef.current?.stepFontSize(delta, { restoreFocus: true })
+                      }
+                      onApplyAlign={(align) =>
+                        activeRichTextEditorRef.current?.applyAlign(align, { restoreFocus: true })
+                      }
+                      onChangeListStyle={(nextListStyle) => {
+                        handleUpdateObjects(
+                          [editingText.id],
+                          (o) => ({ ...(o as TextObject), listStyle: nextListStyle }),
+                          true
+                        );
+                        requestAnimationFrame(() => activeRichTextEditorRef.current?.focus());
+                      }}
+                      onChangeLang={(nextLang) => {
+                        handleUpdateObjects(
+                          [editingText.id],
+                          (o) => ({ ...(o as TextObject), lang: nextLang }),
+                          false
+                        );
+                        requestAnimationFrame(() => activeRichTextEditorRef.current?.focus());
+                      }}
+                      onStartColorPreview={() => {
+                        textRibbonColorSnapRef.current = editingText.paragraphs ?? null;
+                      }}
+                      onPreviewColor={(hex) => {
+                        activeRichTextEditorRef.current?.applyStyle(
+                          { color: hex },
+                          { restoreFocus: false, recordHistory: false }
+                        );
+                      }}
+                      onCommitColor={(hex) => {
+                        const snap = textRibbonColorSnapRef.current;
+                        textRibbonColorSnapRef.current = null;
+                        if (snap) {
+                          handlePushTextParagraphsSnapshot(editingText.id, snap);
+                          activeRichTextEditorRef.current?.applyStyle(
+                            { color: hex },
+                            { restoreFocus: true, recordHistory: false }
+                          );
+                        } else {
+                          activeRichTextEditorRef.current?.applyStyle(
+                            { color: hex },
+                            { restoreFocus: true, recordHistory: true }
+                          );
+                        }
+                      }}
+                      onCancelColorPreview={() => {
+                        const snap = textRibbonColorSnapRef.current;
+                        textRibbonColorSnapRef.current = null;
+                        if (snap) {
+                          handleUpdateObjects(
+                            [editingText.id],
+                            (o) => syncTextObjectFromParagraphs(o as TextObject, snap),
+                            false
+                          );
+                        }
+                      }}
+                      onInsertEquation={() => {
+                        activeRichTextEditorRef.current?.openInlineEquation();
+                      }}
+                      onFinish={() => setEditingTextId(null)}
+                    />
+                  )
+                )}
+              </div>
+            </div>
           )}
 
           <CanvasStage
@@ -4092,9 +4356,7 @@ export default function App() {
             }
             onUndo={handleUndo}
             onRedo={handleRedo}
-            onResolvedCursorChange={(cursor) => {
-              lastResolvedCursorRef.current = cursor;
-            }}
+            onResolvedCursorChange={handleResolvedCursorChange}
             onTrackingError={handleTrackingError}
             onAddSheetAfter={handleAddSheetAfter}
             onDuplicateSheet={handleDuplicateSheet}
@@ -4190,6 +4452,8 @@ export default function App() {
               collapsed={rightCollapsed}
               activeTab={inspectorTab}
               onChangeTab={setInspectorTab}
+              activeCadCommand={cadSession.activeCommand}
+              onSelectLineVariant={handleSelectLineVariant}
               onToggleCollapse={() => setRightCollapsed((v) => !v)}
               onUpdateSettings={setSettings}
               onUpdateToolOptions={(patch) => setToolOptions((prev) => ({ ...prev, ...patch }))}
@@ -4618,6 +4882,8 @@ export default function App() {
           <ExportModal
             project={project}
             board={activeBoard}
+            settings={settings}
+            cadConfig={cadConfig}
             activeSheetIndex={activeSheetIndex}
             selectedIds={selectedIds}
             stageElement={stageRef.current}

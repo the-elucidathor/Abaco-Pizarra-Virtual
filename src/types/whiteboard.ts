@@ -141,6 +141,16 @@ export interface StrokeObject extends BaseCanvasObject {
   isHighlighter?: boolean;
 }
 
+// V1.11.9-11: Tipos de punta configurables en extremos de líneas y polilíneas abiertas
+export type LineEndpointCap =
+  | 'none'
+  | 'arrow'
+  | 'open-arrow'
+  | 'filled-circle'
+  | 'open-circle'
+  | 'filled-square'
+  | 'open-square';
+
 export interface ShapeObject extends BaseCanvasObject {
   type: 'shape';
   shapeKind: ShapeKind;
@@ -156,6 +166,9 @@ export interface ShapeObject extends BaseCanvasObject {
   customVertices?: Point2D[]; // editable polygon vertices local to (x, y)
   flipX?: boolean;
   flipY?: boolean;
+  // V1.11.9-11: Puntas inicial y final opcionales para polilíneas abiertas
+  startCap?: LineEndpointCap;
+  endCap?: LineEndpointCap;
 }
 
 export interface LineObject extends BaseCanvasObject {
@@ -169,6 +182,9 @@ export interface LineObject extends BaseCanvasObject {
   strokeStyle: StrokeStyle;
   startNodeId?: string;
   endNodeId?: string;
+  // V1.11.9-11: Puntas configurables independientes para inicio y fin de línea
+  startCap?: LineEndpointCap;
+  endCap?: LineEndpointCap;
 }
 
 export type TextFontFamily =
@@ -357,6 +373,8 @@ export interface DimensionObject extends BaseCanvasObject {
   // V1.11.8-2: Tipografía opcional en cotas (retrocompatible con monospace por defecto)
   fontFamily?: TextFontFamily;
   textOverride?: string;
+  // V1.11.9-14: Desplazamiento horizontal manual opcional del texto de cota (px en mundo)
+  textOffsetX?: number;
 }
 
 // Celda individual dentro de un objeto de tabla con soporte de texto enriquecido
@@ -523,6 +541,9 @@ export interface ToolOptions {
   eraserRadius: number;
   shapeKind: ShapeKind;
   lineKind: LineKind;
+  // V1.11.9-11: Puntas inicial y final activas para nuevas líneas y polilíneas
+  lineStartCap?: LineEndpointCap;
+  lineEndCap?: LineEndpointCap;
   shapeStrokeColor: string;
   shapeFillColor: string;
   shapeStrokeWidth: number;

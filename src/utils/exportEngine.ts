@@ -1,16 +1,33 @@
 // OPT: 1.1 — Carga diferida de html-to-image y jspdf únicamente al exportar PNG/PDF
-import type { WhiteboardProject } from '../types/whiteboard';
+import type { CanvasObject, WhiteboardProject } from '../types/whiteboard';
 import { pxToMm } from './boardSizes';
+import { ensureKatexLoaded } from './katexLoader';
+import type {
+  PdfExportContext,
+  PdfRasterCaptureHelper,
+  PdfRasterCaptureOptions,
+  PdfRasterCaptureResult,
+} from './pdfVectorExporter';
 import { APP_VERSION } from '../version';
 
+export type { PdfExportContext };
+
+async function loadHtmlToImage() {
+  return import('html-to-image');
+}
+
 async function loadToPng() {
-  const mod = await import('html-to-image');
+  const mod = await loadHtmlToImage();
   return mod.toPng;
 }
 
 async function loadJsPDF() {
   const mod = await import('jspdf');
   return mod.jsPDF;
+}
+
+async function loadPdfVectorExporter() {
+  return import('./pdfVectorExporter');
 }
 
 export type ExportBackgroundMode = 'board' | 'transparent' | 'white';
@@ -118,11 +135,19 @@ function suspendSpellHighlightsForExport(): () => void {
   }
 }
 
-// OPT: 2.3 — Asegura que objetos fuera del viewport se monten temporalmente durante la exportación DOM
+// OPT: 2.3 & V1.11.9-16: Asegura montaje completo, carga de KaTeX y fuentes listas antes de capturar PNG/PDF
 async function beginCanvasExportCapture(): Promise<() => void> {
   if (typeof window === 'undefined') return () => {};
   try {
+    await ensureKatexLoaded();
     window.dispatchEvent(new CustomEvent('abaco:export-state', { detail: { exporting: true } }));
+    const fontSet = typeof document !== 'undefined' ? document.fonts : undefined;
+    if (fontSet && 'ready' in fontSet) {
+      await Promise.race([
+        fontSet.ready.then(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+      ]);
+    }
     await new Promise<void>((resolve) => {
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
     });
@@ -462,14 +487,231 @@ export async function exportCroppedRegionToPng(
   return dataUrl;
 }
 
+// V1.11.9-16: Captura raster selectiva únicamente para objetos complejos (ecuaciones, gráficas, tablas, fuentes decorativas)
+function createPdfRasterCaptureHelper(
+  stageElement: HTMLElement,
+  pixelRatio: number
+): PdfRasterCaptureHelper {
+  const cache = new Map<string, PdfRasterCaptureResult>();
+  let fontCssPromise: Promise<string | undefined> | null = null;
+  const getCachedFontEmbedCSS = async (): Promise<string | undefined> => {
+    if (!fontCssPromise) {
+      fontCssPromise = loadHtmlToImage()
+        .then((mod) =>
+          typeof mod.getFontEmbedCSS === 'function' ? mod.getFontEmbedCSS(stageElement) : undefined
+        )
+        .catch(() => undefined);
+    }
+    return fontCssPromise;
+  };
+
+  return {
+    captureObjectFallback: async (
+      obj: CanvasObject,
+      options?: PdfRasterCaptureOptions
+    ): Promise<PdfRasterCaptureResult | null> => {
+      const colorOverride = options?.colorOverride;
+      const cacheKey = colorOverride ? `${obj.id}::${colorOverride}` : obj.id;
+      const cached = cache.get(cacheKey);
+      if (cached) return cached;
+
+      // V1.11.9-16: Busca data-canvas-obj-id (atributo real de CanvasStageLayers) con respaldo data-object-id
+      const escapedId = CSS.escape(obj.id);
+      const el = (stageElement.querySelector(`[data-canvas-obj-id="${escapedId}"]`) ||
+        stageElement.querySelector(`[data-object-id="${escapedId}"]`)) as HTMLElement | null;
+      if (!el) return null;
+
+      const baseW = Math.max(10, el.offsetWidth || obj.width);
+      const baseH = Math.max(10, el.offsetHeight || obj.height);
+      let padL = 0;
+      let padR = 0;
+      let padT = 0;
+      let padB = 0;
+
+      // V1.11.9-16: Amplía el marco de captura por lado sin mover ni re-centrar la caja base (baseW x baseH)
+      if (
+        obj.type === 'equation' &&
+        obj.backgroundColor === 'transparent' &&
+        Math.abs(obj.rotation || 0) <= 0.25
+      ) {
+        const elRect = el.getBoundingClientRect();
+        if (elRect.width > 1 && elRect.height > 1) {
+          const sx = elRect.width / baseW;
+          const sy = elRect.height / baseH;
+          const baseNodes = Array.from(
+            el.querySelectorAll<HTMLElement>('.katex-html > .base')
+          );
+          const fallbackEl = (el.querySelector('.katex-html') ||
+            el.querySelector('[data-tight-content="eq"]')) as HTMLElement | null;
+          const targets = baseNodes.length > 0 ? baseNodes : fallbackEl ? [fallbackEl] : [];
+          let minL = elRect.left;
+          let maxR = elRect.right;
+          let minT = elRect.top;
+          let maxB = elRect.bottom;
+          for (const node of targets) {
+            const r = node.getBoundingClientRect();
+            if (r.width <= 0 && r.height <= 0) continue;
+            if (r.left < minL) minL = r.left;
+            if (r.right > maxR) maxR = r.right;
+            if (r.top < minT) minT = r.top;
+            if (r.bottom > maxB) maxB = r.bottom;
+          }
+          if (fallbackEl && fallbackEl.scrollWidth > baseW + 2) {
+            const estRight = elRect.left + fallbackEl.scrollWidth * sx;
+            if (estRight > maxR) maxR = estRight;
+          }
+          const tolPx = 1.5;
+          if (elRect.left - minL > tolPx) {
+            padL = Math.min(160, Math.ceil((elRect.left - minL) / sx) + 3);
+          }
+          if (maxR - elRect.right > tolPx) {
+            padR = Math.min(160, Math.ceil((maxR - elRect.right) / sx) + 3);
+          }
+          if (elRect.top - minT > tolPx) {
+            padT = Math.min(120, Math.ceil((elRect.top - minT) / sy) + 3);
+          }
+          if (maxB - elRect.bottom > tolPx) {
+            padB = Math.min(120, Math.ceil((maxB - elRect.bottom) / sy) + 3);
+          }
+        }
+      }
+
+      const widthPx = baseW + padL + padR;
+      const heightPx = baseH + padT + padB;
+      const hasPad = padL > 0 || padR > 0 || padT > 0 || padB > 0;
+
+      const katexNode =
+        obj.type === 'equation'
+          ? (el.querySelector('.katex-canvas-node') as HTMLElement | null)
+          : null;
+      const prevNodeColor = katexNode ? katexNode.style.color : '';
+      if (colorOverride && katexNode) {
+        katexNode.style.color = colorOverride;
+      }
+
+      try {
+        const [mod, fontEmbedCSS] = await Promise.all([
+          loadHtmlToImage(),
+          getCachedFontEmbedCSS(),
+        ]);
+        const dataUrl = await mod.toPng(el, {
+          pixelRatio: Math.max(2, pixelRatio),
+          width: widthPx,
+          height: heightPx,
+          backgroundColor: undefined,
+          ...(fontEmbedCSS !== undefined ? { fontEmbedCSS } : {}),
+          style: {
+            position: 'static',
+            left: '0px',
+            top: '0px',
+            margin: '0px',
+            boxSizing: hasPad ? 'content-box' : 'border-box',
+            width: `${baseW}px`,
+            height: `${baseH}px`,
+            minWidth: '0px',
+            maxWidth: 'none',
+            minHeight: '0px',
+            maxHeight: 'none',
+            padding: hasPad ? `${padT}px ${padR}px ${padB}px ${padL}px` : '0px',
+            transform: 'none',
+            opacity: '1',
+          },
+          cacheBust: true,
+          filter: (node) => {
+            if (node instanceof Element && node.getAttribute('data-export-ignore') === 'true') {
+              return false;
+            }
+            return true;
+          },
+        });
+        if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+          return null;
+        }
+        const entry: PdfRasterCaptureResult = {
+          dataUrl,
+          widthPx,
+          heightPx,
+          offsetX: -padL,
+          offsetY: -padT,
+        };
+        cache.set(cacheKey, entry);
+        return entry;
+      } catch {
+        return null;
+      } finally {
+        if (colorOverride && katexNode) {
+          katexNode.style.color = prevNodeColor;
+        }
+      }
+    },
+  };
+}
+
 export async function exportElementToPdf(
   element: HTMLElement,
   filename: string,
   cropRect?: { x: number; y: number; width: number; height: number },
   backgroundMode: ExportBackgroundMode = 'board',
   pixelRatio = 2,
-  options?: ExportCaptureOptions
+  options?: ExportCaptureOptions,
+  pdfContext?: PdfExportContext
 ): Promise<void> {
+  // V1.11.9-16: Exportación PDF híbrida (vectores + texto seleccionable) cuando se dispone del estado del tablero
+  if (pdfContext?.board) {
+    const endExportCapture = await beginCanvasExportCapture();
+    const restoreHighlights = suspendSpellHighlightsForExport();
+    try {
+      const [{ renderBoardPageToVectorPdf }, JsPDF] = await Promise.all([
+        loadPdfVectorExporter(),
+        loadJsPDF(),
+      ]);
+      const { panX, panY, zoom } = pdfContext.board.viewport;
+      const safeZoom = Math.max(0.05, zoom || 1);
+      const stageW = element.clientWidth || 1200;
+      const stageH = element.clientHeight || 800;
+
+      const vpWidthCss = cropRect ? Math.max(40, cropRect.width) : Math.max(120, stageW);
+      const vpHeightCss = cropRect ? Math.max(40, cropRect.height) : Math.max(120, stageH);
+      const worldOriginX = cropRect ? (cropRect.x - panX) / safeZoom : -panX / safeZoom;
+      const worldOriginY = cropRect ? (cropRect.y - panY) / safeZoom : -panY / safeZoom;
+      const worldW = vpWidthCss / safeZoom;
+      const worldH = vpHeightCss / safeZoom;
+      const widthMm = pxToMm(vpWidthCss);
+      const heightMm = pxToMm(vpHeightCss);
+      const orientation = widthMm >= heightMm ? 'landscape' : 'portrait';
+
+      const pdf = new JsPDF({
+        orientation,
+        unit: 'mm',
+        format: [widthMm, heightMm],
+        compress: true,
+      });
+      const captureHelper = createPdfRasterCaptureHelper(element, pixelRatio);
+      await renderBoardPageToVectorPdf(
+        pdf,
+        pdfContext,
+        {
+          worldOriginX,
+          worldOriginY,
+          worldW,
+          worldH,
+          widthMm,
+          heightMm,
+          scalePxToMm: widthMm / worldW,
+          isFixedPage: false,
+          excludeFrame: Boolean(options?.excludeFrame),
+        },
+        backgroundMode,
+        captureHelper
+      );
+      pdf.save(filename);
+      return;
+    } finally {
+      restoreHighlights();
+      endExportCapture();
+    }
+  }
+
   const fullDataUrl = await captureStagePng(element, pixelRatio, backgroundMode, options);
 
   let finalDataUrl = fullDataUrl;
@@ -514,7 +756,8 @@ export async function exportFixedPageToPdf(
   filename: string,
   backgroundMode: ExportBackgroundMode = 'board',
   pixelRatio = 2,
-  sheetY = 0
+  sheetY = 0,
+  pdfContext?: PdfExportContext
 ): Promise<void> {
   return exportFixedSheetsToPdf(
     stageElement,
@@ -523,7 +766,8 @@ export async function exportFixedPageToPdf(
     [sheetY],
     filename,
     backgroundMode,
-    pixelRatio
+    pixelRatio,
+    pdfContext
   );
 }
 
@@ -534,13 +778,62 @@ export async function exportFixedSheetsToPdf(
   sheetYs: number[],
   filename: string,
   backgroundMode: ExportBackgroundMode = 'board',
-  pixelRatio = 2
+  pixelRatio = 2,
+  pdfContext?: PdfExportContext
 ): Promise<void> {
   const targets = sheetYs.length > 0 ? sheetYs : [0];
   const orientation = pageWidth >= pageHeight ? 'landscape' : 'portrait';
   // Convierte CSS px (96 DPI) a mm exactos para que Carta/Oficio/etc. coincida 1:1 en papel
   const widthMm = pxToMm(pageWidth);
   const heightMm = pxToMm(pageHeight);
+
+  // V1.11.9-16: Hojas fijas en PDF vectorial ligero con texto seleccionable y respaldo selectivo
+  if (pdfContext?.board) {
+    const endExportCapture = await beginCanvasExportCapture();
+    const restoreHighlights = suspendSpellHighlightsForExport();
+    try {
+      const [{ renderBoardPageToVectorPdf }, JsPDF] = await Promise.all([
+        loadPdfVectorExporter(),
+        loadJsPDF(),
+      ]);
+      const pdf = new JsPDF({
+        orientation,
+        unit: 'mm',
+        format: [widthMm, heightMm],
+        compress: true,
+      });
+      const captureHelper = createPdfRasterCaptureHelper(stageElement, pixelRatio);
+      for (let i = 0; i < targets.length; i += 1) {
+        if (i > 0) {
+          pdf.addPage([widthMm, heightMm], orientation);
+        }
+        await renderBoardPageToVectorPdf(
+          pdf,
+          pdfContext,
+          {
+            worldOriginX: 0,
+            worldOriginY: targets[i],
+            worldW: pageWidth,
+            worldH: pageHeight,
+            widthMm,
+            heightMm,
+            scalePxToMm: pxToMm(1),
+            isFixedPage: true,
+            sheetIndex: i,
+            totalSheets: targets.length,
+          },
+          backgroundMode,
+          captureHelper
+        );
+      }
+      pdf.save(filename);
+      return;
+    } finally {
+      restoreHighlights();
+      endExportCapture();
+    }
+  }
+
   const JsPDF = await loadJsPDF();
   const pdf = new JsPDF({
     orientation,

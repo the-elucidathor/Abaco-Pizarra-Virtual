@@ -1158,22 +1158,88 @@ function shouldFormatAsUprightUnit(
   return false;
 }
 
+// V1.11.9-2: Reconoce bloques entre paréntesis/corchetes/llaves balanceados (incluso anidados) como un único término previo
+function isDelimiterOpen(v: string): boolean {
+  return v === '(' || v === '[' || v === '{';
+}
+
+function getMatchingOpenDelimiter(closeChar: string): string {
+  if (closeChar === ')') return '(';
+  if (closeChar === ']') return '[';
+  return '{';
+}
+
+function isImmediatelyAfterBalancedGroup(seq: MathNode[], beforeOffset: number): boolean {
+  if (beforeOffset <= 0 || beforeOffset > seq.length) return false;
+  const last = seq[beforeOffset - 1];
+  if (last.kind === 'delim') return true;
+  if (last.kind === 'char' && (last.value === ')' || last.value === ']')) {
+    return findNumeratorTermRange(seq, beforeOffset) < beforeOffset;
+  }
+  return false;
+}
+
 function findNumeratorTermRange(seq: MathNode[], beforeOffset: number): number {
   let start = beforeOffset;
+  const stack: string[] = [];
   while (start > 0) {
     const n = seq[start - 1];
     if (n.kind === 'char') {
-      if (['=', '+', '-', '*', ',', ';', ':', '(', '[', '{', '/'].includes(n.value)) break;
-      start--;
-    } else if (n.kind === 'cmd') {
+      if (n.value === ')' || n.value === ']' || n.value === '}') {
+        stack.push(getMatchingOpenDelimiter(n.value));
+        start--;
+        continue;
+      }
+      if (isDelimiterOpen(n.value)) {
+        if (stack.length > 0 && stack[stack.length - 1] === n.value) {
+          stack.pop();
+          start--;
+          continue;
+        }
+        // Paréntesis/corchete abierto sin cerrar hacia la derecha: detiene el término aquí
+        break;
+      }
       if (
-        isVisibleSpaceNode(n) ||
-        ['\\pm', '\\mp', '\\times', '\\div', '\\cdot', '\\leq', '\\geq', '\\neq', '\\approx', '\\rightarrow', '\\Rightarrow', '\\to'].includes(n.tex)
+        stack.length === 0 &&
+        ['=', '+', '-', '*', ',', ';', ':', '/', '<', '>', '|'].includes(n.value)
       ) {
         break;
       }
       start--;
-    } else if (n.kind === 'supsub' || n.kind === 'delim' || n.kind === 'sqrt' || n.kind === 'accent' || n.kind === 'raw') {
+    } else if (n.kind === 'cmd') {
+      if (
+        stack.length === 0 &&
+        (isVisibleSpaceNode(n) ||
+          [
+            '\\pm',
+            '\\mp',
+            '\\times',
+            '\\div',
+            '\\cdot',
+            '\\leq',
+            '\\geq',
+            '\\neq',
+            '\\approx',
+            '\\rightarrow',
+            '\\Rightarrow',
+            '\\to',
+            '\\in',
+            '\\equiv',
+            '\\propto',
+          ].includes(n.tex))
+      ) {
+        break;
+      }
+      start--;
+    } else if (
+      stack.length > 0 ||
+      n.kind === 'supsub' ||
+      n.kind === 'delim' ||
+      n.kind === 'sqrt' ||
+      n.kind === 'accent' ||
+      n.kind === 'raw' ||
+      n.kind === 'styled'
+    ) {
       start--;
     } else {
       break;
@@ -1331,19 +1397,203 @@ export function insertMathSpaceAtCursor(
   };
 }
 
+// V1.11.9-1 / V1.11.9-6: Respaldo ligero en memoria para copiar/pegar LaTeX cuando el iframe restringe navigator.clipboard
+let internalLatexClipboardBuffer = '';
+
+export function setInternalLatexClipboard(tex: string): void {
+  internalLatexClipboardBuffer = tex;
+}
+
+export function getInternalLatexClipboard(): string {
+  return internalLatexClipboardBuffer;
+}
+
+export function copyLatexTextToClipboard(tex: string): boolean {
+  if (!tex) return false;
+  internalLatexClipboardBuffer = tex;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(tex).catch(() => {});
+    }
+  } catch {
+    // fallback silencioso
+  }
+  try {
+    if (typeof document !== 'undefined' && document.body) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const ta = document.createElement('textarea');
+      ta.value = tex;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, tex.length);
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (activeEl && typeof activeEl.focus === 'function') {
+        activeEl.focus({ preventScroll: true });
+      }
+    }
+  } catch {
+    // fallback silencioso
+  }
+  return true;
+}
+
+function stripOuterMathDelimiters(raw: string): string {
+  const t = raw.trim();
+  if (t.startsWith('$$') && t.endsWith('$$') && t.length >= 4) return t.slice(2, -2).trim();
+  if (t.startsWith('$') && t.endsWith('$') && t.length >= 2) return t.slice(1, -1).trim();
+  if (t.startsWith('\\[') && t.endsWith('\\]') && t.length >= 4) return t.slice(2, -2).trim();
+  if (t.startsWith('\\(') && t.endsWith('\\)') && t.length >= 4) return t.slice(2, -2).trim();
+  return t;
+}
+
+export function getLatexSelectionSlice(
+  latex: string,
+  selection: MathSelectionRange | null | undefined
+): string {
+  if (!selection || selection.start === selection.end) return '';
+  const ast = parseLatexToAst(latex);
+  const seq = getSeqAtPath(ast, selection.path);
+  if (!seq || seq.length === 0) return '';
+  const lo = Math.max(0, Math.min(selection.start, selection.end));
+  const hi = Math.min(seq.length, Math.max(selection.start, selection.end));
+  if (hi <= lo) return '';
+  const slice = seq.slice(lo, hi);
+  if (slice.length === 1 && slice[0].kind === 'slot') return '';
+  return serializeAstToLatex(slice);
+}
+
+export function deleteLatexSelection(
+  latex: string,
+  cursor: MathCursor,
+  selection: MathSelectionRange | null | undefined
+): { latex: string; cursor: MathCursor; selection: MathSelectionRange | null } {
+  const ast = parseLatexToAst(latex);
+  const clamped = clampCursor(ast, cursor);
+  if (!selection || selection.start === selection.end) {
+    return { latex, cursor: clamped, selection: null };
+  }
+  const seq = getSeqAtPath(ast, selection.path);
+  if (!seq || seq.length === 0) {
+    return { latex, cursor: clamped, selection: null };
+  }
+  const lo = Math.max(0, Math.min(selection.start, selection.end));
+  const hi = Math.min(seq.length, Math.max(selection.start, selection.end));
+  if (hi <= lo) {
+    return { latex, cursor: clamped, selection: null };
+  }
+  seq.splice(lo, hi - lo);
+  ensureNonEmptySlot(seq);
+  const nextOffset =
+    seq.length === 1 && seq[0].kind === 'slot' ? 0 : Math.max(0, Math.min(lo, seq.length));
+  return {
+    latex: serializeAstToLatex(ast),
+    cursor: { path: selection.path, offset: nextOffset },
+    selection: null,
+  };
+}
+
+export function pasteLatexIntoEquation(
+  latex: string,
+  cursor: MathCursor,
+  selection: MathSelectionRange | null | undefined,
+  rawPasted: string
+): { latex: string; cursor: MathCursor; selection: MathSelectionRange | null } {
+  const cleaned = stripOuterMathDelimiters(rawPasted);
+  if (!cleaned) return { latex, cursor, selection: selection ?? null };
+
+  let baseLatex = latex;
+  let baseCursor = cursor;
+  if (selection && selection.start !== selection.end) {
+    const deleted = deleteLatexSelection(latex, cursor, selection);
+    baseLatex = deleted.latex;
+    baseCursor = deleted.cursor;
+  }
+
+  const ast = parseLatexToAst(baseLatex);
+  const c = clampCursor(ast, baseCursor);
+  const seq = getSeqAtPath(ast, c.path);
+  if (!seq) return { latex: baseLatex, cursor: c, selection: null };
+
+  const parsedNodes = parseSequence(cleaned);
+  if (parsedNodes.length === 0) {
+    return { latex: baseLatex, cursor: c, selection: null };
+  }
+
+  let insertAt = c.offset;
+  if (seq[c.offset]?.kind === 'slot') {
+    seq.splice(c.offset, 1, ...parsedNodes);
+  } else if (c.offset > 0 && seq.length === 1 && seq[0].kind === 'slot') {
+    insertAt = 0;
+    seq.splice(0, 1, ...parsedNodes);
+  } else {
+    seq.splice(c.offset, 0, ...parsedNodes);
+  }
+
+  return {
+    latex: serializeAstToLatex(ast),
+    cursor: clampCursor(ast, { path: c.path, offset: insertAt + parsedNodes.length }),
+    selection: null,
+  };
+}
+
 export function applyTextInputAtCursor(
   latex: string,
   cursor: MathCursor,
-  text: string
+  text: string,
+  selection?: MathSelectionRange | null
 ): { latex: string; cursor: MathCursor } {
-  const ast = parseLatexToAst(latex);
-  let cur = clampCursor(ast, cursor);
+  let workingLatex = latex;
+  let workingCursor = cursor;
+
+  // V1.11.9-1 / V1.11.9-6: Si hay subselección activa, '/' la toma como numerador; otros caracteres la reemplazan
+  if (selection && selection.start !== selection.end) {
+    if (text === '/') {
+      const sliced = getLatexSelectionSlice(latex, selection);
+      const deleted = deleteLatexSelection(latex, cursor, selection);
+      const ast = parseLatexToAst(deleted.latex);
+      const c = clampCursor(ast, deleted.cursor);
+      const seq = getSeqAtPath(ast, c.path);
+      if (seq && sliced) {
+        const numNodes = parseSequence(sliced);
+        const fracNode: MathNode = {
+          kind: 'frac',
+          num: numNodes.length > 0 ? numNodes : [{ kind: 'slot' }],
+          den: [{ kind: 'slot' }],
+        };
+        let insertAt = c.offset;
+        if (seq[c.offset]?.kind === 'slot') {
+          seq.splice(c.offset, 1, fracNode);
+        } else if (c.offset > 0 && seq.length === 1 && seq[0].kind === 'slot') {
+          insertAt = 0;
+          seq.splice(0, 1, fracNode);
+        } else {
+          seq.splice(c.offset, 0, fracNode);
+        }
+        return {
+          latex: serializeAstToLatex(ast),
+          cursor: { path: [...c.path, { nodeIdx: insertAt, slot: 'den' }], offset: 0 },
+        };
+      }
+    }
+    const deleted = deleteLatexSelection(latex, cursor, selection);
+    workingLatex = deleted.latex;
+    workingCursor = deleted.cursor;
+  }
 
   // If user pasted a LaTeX expression containing '\'
   if (text.includes('\\') && text.length > 1) {
-    return applySnippetAtCursor(latex, cur, text);
+    const pasted = pasteLatexIntoEquation(workingLatex, workingCursor, null, text);
+    return { latex: pasted.latex, cursor: pasted.cursor };
   }
 
+  const ast = parseLatexToAst(workingLatex);
+  let cur = clampCursor(ast, workingCursor);
   for (const ch of text) {
     cur = insertSingleKey(ast, cur, ch);
   }
@@ -1357,17 +1607,136 @@ export function applyTextInputAtCursor(
 export function applySnippetAtCursor(
   latex: string,
   cursor: MathCursor,
-  snippetLatex: string
+  snippetLatex: string,
+  selection?: MathSelectionRange | null
 ): { latex: string; cursor: MathCursor } {
+  const snippetNodes = parseSequence(snippetLatex);
+  if (snippetNodes.length === 0) return { latex, cursor };
+
+  // V1.11.9-1 / V1.11.9-6: Si hay subselección activa, envuelve la selección para fracción/raíz/potencia o la reemplaza
+  if (selection && selection.start !== selection.end) {
+    const astSel = parseLatexToAst(latex);
+    const seqSel = getSeqAtPath(astSel, selection.path);
+    if (seqSel && seqSel.length > 0) {
+      const lo = Math.max(0, Math.min(selection.start, selection.end));
+      const hi = Math.min(seqSel.length, Math.max(selection.start, selection.end));
+      if (hi > lo) {
+        const slice = seqSel.slice(lo, hi);
+        if (
+          snippetNodes.length === 1 &&
+          snippetNodes[0].kind === 'frac' &&
+          isSubtreeAllEmpty(snippetNodes[0].num) &&
+          isSubtreeAllEmpty(snippetNodes[0].den)
+        ) {
+          seqSel.splice(lo, hi - lo, {
+            kind: 'frac',
+            num: slice,
+            den: [{ kind: 'slot' }],
+          });
+          return {
+            latex: serializeAstToLatex(astSel),
+            cursor: { path: [...selection.path, { nodeIdx: lo, slot: 'den' }], offset: 0 },
+          };
+        }
+        if (
+          snippetNodes.length === 1 &&
+          snippetNodes[0].kind === 'sqrt' &&
+          isSubtreeAllEmpty(snippetNodes[0].rad)
+        ) {
+          seqSel.splice(lo, hi - lo, {
+            kind: 'sqrt',
+            ...(snippetNodes[0].deg ? { deg: snippetNodes[0].deg } : {}),
+            rad: slice,
+          });
+          return {
+            latex: serializeAstToLatex(astSel),
+            cursor: { path: selection.path, offset: lo + 1 },
+          };
+        }
+        if (
+          snippetNodes.length === 2 &&
+          snippetNodes[0].kind === 'slot' &&
+          snippetNodes[1].kind === 'supsub'
+        ) {
+          const supSubNode = snippetNodes[1];
+          seqSel.splice(hi, 0, supSubNode);
+          const subSlots = findAllSlotCursors([supSubNode], selection.path);
+          const nextCursor =
+            subSlots.length > 0
+              ? {
+                  path: [
+                    ...selection.path,
+                    {
+                      nodeIdx: hi,
+                      slot: subSlots[0].path[selection.path.length]?.slot || 'sup',
+                    },
+                  ],
+                  offset: 0,
+                }
+              : { path: selection.path, offset: hi + 1 };
+          return {
+            latex: serializeAstToLatex(astSel),
+            cursor: clampCursor(astSel, nextCursor),
+          };
+        }
+      }
+    }
+    const deleted = deleteLatexSelection(latex, cursor, selection);
+    return applySnippetAtCursor(deleted.latex, deleted.cursor, snippetLatex, null);
+  }
+
   const ast = parseLatexToAst(latex);
   const c = clampCursor(ast, cursor);
   const seq = getSeqAtPath(ast, c.path);
   if (!seq) return { latex, cursor: c };
 
-  const snippetNodes = parseSequence(snippetLatex);
-  if (snippetNodes.length === 0) return { latex, cursor: c };
+  // V1.11.9-2: Al insertar plantilla \frac{\square}{\square} sin selección tras un grupo (...) o término previo, envuelve dicho bloque completo en el numerador
+  if (
+    snippetNodes.length === 1 &&
+    snippetNodes[0].kind === 'frac' &&
+    isSubtreeAllEmpty(snippetNodes[0].num) &&
+    isSubtreeAllEmpty(snippetNodes[0].den) &&
+    c.offset > 0 &&
+    seq[c.offset - 1]?.kind !== 'slot'
+  ) {
+    const termStart = findNumeratorTermRange(seq, c.offset);
+    if (termStart < c.offset) {
+      const numNodes = seq.splice(termStart, c.offset - termStart);
+      seq.splice(termStart, 0, {
+        kind: 'frac',
+        num: numNodes,
+        den: [{ kind: 'slot' }],
+      });
+      return {
+        latex: serializeAstToLatex(ast),
+        cursor: { path: [...c.path, { nodeIdx: termStart, slot: 'den' }], offset: 0 },
+      };
+    }
+  }
 
-  // Special case: snippet is a supsub like \square^{\square} and user already typed a base before cursor
+  // V1.11.9-2: Al insertar raíz cuadrada vacía tras grupo balanceado (...) o [...], envuelve el grupo en el radicando
+  if (
+    snippetNodes.length === 1 &&
+    snippetNodes[0].kind === 'sqrt' &&
+    isSubtreeAllEmpty(snippetNodes[0].rad) &&
+    isImmediatelyAfterBalancedGroup(seq, c.offset)
+  ) {
+    const termStart = findNumeratorTermRange(seq, c.offset);
+    if (termStart < c.offset) {
+      const radNodes = seq.splice(termStart, c.offset - termStart);
+      seq.splice(termStart, 0, {
+        kind: 'sqrt',
+        ...(snippetNodes[0].deg ? { deg: snippetNodes[0].deg } : {}),
+        rad: radNodes,
+      });
+      return {
+        latex: serializeAstToLatex(ast),
+        cursor: { path: c.path, offset: termStart + 1 },
+      };
+    }
+  }
+
+  // Special case: snippet is a supsub like \square^{\square} and user already typed a base or parenthesized group before cursor
   if (
     snippetNodes.length === 2 &&
     snippetNodes[0].kind === 'slot' &&

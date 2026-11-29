@@ -6,6 +6,7 @@ import {
   queryObjectsInWorldBox,
 } from './cad/cadSpatialIndex';
 import { isOptEnabled, safeRunOpt } from './optFlags';
+import { resolveLineEndpointCaps, resolvePolylineCaps } from './lineCaps';
 
 export function localToWorld(
   pt: Point2D,
@@ -1161,21 +1162,27 @@ export function buildLineObjectFromWorldEndpoints(
     maxX = Math.max(maxX, p.x);
     maxY = Math.max(maxY, p.y);
   }
-  const width = Math.max(16, maxX - minX);
-  const height = Math.max(16, maxY - minY);
+  // V1.11.9-20: Centrado simétrico de la envolvente sin desplazamiento asimétrico de 16 px en líneas finas/verticales
+  const rawW = maxX - minX;
+  const rawH = maxY - minY;
+  const minExtent = Math.max(4, template.strokeWidth || 2);
+  const width = Math.max(minExtent, rawW);
+  const height = Math.max(minExtent, rawH);
+  const x = minX - (width - rawW) / 2;
+  const y = minY - (height - rawH) / 2;
   return {
     ...template,
     id,
-    x: minX,
-    y: minY,
+    x,
+    y,
     width,
     height,
     rotation: 0,
     zIndex,
-    startPoint: { x: startWorld.x - minX, y: startWorld.y - minY },
-    endPoint: { x: endWorld.x - minX, y: endWorld.y - minY },
+    startPoint: { x: startWorld.x - x, y: startWorld.y - y },
+    endPoint: { x: endWorld.x - x, y: endWorld.y - y },
     controlPoint: controlWorld
-      ? { x: controlWorld.x - minX, y: controlWorld.y - minY }
+      ? { x: controlWorld.x - x, y: controlWorld.y - y }
       : undefined,
   };
 }
@@ -1293,6 +1300,7 @@ export function computeBladeCut(
         if (res.intersections.length > 0 && res.chains.length >= 2) {
           deleteIds.push(obj.id);
           intersections.push(...res.intersections);
+          const { startCap, endCap } = resolveLineEndpointCaps(obj);
           const tmplShape: ShapeObject = {
             id: '',
             type: 'shape',
@@ -1311,18 +1319,47 @@ export function computeBladeCut(
             strokeWidth: obj.strokeWidth,
             strokeStyle: obj.strokeStyle,
           };
-          for (const ch of res.chains) {
-            addObjects.push(buildPolylineShapeFromWorldPoints(tmplShape, ch, uid('shp'), z++));
+          for (let ci = 0; ci < res.chains.length; ci++) {
+            const ch = res.chains[ci];
+            addObjects.push(
+              buildPolylineShapeFromWorldPoints(
+                {
+                  ...tmplShape,
+                  startCap: ci === 0 ? startCap : 'none',
+                  endCap: ci === res.chains.length - 1 ? endCap : 'none',
+                },
+                ch,
+                uid('shp'),
+                z++
+              )
+            );
           }
         }
       } else {
         const hit = segmentSegmentIntersection(s, e, cutA, cutB, 1e-4);
         if (hit && hit.t > 0.02 && hit.t < 0.98) {
           const splitPt = { x: hit.x, y: hit.y };
+          const { startCap, endCap } = resolveLineEndpointCaps(obj);
           deleteIds.push(obj.id);
           intersections.push(splitPt);
-          addObjects.push(buildLineObjectFromWorldEndpoints(obj, s, splitPt, uid('line'), z++));
-          addObjects.push(buildLineObjectFromWorldEndpoints(obj, splitPt, e, uid('line'), z++));
+          addObjects.push(
+            buildLineObjectFromWorldEndpoints(
+              { ...obj, startCap, endCap: 'none' },
+              s,
+              splitPt,
+              uid('line'),
+              z++
+            )
+          );
+          addObjects.push(
+            buildLineObjectFromWorldEndpoints(
+              { ...obj, startCap: 'none', endCap },
+              splitPt,
+              e,
+              uid('line'),
+              z++
+            )
+          );
         }
       }
       continue;
@@ -1334,10 +1371,23 @@ export function computeBladeCut(
       if (!geom.closed) {
         const res = splitOpenPolylineByCutSegment(geom.pts, cutA, cutB);
         if (res.intersections.length > 0 && res.chains.length >= 2) {
+          const { startCap, endCap } = resolvePolylineCaps(obj);
           deleteIds.push(obj.id);
           intersections.push(...res.intersections);
-          for (const ch of res.chains) {
-            addObjects.push(buildPolylineShapeFromWorldPoints(obj, ch, uid('shp'), z++));
+          for (let ci = 0; ci < res.chains.length; ci++) {
+            const ch = res.chains[ci];
+            addObjects.push(
+              buildPolylineShapeFromWorldPoints(
+                {
+                  ...obj,
+                  startCap: ci === 0 ? startCap : 'none',
+                  endCap: ci === res.chains.length - 1 ? endCap : 'none',
+                },
+                ch,
+                uid('shp'),
+                z++
+              )
+            );
           }
         }
       } else {
@@ -1484,14 +1534,27 @@ export function computeAutoTrimAtPoint(
       const replacements: LineObject[] = [];
       let z = startZIndex;
 
+      const { startCap, endCap } = resolveLineEndpointCaps(lineObj);
       if (stops[spanIdx] > 0.015) {
         replacements.push(
-          buildLineObjectFromWorldEndpoints(lineObj, s, trimA, uid('line'), z++)
+          buildLineObjectFromWorldEndpoints(
+            { ...lineObj, startCap, endCap: 'none' },
+            s,
+            trimA,
+            uid('line'),
+            z++
+          )
         );
       }
       if (stops[spanIdx + 1] < 0.985) {
         replacements.push(
-          buildLineObjectFromWorldEndpoints(lineObj, trimB, e, uid('line'), z++)
+          buildLineObjectFromWorldEndpoints(
+            { ...lineObj, startCap: 'none', endCap },
+            trimB,
+            e,
+            uid('line'),
+            z++
+          )
         );
       }
 
@@ -1604,18 +1667,33 @@ export function computeAutoTrimAtPoint(
         highlightSegments.push([trimmedChain[i], trimmedChain[i + 1]]);
       }
 
+      const { startCap, endCap } = resolvePolylineCaps(obj);
       const replacements: ShapeObject[] = [];
       let z = startZIndex;
       if (stops[spanIdx] > 1.5) {
         const leftChain = slicePolyline(0, stops[spanIdx]);
         if (leftChain.length >= 2) {
-          replacements.push(buildPolylineShapeFromWorldPoints(obj, leftChain, uid('shp'), z++));
+          replacements.push(
+            buildPolylineShapeFromWorldPoints(
+              { ...obj, startCap, endCap: 'none' },
+              leftChain,
+              uid('shp'),
+              z++
+            )
+          );
         }
       }
       if (stops[spanIdx + 1] < totalLen - 1.5) {
         const rightChain = slicePolyline(stops[spanIdx + 1], totalLen);
         if (rightChain.length >= 2) {
-          replacements.push(buildPolylineShapeFromWorldPoints(obj, rightChain, uid('shp'), z++));
+          replacements.push(
+            buildPolylineShapeFromWorldPoints(
+              { ...obj, startCap: 'none', endCap },
+              rightChain,
+              uid('shp'),
+              z++
+            )
+          );
         }
       }
 

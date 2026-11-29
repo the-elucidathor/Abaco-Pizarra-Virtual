@@ -150,8 +150,8 @@ export const FontSizeInput: React.FC<FontSizeInputProps> = ({
         title={
           title ||
           (value === 'mixed'
-            ? 'Tamaños mixtos — escribe un tamaño (8–96 px) y pulsa Enter'
-            : 'Tamaño de fuente (8–96 px, admite decimales)')
+            ? `Tamaños mixtos — escribe un tamaño (${min}–${max} px) y pulsa Enter`
+            : `Tamaño de fuente (${min}–${max} px, admite decimales)`)
         }
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
@@ -197,8 +197,8 @@ export const FontSizeInput: React.FC<FontSizeInputProps> = ({
         title={
           title ||
           (value === 'mixed'
-            ? 'Tamaños mixtos — escribe un valor entre 8 y 96 px'
-            : 'Tamaño de fuente (8–96 px, hasta 1 decimal)')
+            ? `Tamaños mixtos — escribe un valor entre ${min} y ${max} px`
+            : `Tamaño de fuente (${min}–${max} px, hasta 1 decimal)`)
         }
         onPointerDown={(e) => e.stopPropagation()}
         onFocus={(e) => {

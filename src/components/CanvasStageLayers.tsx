@@ -33,6 +33,13 @@ import {
   resolveTextWidthMode,
   syncTextObjectFromParagraphs,
 } from '../utils/richText';
+import {
+  renderEndpointCapSvg,
+  resolveLineEndpointCaps,
+  resolveLineStrokeDash,
+  trimPolylineEndpointsForCaps,
+  trimSegmentEndpointsForCaps,
+} from '../utils/lineCaps';
 import { renderShapeSvgElement } from '../utils/shapeRenderer';
 import { getRememberedTextLang } from '../utils/spellcheck/personalDictionary';
 import { getStrokeSvgPath } from '../utils/strokePathCache';
@@ -415,29 +422,24 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             customVertices: shape.customVertices,
             flipX: shape.flipX,
             flipY: shape.flipY,
+            // V1.11.9-11: Puntas inicial y final en polilíneas abiertas
+            startCap: shape.startCap,
+            endCap: shape.endCap,
           })}
         </svg>
       );
     };
 
     const renderLineSvg = (line: LineObject) => {
-      const w = Math.max(10, line.width);
-      const h = Math.max(10, line.height);
+      // V1.11.9-20: Evita aplastar viewBox cuando una línea ortogonal/vertical compacta tiene width/height < 10
+      const w = Math.max(1, line.width);
+      const h = Math.max(1, line.height);
       const { startPoint: s, endPoint: end } = line;
       const strokeCol = resolveDisplayStrokeColor(line.strokeColor);
-      const baseDash =
-        line.strokeStyle === 'dashed' ? '8 5' : line.strokeStyle === 'dotted' ? '2 5' : undefined;
-      const dash = line.lineKind === 'dashed-line' ? baseDash || '8 5' : baseDash;
-      const headLen = Math.max(9, line.strokeWidth * 3.2);
-
-      const renderArrowHead = (from: Point2D, to: Point2D) => {
-        const ang = Math.atan2(to.y - from.y, to.x - from.x);
-        const p1x = to.x - headLen * Math.cos(ang - Math.PI / 6);
-        const p1y = to.y - headLen * Math.sin(ang - Math.PI / 6);
-        const p2x = to.x - headLen * Math.cos(ang + Math.PI / 6);
-        const p2y = to.y - headLen * Math.sin(ang + Math.PI / 6);
-        return <polygon points={`${to.x},${to.y} ${p1x},${p1y} ${p2x},${p2y}`} fill={strokeCol} />;
-      };
+      // V1.11.9-10: Respeta el estilo sólido cuando el usuario lo selecciona aunque el tipo previo fuera discontinua
+      const dash = resolveLineStrokeDash(line.strokeStyle, line.lineKind);
+      // V1.11.9-11: Resuelve puntas configurables manteniendo compatibilidad total con líneas/flechas existentes
+      const { startCap, endCap } = resolveLineEndpointCaps(line);
 
       const renderSegmentTick = (at: Point2D, other: Point2D) => {
         const ang = Math.atan2(other.y - at.y, other.x - at.x) + Math.PI / 2;
@@ -461,58 +463,117 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
         <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`} className="overflow-visible block">
           {line.lineKind === 'connector' ? (
             <>
-              <path
-                d={`M ${s.x} ${s.y} Q ${ctrl.x} ${ctrl.y} ${end.x} ${end.y}`}
-                fill="none"
-                stroke={strokeCol}
-                strokeWidth={line.strokeWidth}
-                strokeDasharray={dash}
-                strokeLinecap="round"
-              />
-              {renderArrowHead(ctrl, end)}
+              {(() => {
+                const [ts] = trimSegmentEndpointsForCaps(
+                  s,
+                  ctrl,
+                  startCap,
+                  'none',
+                  line.strokeWidth
+                );
+                const [, tend] = trimSegmentEndpointsForCaps(
+                  ctrl,
+                  end,
+                  'none',
+                  endCap,
+                  line.strokeWidth
+                );
+                return (
+                  <path
+                    d={`M ${ts.x} ${ts.y} Q ${ctrl.x} ${ctrl.y} ${tend.x} ${tend.y}`}
+                    fill="none"
+                    stroke={strokeCol}
+                    strokeWidth={line.strokeWidth}
+                    strokeDasharray={dash}
+                    strokeLinecap="round"
+                  />
+                );
+              })()}
+              {renderEndpointCapSvg(startCap, ctrl, s, strokeCol, line.strokeWidth, 'conn-s')}
+              {renderEndpointCapSvg(endCap, ctrl, end, strokeCol, line.strokeWidth, 'conn-e')}
             </>
           ) : line.lineKind === 'orthogonal' ? (
             <>
-              <polyline
-                points={`${s.x},${s.y} ${midX},${s.y} ${midX},${end.y} ${end.x},${end.y}`}
-                fill="none"
-                stroke={strokeCol}
-                strokeWidth={line.strokeWidth}
-                strokeDasharray={dash}
-                strokeLinejoin="round"
-                strokeLinecap="round"
-              />
-              {renderArrowHead({ x: midX, y: end.y }, end)}
+              {(() => {
+                const orthoPts: Point2D[] = [
+                  s,
+                  { x: midX, y: s.y },
+                  { x: midX, y: end.y },
+                  end,
+                ];
+                const trimmedOrtho = trimPolylineEndpointsForCaps(
+                  orthoPts,
+                  startCap,
+                  endCap,
+                  line.strokeWidth
+                );
+                const startDirTarget =
+                  orthoPts.find((p, i) => i > 0 && Math.hypot(p.x - s.x, p.y - s.y) > 1e-4) ||
+                  end;
+                const endDirSource =
+                  [...orthoPts]
+                    .reverse()
+                    .find((p, i) => i > 0 && Math.hypot(p.x - end.x, p.y - end.y) > 1e-4) || s;
+                return (
+                  <>
+                    <polyline
+                      points={trimmedOrtho.map((p) => `${p.x},${p.y}`).join(' ')}
+                      fill="none"
+                      stroke={strokeCol}
+                      strokeWidth={line.strokeWidth}
+                      strokeDasharray={dash}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                    {renderEndpointCapSvg(
+                      startCap,
+                      startDirTarget,
+                      s,
+                      strokeCol,
+                      line.strokeWidth,
+                      'ortho-s'
+                    )}
+                    {renderEndpointCapSvg(
+                      endCap,
+                      endDirSource,
+                      end,
+                      strokeCol,
+                      line.strokeWidth,
+                      'ortho-e'
+                    )}
+                  </>
+                );
+              })()}
             </>
           ) : (
             <>
-              {line.lineKind === 'vector' && (
-                <circle
-                  cx={s.x}
-                  cy={s.y}
-                  r={Math.max(3.5, line.strokeWidth * 1.4)}
-                  fill={strokeCol}
-                />
-              )}
-              <line
-                x1={s.x}
-                y1={s.y}
-                x2={end.x}
-                y2={end.y}
-                stroke={strokeCol}
-                strokeWidth={line.strokeWidth}
-                strokeDasharray={dash}
-                strokeLinecap="round"
-              />
-              {(line.lineKind === 'arrow' ||
-                line.lineKind === 'double-arrow' ||
-                line.lineKind === 'vector') &&
-                renderArrowHead(s, end)}
-              {line.lineKind === 'double-arrow' && renderArrowHead(end, s)}
+              {(() => {
+                const [ts, tend] = trimSegmentEndpointsForCaps(
+                  s,
+                  end,
+                  startCap,
+                  endCap,
+                  line.strokeWidth
+                );
+                return (
+                  <line
+                    x1={ts.x}
+                    y1={ts.y}
+                    x2={tend.x}
+                    y2={tend.y}
+                    stroke={strokeCol}
+                    strokeWidth={line.strokeWidth}
+                    strokeDasharray={dash}
+                    strokeLinecap="round"
+                  />
+                );
+              })()}
+              {renderEndpointCapSvg(startCap, end, s, strokeCol, line.strokeWidth, 'line-s')}
+              {renderEndpointCapSvg(endCap, s, end, strokeCol, line.strokeWidth, 'line-e')}
               {line.lineKind === 'segment' && (
                 <>
-                  {renderSegmentTick(s, end)}
-                  {renderSegmentTick(end, s)}
+                  {startCap === 'none' && renderSegmentTick(s, end)}
+                  {endCap === 'none' && renderSegmentTick(end, s)}
                 </>
               )}
             </>
@@ -616,6 +677,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
           {isEditingText ? (
             <RichTextEditor
               ref={activeRichTextEditorRef}
+              showToolbar={false}
               paragraphs={paragraphs}
               defaults={defaults}
               defaultAlign={safeAlign}

@@ -62,17 +62,24 @@ import {
   useKatexReady,
 } from '../utils/katexLoader';
 import {
+  type CursorStep,
   type MathCursor,
+  type MathSelectionRange,
   applyBackspaceAtCursor,
   applyDeleteAtCursor,
   applySnippetAtCursor,
   applyTextInputAtCursor,
+  copyLatexTextToClipboard,
   decodePath,
+  deleteLatexSelection,
   getInitialEditCursor,
+  getInternalLatexClipboard,
+  getLatexSelectionSlice,
   getSeqAtPath,
   insertMathSpaceAtCursor,
   jumpToNextSlotCursor,
   parseLatexToAst,
+  pasteLatexIntoEquation,
   renderInteractiveEquationHtml,
   stepCursorLeft,
   stepCursorRight,
@@ -105,6 +112,13 @@ export const TEXT_AUTO_MAX_WIDTH = 600;
 
 const SPELL_HIGHLIGHT_NAME = 'abaco-spell-error';
 
+function mathPathsEqual(a: CursorStep[], b: CursorStep[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((s, idx) => s.nodeIdx === b[idx].nodeIdx && s.slot === b[idx].slot)
+  );
+}
+
 interface MisspelledDomEntry {
   word: string;
   start: number;
@@ -134,6 +148,8 @@ export interface ActiveInlineEquationSession {
   color: string;
   selectionRange: TextSelectionRange;
   cursor: MathCursor;
+  // V1.11.9-6: Subselección AST dentro del editor matemático embebido
+  selection?: MathSelectionRange | null;
 }
 
 // Interfaz imperativa expuesta para controlar el editor desde barras externas (p. ej. Inspector, cinta de ecuaciones o celdas)
@@ -153,6 +169,8 @@ export interface RichTextEditorHandle {
       restoreFocus?: boolean;
     }
   ) => void;
+  // V1.11.9-18: Permite abrir ecuación en tiempo real desde la cinta superior TextRibbonBar
+  openInlineEquation: () => void;
   insertInlineEquationSnippet: (snippet: string) => void;
   replaceInlineEquationLatex: (latex: string) => void;
   updateInlineEquationMeta: (patch: {
@@ -204,7 +222,8 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
     typeof compactScale === 'number' && Number.isFinite(compactScale)
       ? Math.max(0.35, Math.min(1, compactScale))
       : 1;
-  const scaledPx = (px: number) => `${Math.max(6, Math.round(px * safeScale * 10) / 10)}px`;
+  // V1.11.9-15: Tamaño mínimo 5 px también al escalar visor de celda
+  const scaledPx = (px: number) => `${Math.max(5, Math.round(px * safeScale * 10) / 10)}px`;
   const normalized = useMemo(
     () => normalizarContenidoTexto(paragraphs, defaults, defaultAlign),
     [paragraphs, defaults, defaultAlign]
@@ -614,9 +633,13 @@ function readStyleFromElement(
 function readParagraphsFromEditableDom(
   container: HTMLElement,
   defaults: ResolvedTextRunStyle,
-  defaultAlign: TextAlign
+  defaultAlign: TextAlign,
+  emptyFallbackStyle?: ResolvedTextRunStyle
 ): RichTextParagraph[] {
   const safeDefaults = resolveRunStyle(defaults, defaults);
+  const safeEmptyStyle = emptyFallbackStyle
+    ? resolveRunStyle(emptyFallbackStyle, safeDefaults)
+    : safeDefaults;
   const safeDefaultAlign = normalizeTextAlign(defaultAlign, 'left');
   const blockNodes: HTMLElement[] = [];
   let looseNodes: Node[] = [];
@@ -688,8 +711,8 @@ function readParagraphsFromEditableDom(
     if (runs.length === 0) {
       const firstSpan = block.querySelector('[data-rt-r]') as HTMLElement | null;
       const emptyStyle = firstSpan
-        ? readStyleFromElement(firstSpan, safeDefaults)
-        : safeDefaults;
+        ? readStyleFromElement(firstSpan, safeEmptyStyle)
+        : safeEmptyStyle;
       runs.push({ text: '', ...emptyStyle });
     }
     parsed.push({ align, runs });
@@ -702,11 +725,11 @@ function readParagraphsFromEditableDom(
     }
     parsed.push({
       align: safeDefaultAlign,
-      runs: runs.length > 0 ? runs : [{ text: '', ...safeDefaults }],
+      runs: runs.length > 0 ? runs : [{ text: '', ...safeEmptyStyle }],
     });
   }
 
-  return normalizeParagraphs(parsed, safeDefaults, safeDefaultAlign);
+  return normalizeParagraphs(parsed, safeEmptyStyle, safeDefaultAlign);
 }
 
 // Mide la longitud lógica en el modelo de un nodo DOM (tratando cada ecuación embebida como 1 carácter atómico)
@@ -902,14 +925,20 @@ function writeDomSelectionRange(
   }
 }
 
-// Renderiza el HTML KaTeX de un tramo matemático (estático o interactivo con cursor vivo)
+// Renderiza el HTML KaTeX de un tramo matemático (estático o interactivo con cursor y selección viva)
 function renderInlineMathSpanHtml(
   latex: string,
   isBlockMath: boolean,
-  activeCursor: MathCursor | null
+  activeCursor: MathCursor | null,
+  activeSelection?: MathSelectionRange | null
 ): string {
   if (activeCursor) {
-    return renderInteractiveEquationHtml(latex || '\\square', activeCursor, isBlockMath);
+    return renderInteractiveEquationHtml(
+      latex || '\\square',
+      activeCursor,
+      isBlockMath,
+      activeSelection ?? null
+    );
   }
   try {
     return (
@@ -1015,7 +1044,8 @@ function syncEditableDom(
         span.innerHTML = renderInlineMathSpanHtml(
           run.math.latex,
           isBlockMath,
-          isActiveInline && activeInlineMath ? activeInlineMath.cursor : null
+          isActiveInline && activeInlineMath ? activeInlineMath.cursor : null,
+          isActiveInline && activeInlineMath ? activeInlineMath.selection : null
         );
         flatOffset += 1;
       } else if (isEmptyLine) {
@@ -1112,8 +1142,23 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const editableRef = useRef<HTMLDivElement | null>(null);
+    const toolbarRef = useRef<HTMLDivElement | null>(null);
     const inlineEqInputRef = useRef<HTMLInputElement | null>(null);
     const inlineEqComposingRef = useRef(false);
+    // V1.11.9-6: Arrastre de selección AST dentro de ecuaciones embebidas
+    const inlineEqDragSelectingRef = useRef(false);
+    const inlineEqDragAnchorRef = useRef<MathCursor | null>(null);
+    const inlineEqDragMovedRef = useRef(false);
+    const inlineEqDragHandlersRef = useRef<{
+      move?: (ev: MouseEvent) => void;
+      up?: () => void;
+    }>({});
+    // V1.11.9-9: Escala inversa y posicionamiento seguro de barra flotante cuando showToolbar=true
+    const [toolbarAdjust, setToolbarAdjust] = useState<{
+      invScale: number;
+      offsetX: number;
+      placeBelow: boolean;
+    }>({ invScale: 1, offsetX: 0, placeBelow: false });
     const composingRef = useRef(false);
     const domInitializedRef = useRef(false);
     const lastDomSignatureRef = useRef<string>('');
@@ -1123,6 +1168,10 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     const dirtyFromInputRef = useRef(false);
 
     const pendingStyleRef = useRef<Partial<TextRunStyle> | null>(null);
+    // V1.11.9-21: Conserva último estilo activo conocido para evitar volver a Times 12 al vaciar el cuadro
+    const lastKnownActiveStyleRef = useRef<ResolvedTextRunStyle>(
+      resolveRunStyle(defaults, defaults)
+    );
     const lastSelectionRef = useRef<TextSelectionRange>({
       start: plainText.length,
       end: plainText.length,
@@ -1201,12 +1250,25 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     const lastEmittedSummaryRef = useRef<SelectionStyleSummary>(initialSummary);
 
     const refreshSummary = useCallback((sourceParagraphs?: RichTextParagraph[]) => {
+      const paras = sourceParagraphs ?? paragraphsRef.current;
       const next = getSelectionStyleSummary(
-        sourceParagraphs ?? paragraphsRef.current,
+        paras,
         lastSelectionRef.current,
         pendingStyleRef.current,
         defaultsRef.current
       );
+      // V1.11.9-21: Recordar últimos valores concretos mientras haya texto o estilo pendiente
+      if (paragraphsToPlainText(paras).length > 0 || pendingStyleRef.current) {
+        const prevKnown = lastKnownActiveStyleRef.current;
+        lastKnownActiveStyleRef.current = {
+          bold: next.bold === 'mixed' ? prevKnown.bold : next.bold,
+          italic: next.italic === 'mixed' ? prevKnown.italic : next.italic,
+          underline: next.underline === 'mixed' ? prevKnown.underline : next.underline,
+          fontSize: next.fontSize === 'mixed' ? prevKnown.fontSize : next.fontSize,
+          color: next.color === 'mixed' ? prevKnown.color : next.color,
+          fontFamily: next.fontFamily === 'mixed' ? prevKnown.fontFamily : next.fontFamily,
+        };
+      }
       if (summariesEqual(lastEmittedSummaryRef.current, next)) {
         return;
       }
@@ -1354,6 +1416,12 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           window.clearTimeout(spellDebounceRef.current);
           spellDebounceRef.current = null;
         }
+        if (inlineEqDragHandlersRef.current.move) {
+          window.removeEventListener('mousemove', inlineEqDragHandlersRef.current.move);
+        }
+        if (inlineEqDragHandlersRef.current.up) {
+          window.removeEventListener('mouseup', inlineEqDragHandlersRef.current.up);
+        }
         onActiveInlineEquationChangeRef.current?.(null);
         clearCssSpellHighlight();
       };
@@ -1372,11 +1440,20 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         }
         dirtyFromInputRef.current = false;
 
+        const emptyFallback = resolveRunStyle(
+          { ...lastKnownActiveStyleRef.current, ...(pendingStyleRef.current || {}) },
+          defaultsRef.current
+        );
         const domParagraphs = readParagraphsFromEditableDom(
           el,
           defaultsRef.current,
-          defaultAlignRef.current
+          defaultAlignRef.current,
+          emptyFallback
         );
+        // V1.11.9-21: Si el usuario vació todo el texto, retener estilo pendiente para la siguiente tecla
+        if (paragraphsToPlainText(domParagraphs).length === 0 && !pendingStyleRef.current) {
+          pendingStyleRef.current = { ...emptyFallback };
+        }
         const domSig = buildParagraphsSignature(
           domParagraphs,
           defaultAlignRef.current,
@@ -1540,7 +1617,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           span.innerHTML = renderInlineMathSpanHtml(
             activeInlineMath.latex,
             activeInlineMath.displayMode,
-            activeInlineMath.cursor
+            activeInlineMath.cursor,
+            activeInlineMath.selection
           );
         } else if (span.getAttribute('data-rt-active-math') === '1') {
           span.removeAttribute('data-rt-active-math');
@@ -1548,11 +1626,58 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           span.title = 'Clic para editar ecuación';
           const latex = span.getAttribute('data-latex') || '\\square';
           const isBlockMath = span.getAttribute('data-display') === '1';
-          span.innerHTML = renderInlineMathSpanHtml(latex, isBlockMath, null);
+          span.innerHTML = renderInlineMathSpanHtml(latex, isBlockMath, null, null);
         }
       }
       notifyMeasuredSize(el);
     }, [activeInlineMath, katexReady, notifyMeasuredSize]);
+
+    // V1.11.9-9: Mantiene barra flotante (tablas/celdas) a tamaño legible y dentro del viewport
+    useLayoutEffect(() => {
+      if (!showToolbar) return;
+      const updateToolbarLayout = () => {
+        const wrap = wrapperRef.current;
+        const tb = toolbarRef.current;
+        if (!wrap || !tb) return;
+        const wrapRect = wrap.getBoundingClientRect();
+        const rawScale =
+          wrap.offsetWidth > 0 ? wrapRect.width / wrap.offsetWidth : 1;
+        const clampedScale = Math.max(0.15, Math.min(6, Number.isFinite(rawScale) ? rawScale : 1));
+        const invScale = Math.round((1 / clampedScale) * 1000) / 1000;
+        const tbScreenW = tb.offsetWidth * invScale * clampedScale; // = tb.offsetWidth * (invScale * clampedScale) ≈ tb.offsetWidth
+        const tbScreenH = tb.offsetHeight || 40;
+        const margin = 8;
+        const minLeft = margin;
+        const maxRight = Math.max(margin + 120, window.innerWidth - margin);
+        let shiftScreenX = 0;
+        if (wrapRect.left + tbScreenW > maxRight) {
+          shiftScreenX = maxRight - (wrapRect.left + tbScreenW);
+        }
+        if (wrapRect.left + shiftScreenX < minLeft) {
+          shiftScreenX = minLeft - wrapRect.left;
+        }
+        const offsetX = Math.round(shiftScreenX / clampedScale);
+        const placeBelow = wrapRect.top < tbScreenH + 10;
+        setToolbarAdjust((prev) =>
+          Math.abs(prev.invScale - invScale) < 0.005 &&
+          Math.abs(prev.offsetX - offsetX) <= 1 &&
+          prev.placeBelow === placeBelow
+            ? prev
+            : { invScale, offsetX, placeBelow }
+        );
+      };
+      updateToolbarLayout();
+      let ro: ResizeObserver | null = null;
+      if (typeof ResizeObserver !== 'undefined' && wrapperRef.current) {
+        ro = new ResizeObserver(() => updateToolbarLayout());
+        ro.observe(wrapperRef.current);
+      }
+      window.addEventListener('resize', updateToolbarLayout);
+      return () => {
+        ro?.disconnect();
+        window.removeEventListener('resize', updateToolbarLayout);
+      };
+    }, [showToolbar, summary, lang, dictStatus, activeInlineMath]);
 
     // Escucha cambios de selección nativos con validación segura dentro del editor
     useEffect(() => {
@@ -1565,7 +1690,10 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
         const prev = lastSelectionRef.current;
         if (prev.start !== sel.start || prev.end !== sel.end) {
-          pendingStyleRef.current = null;
+          // V1.11.9-21: Al quedar el cuadro vacío, conservar estilo pendiente heredado
+          if (paragraphsToPlainText(paragraphsRef.current).length > 0) {
+            pendingStyleRef.current = null;
+          }
           lastSelectionRef.current = sel;
           refreshSummary();
         }
@@ -1604,12 +1732,20 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         const recordHistory = options?.recordHistory ?? true;
 
         if (sel.start === sel.end) {
-          const base = getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
-          pendingStyleRef.current = {
+          const base =
+            paragraphsToPlainText(latestParagraphs).length === 0
+              ? lastKnownActiveStyleRef.current
+              : getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
+          const mergedPending = {
             ...base,
             ...(pendingStyleRef.current || {}),
             ...patch,
           };
+          pendingStyleRef.current = mergedPending;
+          lastKnownActiveStyleRef.current = resolveRunStyle(
+            mergedPending,
+            defaultsRef.current
+          );
           refreshSummary(latestParagraphs);
           if (restoreFocus) {
             const el = editableRef.current;
@@ -1623,6 +1759,10 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
         typingBurstRef.current = false;
         pendingStyleRef.current = null;
+        lastKnownActiveStyleRef.current = resolveRunStyle(
+          { ...lastKnownActiveStyleRef.current, ...patch },
+          defaultsRef.current
+        );
         const next = applyInlineStyleToRange(
           latestParagraphs,
           sel,
@@ -1644,12 +1784,20 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         const restoreFocus = options?.restoreFocus ?? true;
 
         if (sel.start === sel.end) {
-          const base = getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
+          const base =
+            paragraphsToPlainText(latestParagraphs).length === 0
+              ? lastKnownActiveStyleRef.current
+              : getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
           const curSize = pendingStyleRef.current?.fontSize ?? base.fontSize;
+          const nextSize = stepFontSizeValue(curSize, delta);
           pendingStyleRef.current = {
             ...base,
             ...(pendingStyleRef.current || {}),
-            fontSize: stepFontSizeValue(curSize, delta),
+            fontSize: nextSize,
+          };
+          lastKnownActiveStyleRef.current = {
+            ...lastKnownActiveStyleRef.current,
+            fontSize: nextSize,
           };
           refreshSummary(latestParagraphs);
           if (restoreFocus) {
@@ -1838,10 +1986,10 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       (snippet: string) => {
         const cur = activeInlineMathRef.current;
         if (!cur) return;
-        const next = applySnippetAtCursor(cur.latex, cur.cursor, snippet);
+        const next = applySnippetAtCursor(cur.latex, cur.cursor, snippet, cur.selection);
         applyInlineEquationUpdate(
-          { ...cur, latex: next.latex, cursor: next.cursor },
-          false,
+          { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
+          true,
           true
         );
         requestAnimationFrame(() => {
@@ -1860,6 +2008,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             ...cur,
             latex: latex || '\\square',
             cursor: getInitialEditCursor(latex || '\\square'),
+            selection: null,
           },
           true,
           true
@@ -1898,7 +2047,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       const cur = activeInlineMathRef.current;
       if (!cur) return;
       const nextCursor = jumpToNextSlotCursor(cur.latex, cur.cursor, false);
-      applyInlineEquationUpdate({ ...cur, cursor: nextCursor }, false, false);
+      applyInlineEquationUpdate({ ...cur, cursor: nextCursor, selection: null }, false, false);
       requestAnimationFrame(() => {
         inlineEqInputRef.current?.focus({ preventScroll: true });
       });
@@ -1911,6 +2060,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         stepFontSize,
         applyAlign,
         insertOrUpdateMath,
+        openInlineEquation: () => openEquationForCurrentSelection(),
         insertInlineEquationSnippet,
         replaceInlineEquationLatex,
         updateInlineEquationMeta,
@@ -2058,6 +2208,31 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         typingBurstRef.current = false;
         onFinish?.();
         return;
+      }
+
+      // V1.11.9-21: Al borrar todo el texto seleccionado con Backspace/Delete, preservar el estilo del objeto/selección
+      if ((e.key === 'Backspace' || e.key === 'Delete') && editableRef.current) {
+        const curSel = readDomSelectionRange(editableRef.current, paragraphsRef.current);
+        const totalLen = paragraphsToPlainText(paragraphsRef.current).length;
+        if (curSel && curSel.start === 0 && curSel.end >= totalLen && totalLen > 0) {
+          const selSum = getSelectionStyleSummary(
+            paragraphsRef.current,
+            curSel,
+            pendingStyleRef.current,
+            defaultsRef.current
+          );
+          const prevKnown = lastKnownActiveStyleRef.current;
+          const preserved: ResolvedTextRunStyle = {
+            bold: selSum.bold === 'mixed' ? prevKnown.bold : selSum.bold,
+            italic: selSum.italic === 'mixed' ? prevKnown.italic : selSum.italic,
+            underline: selSum.underline === 'mixed' ? prevKnown.underline : selSum.underline,
+            fontSize: selSum.fontSize === 'mixed' ? prevKnown.fontSize : selSum.fontSize,
+            color: selSum.color === 'mixed' ? prevKnown.color : selSum.color,
+            fontFamily: selSum.fontFamily === 'mixed' ? prevKnown.fontFamily : selSum.fontFamily,
+          };
+          lastKnownActiveStyleRef.current = preserved;
+          pendingStyleRef.current = { ...preserved };
+        }
       }
 
       // Delega navegación entre celdas (Tab, Shift+Tab, Enter, flechas) cuando está dentro de una tabla
@@ -2417,6 +2592,83 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         e.preventDefault();
         e.stopPropagation();
         inlineEqInputRef.current?.focus({ preventScroll: true });
+
+        // V1.11.9-6: Arrastre de selección AST dentro de ecuación embebida activa
+        if (mathSpan.getAttribute('data-rt-active-math') === '1' && activeInlineMathRef.current) {
+          const anchor = resolveClickedMathCursor(
+            mathSpan,
+            activeInlineMathRef.current.latex,
+            e.clientX,
+            e.clientY
+          );
+          inlineEqDragSelectingRef.current = true;
+          inlineEqDragAnchorRef.current = anchor;
+          inlineEqDragMovedRef.current = false;
+          applyInlineEquationUpdate(
+            { ...activeInlineMathRef.current, cursor: anchor, selection: null },
+            false,
+            false
+          );
+
+          if (inlineEqDragHandlersRef.current.move) {
+            window.removeEventListener('mousemove', inlineEqDragHandlersRef.current.move);
+          }
+          if (inlineEqDragHandlersRef.current.up) {
+            window.removeEventListener('mouseup', inlineEqDragHandlersRef.current.up);
+          }
+
+          const onMove = (ev: MouseEvent) => {
+            if (!inlineEqDragSelectingRef.current || !inlineEqDragAnchorRef.current) return;
+            const liveCur = activeInlineMathRef.current;
+            if (!liveCur) return;
+            const liveSpan = editableRef.current?.querySelector(
+              '[data-rt-active-math="1"]'
+            ) as HTMLElement | null;
+            if (!liveSpan) return;
+            const cur = resolveClickedMathCursor(
+              liveSpan,
+              liveCur.latex,
+              ev.clientX,
+              ev.clientY
+            );
+            const anchor = inlineEqDragAnchorRef.current;
+            if (!mathPathsEqual(anchor.path, cur.path)) return;
+            if (cur.offset !== anchor.offset) {
+              inlineEqDragMovedRef.current = true;
+              applyInlineEquationUpdate(
+                {
+                  ...liveCur,
+                  cursor: cur,
+                  selection: {
+                    path: anchor.path,
+                    start: Math.min(anchor.offset, cur.offset),
+                    end: Math.max(anchor.offset, cur.offset),
+                  },
+                },
+                false,
+                false
+              );
+            } else if (inlineEqDragMovedRef.current) {
+              applyInlineEquationUpdate(
+                { ...liveCur, cursor: cur, selection: null },
+                false,
+                false
+              );
+            }
+          };
+
+          const onUp = () => {
+            inlineEqDragSelectingRef.current = false;
+            inlineEqDragAnchorRef.current = null;
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', onUp);
+            inlineEqDragHandlersRef.current = {};
+          };
+
+          inlineEqDragHandlersRef.current = { move: onMove, up: onUp };
+          window.addEventListener('mousemove', onMove);
+          window.addEventListener('mouseup', onUp);
+        }
         return;
       }
       if (activeInlineMathRef.current) {
@@ -2431,6 +2683,13 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       if (!mathSpan || !container || !container.contains(mathSpan)) return;
       e.preventDefault();
       e.stopPropagation();
+
+      // V1.11.9-6: Conservar rango recién arrastrado sin colapsarlo en el clic final
+      if (inlineEqDragMovedRef.current && mathSpan.getAttribute('data-rt-active-math') === '1') {
+        inlineEqDragMovedRef.current = false;
+        inlineEqInputRef.current?.focus({ preventScroll: true });
+        return;
+      }
 
       flushDomInput(false);
       const pBlocks = Array.from(
@@ -2474,6 +2733,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         color,
         selectionRange: { start: flatStart, end: flatStart + 1 },
         cursor: nextCursor,
+        selection: null,
       };
       activeInlineMathRef.current = session;
       setActiveInlineMath(session);
@@ -2485,9 +2745,10 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     const commitInlineMathTextChunk = (raw: string) => {
       const cur = activeInlineMathRef.current;
       if (!raw || !cur) return;
-      const next = applyTextInputAtCursor(cur.latex, cur.cursor, raw);
+      // V1.11.9-2 / V1.11.9-6: Respeta subselección y bloques entre paréntesis balanceados
+      const next = applyTextInputAtCursor(cur.latex, cur.cursor, raw, cur.selection);
       applyInlineEquationUpdate(
-        { ...cur, latex: next.latex, cursor: next.cursor },
+        { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
         false,
         true
       );
@@ -2514,6 +2775,58 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         return;
       }
 
+      // V1.11.9-6: Selección completa, copia, corte y reemplazo AST en ecuación embebida
+      if (ctrl && keyLower === 'a') {
+        e.preventDefault();
+        const ast = parseLatexToAst(cur.latex);
+        const seq = getSeqAtPath(ast, cur.cursor.path);
+        const path = seq ? cur.cursor.path : [];
+        const len = seq ? seq.length : ast.length;
+        const endCursor: MathCursor = { path, offset: len };
+        applyInlineEquationUpdate(
+          {
+            ...cur,
+            cursor: endCursor,
+            selection: len > 0 ? { path, start: 0, end: len } : null,
+          },
+          false,
+          false
+        );
+        return;
+      }
+
+      if (ctrl && keyLower === 'c') {
+        e.preventDefault();
+        const slice =
+          cur.selection && cur.selection.start !== cur.selection.end
+            ? getLatexSelectionSlice(cur.latex, cur.selection)
+            : cur.latex;
+        copyLatexTextToClipboard(slice);
+        return;
+      }
+
+      if (ctrl && keyLower === 'x') {
+        e.preventDefault();
+        if (cur.selection && cur.selection.start !== cur.selection.end) {
+          const slice = getLatexSelectionSlice(cur.latex, cur.selection);
+          copyLatexTextToClipboard(slice);
+          const next = deleteLatexSelection(cur.latex, cur.cursor, cur.selection);
+          applyInlineEquationUpdate(
+            { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
+            true,
+            true
+          );
+        } else {
+          copyLatexTextToClipboard(cur.latex);
+          applyInlineEquationUpdate(
+            { ...cur, latex: '\\square', cursor: { path: [], offset: 0 }, selection: null },
+            true,
+            true
+          );
+        }
+        return;
+      }
+
       if (e.key === 'Escape') {
         e.preventDefault();
         finishInlineEquationEditing(true);
@@ -2522,13 +2835,17 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === ' ' || e.code === 'Space') {
         e.preventDefault();
+        const base =
+          cur.selection && cur.selection.start !== cur.selection.end
+            ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
+            : { latex: cur.latex, cursor: cur.cursor };
         const next = insertMathSpaceAtCursor(
-          cur.latex,
-          cur.cursor,
+          base.latex,
+          base.cursor,
           e.shiftKey ? 'thin' : 'normal'
         );
         applyInlineEquationUpdate(
-          { ...cur, latex: next.latex, cursor: next.cursor },
+          { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
           false,
           true
         );
@@ -2538,7 +2855,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       if (e.key === 'Tab') {
         e.preventDefault();
         const nextCursor = jumpToNextSlotCursor(cur.latex, cur.cursor, e.shiftKey);
-        applyInlineEquationUpdate({ ...cur, cursor: nextCursor }, false, false);
+        applyInlineEquationUpdate({ ...cur, cursor: nextCursor, selection: null }, false, false);
         return;
       }
 
@@ -2546,7 +2863,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         e.preventDefault();
         if (cur.latex.includes('\\square') && !ctrl) {
           const nextCursor = jumpToNextSlotCursor(cur.latex, cur.cursor, false);
-          applyInlineEquationUpdate({ ...cur, cursor: nextCursor }, false, false);
+          applyInlineEquationUpdate({ ...cur, cursor: nextCursor, selection: null }, false, false);
         } else {
           finishInlineEquationEditing(true);
         }
@@ -2555,28 +2872,83 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        applyInlineEquationUpdate(
-          { ...cur, cursor: stepCursorLeft(cur.latex, cur.cursor) },
-          false,
-          false
-        );
+        if (e.shiftKey) {
+          const nextOffset = Math.max(0, cur.cursor.offset - 1);
+          const anchorOffset =
+            cur.selection && mathPathsEqual(cur.selection.path, cur.cursor.path)
+              ? cur.cursor.offset === cur.selection.end
+                ? cur.selection.start
+                : cur.selection.end
+              : cur.cursor.offset;
+          applyInlineEquationUpdate(
+            {
+              ...cur,
+              cursor: { path: cur.cursor.path, offset: nextOffset },
+              selection:
+                nextOffset !== anchorOffset
+                  ? {
+                      path: cur.cursor.path,
+                      start: Math.min(anchorOffset, nextOffset),
+                      end: Math.max(anchorOffset, nextOffset),
+                    }
+                  : null,
+            },
+            false,
+            false
+          );
+        } else {
+          applyInlineEquationUpdate(
+            { ...cur, cursor: stepCursorLeft(cur.latex, cur.cursor), selection: null },
+            false,
+            false
+          );
+        }
         return;
       }
 
       if (e.key === 'ArrowRight') {
         e.preventDefault();
-        applyInlineEquationUpdate(
-          { ...cur, cursor: stepCursorRight(cur.latex, cur.cursor) },
-          false,
-          false
-        );
+        if (e.shiftKey) {
+          const ast = parseLatexToAst(cur.latex);
+          const seq = getSeqAtPath(ast, cur.cursor.path);
+          const maxLen = seq ? seq.length : 0;
+          const nextOffset = Math.min(maxLen, cur.cursor.offset + 1);
+          const anchorOffset =
+            cur.selection && mathPathsEqual(cur.selection.path, cur.cursor.path)
+              ? cur.cursor.offset === cur.selection.end
+                ? cur.selection.start
+                : cur.selection.end
+              : cur.cursor.offset;
+          applyInlineEquationUpdate(
+            {
+              ...cur,
+              cursor: { path: cur.cursor.path, offset: nextOffset },
+              selection:
+                nextOffset !== anchorOffset
+                  ? {
+                      path: cur.cursor.path,
+                      start: Math.min(anchorOffset, nextOffset),
+                      end: Math.max(anchorOffset, nextOffset),
+                    }
+                  : null,
+            },
+            false,
+            false
+          );
+        } else {
+          applyInlineEquationUpdate(
+            { ...cur, cursor: stepCursorRight(cur.latex, cur.cursor), selection: null },
+            false,
+            false
+          );
+        }
         return;
       }
 
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         applyInlineEquationUpdate(
-          { ...cur, cursor: stepCursorVertical(cur.latex, cur.cursor, 'up') },
+          { ...cur, cursor: stepCursorVertical(cur.latex, cur.cursor, 'up'), selection: null },
           false,
           false
         );
@@ -2586,7 +2958,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         applyInlineEquationUpdate(
-          { ...cur, cursor: stepCursorVertical(cur.latex, cur.cursor, 'down') },
+          { ...cur, cursor: stepCursorVertical(cur.latex, cur.cursor, 'down'), selection: null },
           false,
           false
         );
@@ -2602,6 +2974,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
               path: cur.cursor.offset === 0 ? [] : cur.cursor.path,
               offset: 0,
             },
+            selection: null,
           },
           false,
           false
@@ -2620,6 +2993,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
               path: cur.cursor.path,
               offset: seq ? seq.length : ast.length,
             },
+            selection: null,
           },
           false,
           false
@@ -2629,10 +3003,13 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'Backspace') {
         e.preventDefault();
-        const next = applyBackspaceAtCursor(cur.latex, cur.cursor);
+        const next =
+          cur.selection && cur.selection.start !== cur.selection.end
+            ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
+            : applyBackspaceAtCursor(cur.latex, cur.cursor);
         applyInlineEquationUpdate(
-          { ...cur, latex: next.latex, cursor: next.cursor },
-          false,
+          { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
+          true,
           true
         );
         return;
@@ -2640,10 +3017,13 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'Delete') {
         e.preventDefault();
-        const next = applyDeleteAtCursor(cur.latex, cur.cursor);
+        const next =
+          cur.selection && cur.selection.start !== cur.selection.end
+            ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
+            : applyDeleteAtCursor(cur.latex, cur.cursor);
         applyInlineEquationUpdate(
-          { ...cur, latex: next.latex, cursor: next.cursor },
-          false,
+          { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
+          true,
           true
         );
       }
@@ -2656,6 +3036,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       >
         {showToolbar && (
           <div
+            ref={toolbarRef}
             data-export-ignore="true"
             onPointerDown={(e) => {
               e.stopPropagation();
@@ -2664,7 +3045,14 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
                 e.preventDefault();
               }
             }}
-            className="absolute -top-11 left-0 flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-lg z-50 whitespace-nowrap"
+            style={{
+              left: toolbarAdjust.offsetX,
+              transform: `scale(${toolbarAdjust.invScale})`,
+              transformOrigin: toolbarAdjust.placeBelow ? 'top left' : 'bottom left',
+            }}
+            className={`absolute ${
+              toolbarAdjust.placeBelow ? 'top-full mt-2' : 'bottom-full mb-2'
+            } flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-lg z-50 whitespace-nowrap`}
           >
             <select
               value={safeFontValue}
@@ -3004,11 +3392,19 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             if (val) commitInlineMathTextChunk(val);
           }}
           onPaste={(e) => {
-            const text = e.clipboardData.getData('text');
-            if (text) {
-              e.preventDefault();
-              commitInlineMathTextChunk(text);
-            }
+            e.preventDefault();
+            e.stopPropagation();
+            const cur = activeInlineMathRef.current;
+            if (!cur) return;
+            const pasted =
+              e.clipboardData?.getData('text/plain') || getInternalLatexClipboard();
+            if (!pasted) return;
+            const next = pasteLatexIntoEquation(cur.latex, cur.cursor, cur.selection, pasted);
+            applyInlineEquationUpdate(
+              { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
+              true,
+              true
+            );
           }}
           onKeyDown={handleInlineEqKeyDown}
           className="opacity-0 absolute w-px h-px pointer-events-none -z-10"

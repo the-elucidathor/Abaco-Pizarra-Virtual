@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -378,6 +379,10 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [activeSubmenu, setActiveSubmenu] = useState<string | null>(null);
+  // V1.11.9-8: Posición vertical relativa del submenú flotante fuera del contenedor scrollable
+  const [submenuRelTop, setSubmenuRelTop] = useState<number>(0);
+  const [submenuHostEl, setSubmenuHostEl] = useState<HTMLDivElement | null>(null);
+  const menuCardRef = useRef<HTMLDivElement | null>(null);
   const [quickMenuPos, setQuickMenuPos] = useState<QuickMenuPos>(() => {
     // Por defecto arriba a la izquierda para no empalmarse con los menús de inserción inferiores
     try {
@@ -472,27 +477,51 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
         : 'hover:bg-black/5 dark:hover:bg-white/10'
     }`;
 
+  // V1.11.9-8: Calcula desplazamiento relativo de la fila disparadora para posicionar submenús fuera del área con scroll
+  const openSubmenuAtRow = (key: string, rowEl?: HTMLElement | null) => {
+    if (rowEl && menuCardRef.current) {
+      const rRect = rowEl.getBoundingClientRect();
+      const cRect = menuCardRef.current.getBoundingClientRect();
+      setSubmenuRelTop(Math.max(0, Math.round(rRect.top - cRect.top)));
+    }
+    setActiveSubmenu(key);
+  };
+
+  const toggleSubmenuAtRow = (key: string, rowEl?: HTMLElement | null) => {
+    if (activeSubmenu === key) {
+      setActiveSubmenu(null);
+      return;
+    }
+    openSubmenuAtRow(key, rowEl);
+  };
+
   const renderSubmenu = (
     key: string,
     flipLeft: boolean,
     alignBottom: boolean,
     content: React.ReactNode
   ) => {
-    if (activeSubmenu !== key) return null;
-    return (
+    if (activeSubmenu !== key || !submenuHostEl) return null;
+    const stageH = Math.max(240, stageSize.height || 600);
+    const maxSubH = Math.max(140, stageH - 72);
+    const panel = (
       <div
         data-scrollable-content="true"
         onPointerDown={(e) => e.stopPropagation()}
-        style={{ overscrollBehavior: 'contain' }}
-        className={`absolute ${
+        onWheel={(e) => e.stopPropagation()}
+        style={
+          alignBottom
+            ? { bottom: 0, maxHeight: maxSubH, overscrollBehavior: 'contain' }
+            : { top: submenuRelTop, maxHeight: Math.max(140, stageH - submenuRelTop - 72), overscrollBehavior: 'contain' }
+        }
+        className={`pointer-events-auto absolute ${
           flipLeft ? 'right-full mr-1.5' : 'left-full ml-1.5'
-        } ${
-          alignBottom ? 'bottom-0' : 'top-0'
-        } min-w-[205px] max-w-[248px] max-h-[calc(100vh-6rem)] overflow-y-auto panel-scroll overscroll-contain p-1.5 rounded-xl border theme-surface shadow-xl backdrop-blur-md z-50`}
+        } min-w-[205px] max-w-[248px] overflow-y-auto panel-scroll overscroll-contain p-1.5 rounded-xl border theme-surface shadow-xl backdrop-blur-md z-50`}
       >
         {content}
       </div>
     );
+    return createPortal(panel, submenuHostEl);
   };
 
   // =====================================================================
@@ -502,20 +531,27 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
     if (!elementMenuAnchor) return null;
 
     const menuW = 246;
-    const estMenuH = caps.isMultiple ? 410 : 350;
+    const estMenuH = caps.isMultiple ? 430 : 350;
     const pad = 8;
+    // V1.11.9-8: Reserva margen inferior libre sobre la barra de comandos (CadCommandBar)
+    const bottomReserved = 54;
     const stageW = Math.max(320, stageSize.width || 800);
     const stageH = Math.max(240, stageSize.height || 600);
+    const maxAllowedH = Math.max(150, stageH - pad - bottomReserved);
     const menuLeft = Math.max(
       pad,
       Math.min(Math.round(elementMenuAnchor.x), Math.max(pad, stageW - menuW - pad))
     );
     const menuTop = Math.max(
       pad,
-      Math.min(Math.round(elementMenuAnchor.y), Math.max(pad, stageH - estMenuH - pad))
+      Math.min(
+        Math.round(elementMenuAnchor.y),
+        Math.max(pad, stageH - bottomReserved - Math.min(estMenuH, maxAllowedH))
+      )
     );
+    const modeAMaxHeight = Math.max(150, stageH - menuTop - bottomReserved);
     const subFlipLeft = menuLeft + menuW + 225 > stageW - pad;
-    const subAlignBottom = menuTop + estMenuH > stageH * 0.72;
+    const subAlignBottom = menuTop + submenuRelTop > stageH * 0.65;
 
     return (
       <div
@@ -527,8 +563,15 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
         <div
           onPointerDown={(e) => e.stopPropagation()}
           style={{ left: menuLeft, top: menuTop, width: menuW }}
-          className="pointer-events-auto absolute p-1.5 rounded-xl border theme-surface shadow-2xl backdrop-blur-md select-none space-y-0.5"
+          className="pointer-events-auto absolute"
         >
+          <div
+            ref={menuCardRef}
+            data-scrollable-content="true"
+            onWheel={(e) => e.stopPropagation()}
+            style={{ maxHeight: modeAMaxHeight, overscrollBehavior: 'contain' }}
+            className="w-full p-1.5 rounded-xl border theme-surface shadow-2xl backdrop-blur-md select-none space-y-0.5 overflow-y-auto panel-scroll overscroll-contain"
+          >
             {/* Group / Ungroup */}
             {caps.canGroup && (
               <button
@@ -640,12 +683,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
               <>
                 <div
                   className="relative"
-                  onMouseEnter={() => setActiveSubmenu('align-h')}
+                  onMouseEnter={(e) => openSubmenuAtRow('align-h', e.currentTarget)}
                 >
                   <button
                     type="button"
-                    onClick={() =>
-                      setActiveSubmenu((cur) => (cur === 'align-h' ? null : 'align-h'))
+                    onClick={(e) =>
+                      toggleSubmenuAtRow('align-h', e.currentTarget.parentElement)
                     }
                     className={submenuRowCls('align-h')}
                   >
@@ -696,12 +739,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
 
                 <div
                   className="relative"
-                  onMouseEnter={() => setActiveSubmenu('align-v')}
+                  onMouseEnter={(e) => openSubmenuAtRow('align-v', e.currentTarget)}
                 >
                   <button
                     type="button"
-                    onClick={() =>
-                      setActiveSubmenu((cur) => (cur === 'align-v' ? null : 'align-v'))
+                    onClick={(e) =>
+                      toggleSubmenuAtRow('align-v', e.currentTarget.parentElement)
                     }
                     className={submenuRowCls('align-v')}
                   >
@@ -755,12 +798,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {caps.isMultiple && caps.canDistribute && (
               <div
                 className="relative"
-                onMouseEnter={() => setActiveSubmenu('distribute')}
+                onMouseEnter={(e) => openSubmenuAtRow('distribute', e.currentTarget)}
               >
                 <button
                   type="button"
-                  onClick={() =>
-                    setActiveSubmenu((cur) => (cur === 'distribute' ? null : 'distribute'))
+                  onClick={(e) =>
+                    toggleSubmenuAtRow('distribute', e.currentTarget.parentElement)
                   }
                   className={submenuRowCls('distribute')}
                 >
@@ -798,12 +841,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {caps.canRotate && (
               <div
                 className="relative"
-                onMouseEnter={() => setActiveSubmenu('rotate')}
+                onMouseEnter={(e) => openSubmenuAtRow('rotate', e.currentTarget)}
               >
                 <button
                   type="button"
-                  onClick={() =>
-                    setActiveSubmenu((cur) => (cur === 'rotate' ? null : 'rotate'))
+                  onClick={(e) =>
+                    toggleSubmenuAtRow('rotate', e.currentTarget.parentElement)
                   }
                   className={submenuRowCls('rotate')}
                 >
@@ -877,12 +920,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {caps.isMultiple && caps.canArray && (
               <div
                 className="relative"
-                onMouseEnter={() => setActiveSubmenu('array')}
+                onMouseEnter={(e) => openSubmenuAtRow('array', e.currentTarget)}
               >
                 <button
                   type="button"
-                  onClick={() =>
-                    setActiveSubmenu((cur) => (cur === 'array' ? null : 'array'))
+                  onClick={(e) =>
+                    toggleSubmenuAtRow('array', e.currentTarget.parentElement)
                   }
                   className={submenuRowCls('array')}
                 >
@@ -929,12 +972,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {caps.canDimension && (
               <div
                 className="relative"
-                onMouseEnter={() => setActiveSubmenu('dimension')}
+                onMouseEnter={(e) => openSubmenuAtRow('dimension', e.currentTarget)}
               >
                 <button
                   type="button"
-                  onClick={() =>
-                    setActiveSubmenu((cur) => (cur === 'dimension' ? null : 'dimension'))
+                  onClick={(e) =>
+                    toggleSubmenuAtRow('dimension', e.currentTarget.parentElement)
                   }
                   className={submenuRowCls('dimension')}
                 >
@@ -1069,14 +1112,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
                 {caps.canAlignEndpoints && (
                   <div
                     className="relative"
-                    onMouseEnter={() => setActiveSubmenu('align-endpoints')}
+                    onMouseEnter={(e) => openSubmenuAtRow('align-endpoints', e.currentTarget)}
                   >
                     <button
                       type="button"
-                      onClick={() =>
-                        setActiveSubmenu((cur) =>
-                          cur === 'align-endpoints' ? null : 'align-endpoints'
-                        )
+                      onClick={(e) =>
+                        toggleSubmenuAtRow('align-endpoints', e.currentTarget.parentElement)
                       }
                       className={submenuRowCls('align-endpoints')}
                     >
@@ -1147,12 +1188,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {caps.canStyleColor && (
               <div
                 className="relative"
-                onMouseEnter={() => setActiveSubmenu('color')}
+                onMouseEnter={(e) => openSubmenuAtRow('color', e.currentTarget)}
               >
                 <button
                   type="button"
-                  onClick={() =>
-                    setActiveSubmenu((cur) => (cur === 'color' ? null : 'color'))
+                  onClick={(e) =>
+                    toggleSubmenuAtRow('color', e.currentTarget.parentElement)
                   }
                   className={submenuRowCls('color')}
                 >
@@ -1190,12 +1231,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {caps.canStyleStrokeWidth && (
               <div
                 className="relative"
-                onMouseEnter={() => setActiveSubmenu('width')}
+                onMouseEnter={(e) => openSubmenuAtRow('width', e.currentTarget)}
               >
                 <button
                   type="button"
-                  onClick={() =>
-                    setActiveSubmenu((cur) => (cur === 'width' ? null : 'width'))
+                  onClick={(e) =>
+                    toggleSubmenuAtRow('width', e.currentTarget.parentElement)
                   }
                   className={submenuRowCls('width')}
                 >
@@ -1250,6 +1291,9 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
               </span>
             </button>
           </div>
+          {/* V1.11.9-8: Contenedor hermano fuera del scroll para submenús sin recorte */}
+          <div ref={setSubmenuHostEl} className="pointer-events-none absolute inset-0 overflow-visible" />
+        </div>
       </div>
     );
   }
@@ -1376,37 +1420,47 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
               quickPlacement.openUp ? 'bottom-full mb-2' : 'top-full mt-2'
             } ${
               quickPlacement.menuAlignRight ? 'right-0' : 'left-0'
-            } p-1.5 rounded-xl border theme-surface shadow-2xl backdrop-blur-md space-y-0.5`}
+            }`}
           >
-            {canPaste && actions.onPaste && (
-              <>
+            <div
+              ref={menuCardRef}
+              data-scrollable-content="true"
+              onWheel={(e) => e.stopPropagation()}
+              style={{
+                maxHeight: Math.max(150, (stageSize.height || 600) - 96),
+                overscrollBehavior: 'contain',
+              }}
+              className="w-full p-1.5 rounded-xl border theme-surface shadow-2xl backdrop-blur-md space-y-0.5 overflow-y-auto panel-scroll overscroll-contain"
+            >
+              {canPaste && actions.onPaste && (
+                <>
+                  <button
+                    type="button"
+                    onMouseEnter={() => setActiveSubmenu(null)}
+                    onClick={() => runAction(() => actions.onPaste?.())}
+                    className={itemBtnCls}
+                  >
+                    <span className="flex items-center gap-2">
+                      <ClipboardPaste className="w-3.5 h-3.5 opacity-75" />
+                      <span>Pegar aquí</span>
+                    </span>
+                    <span className="text-[10px] text-slate-400">Ctrl+V</span>
+                  </button>
+                  <div className="my-1 border-t theme-border" />
+                </>
+              )}
+              {/* 1. Dibujo */}
+              <div
+                className="relative"
+                onMouseEnter={(e) => openSubmenuAtRow('board-draw', e.currentTarget)}
+              >
                 <button
                   type="button"
-                  onMouseEnter={() => setActiveSubmenu(null)}
-                  onClick={() => runAction(() => actions.onPaste?.())}
-                  className={itemBtnCls}
+                  onClick={(e) =>
+                    toggleSubmenuAtRow('board-draw', e.currentTarget.parentElement)
+                  }
+                  className={submenuRowCls('board-draw')}
                 >
-                  <span className="flex items-center gap-2">
-                    <ClipboardPaste className="w-3.5 h-3.5 opacity-75" />
-                    <span>Pegar aquí</span>
-                  </span>
-                  <span className="text-[10px] text-slate-400">Ctrl+V</span>
-                </button>
-                <div className="my-1 border-t theme-border" />
-              </>
-            )}
-            {/* 1. Dibujo */}
-            <div
-              className="relative"
-              onMouseEnter={() => setActiveSubmenu('board-draw')}
-            >
-              <button
-                type="button"
-                onClick={() =>
-                  setActiveSubmenu((c) => (c === 'board-draw' ? null : 'board-draw'))
-                }
-                className={submenuRowCls('board-draw')}
-              >
                 <span className="flex items-center gap-2">
                   <PenTool className="w-3.5 h-3.5 opacity-75" />
                   <span>Dibujo</span>
@@ -1473,12 +1527,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {/* 2. Inserción */}
             <div
               className="relative"
-              onMouseEnter={() => setActiveSubmenu('board-insert')}
+              onMouseEnter={(e) => openSubmenuAtRow('board-insert', e.currentTarget)}
             >
               <button
                 type="button"
-                onClick={() =>
-                  setActiveSubmenu((c) => (c === 'board-insert' ? null : 'board-insert'))
+                onClick={(e) =>
+                  toggleSubmenuAtRow('board-insert', e.currentTarget.parentElement)
                 }
                 className={submenuRowCls('board-insert')}
               >
@@ -1583,12 +1637,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {/* 3. Herramientas */}
             <div
               className="relative"
-              onMouseEnter={() => setActiveSubmenu('board-tools')}
+              onMouseEnter={(e) => openSubmenuAtRow('board-tools', e.currentTarget)}
             >
               <button
                 type="button"
-                onClick={() =>
-                  setActiveSubmenu((c) => (c === 'board-tools' ? null : 'board-tools'))
+                onClick={(e) =>
+                  toggleSubmenuAtRow('board-tools', e.currentTarget.parentElement)
                 }
                 className={submenuRowCls('board-tools')}
               >
@@ -1698,12 +1752,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {/* 4. Visualización */}
             <div
               className="relative"
-              onMouseEnter={() => setActiveSubmenu('board-view')}
+              onMouseEnter={(e) => openSubmenuAtRow('board-view', e.currentTarget)}
             >
               <button
                 type="button"
-                onClick={() =>
-                  setActiveSubmenu((c) => (c === 'board-view' ? null : 'board-view'))
+                onClick={(e) =>
+                  toggleSubmenuAtRow('board-view', e.currentTarget.parentElement)
                 }
                 className={submenuRowCls('board-view')}
               >
@@ -1777,12 +1831,12 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             {/* 5. Tablero */}
             <div
               className="relative"
-              onMouseEnter={() => setActiveSubmenu('board-settings')}
+              onMouseEnter={(e) => openSubmenuAtRow('board-settings', e.currentTarget)}
             >
               <button
                 type="button"
-                onClick={() =>
-                  setActiveSubmenu((c) => (c === 'board-settings' ? null : 'board-settings'))
+                onClick={(e) =>
+                  toggleSubmenuAtRow('board-settings', e.currentTarget.parentElement)
                 }
                 className={submenuRowCls('board-settings')}
               >
@@ -1875,6 +1929,9 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
                 </div>
               )}
             </div>
+            </div>
+            {/* V1.11.9-8: Contenedor hermano fuera del scroll para submenús en modo sin selección */}
+            <div ref={setSubmenuHostEl} className="pointer-events-none absolute inset-0 overflow-visible" />
           </div>
         )}
       </div>

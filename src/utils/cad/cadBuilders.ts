@@ -12,6 +12,10 @@ import {
   buildShapeObjectFromWorldPolygon,
 } from '../geometryCad';
 import { worldDeltaToCadAngleDeg } from './cadCoords';
+import {
+  getDefaultCapsForLineKind,
+  syncLineKindAndStrokeStyle,
+} from '../lineCaps';
 
 export interface CadBuildContext {
   layerId: string;
@@ -24,10 +28,16 @@ export function buildCadLine(
   p2: Point2D,
   ctx: CadBuildContext
 ): LineObject {
+  const { lineKind, strokeStyle } = syncLineKindAndStrokeStyle(
+    ctx.toolOptions.lineKind,
+    ctx.toolOptions.shapeStrokeStyle,
+    {}
+  );
+  const defCaps = getDefaultCapsForLineKind(lineKind);
   const template: LineObject = {
     id: uid('line'),
     type: 'line',
-    lineKind: ctx.toolOptions.lineKind,
+    lineKind,
     layerId: ctx.layerId,
     x: 0,
     y: 0,
@@ -41,10 +51,10 @@ export function buildCadLine(
     endPoint: { x: 10, y: 0 },
     strokeColor: ctx.toolOptions.shapeStrokeColor,
     strokeWidth: ctx.toolOptions.shapeStrokeWidth,
-    strokeStyle:
-      ctx.toolOptions.lineKind === 'dashed-line'
-        ? 'dashed'
-        : ctx.toolOptions.shapeStrokeStyle,
+    strokeStyle,
+    // V1.11.9-11: Puntas inicial y final configuradas antes de dibujar
+    startCap: ctx.toolOptions.lineStartCap ?? defCaps.startCap,
+    endCap: ctx.toolOptions.lineEndCap ?? defCaps.endCap,
   };
   return buildLineObjectFromWorldEndpoints(template, p1, p2, template.id, ctx.zIndex);
 }
@@ -54,10 +64,16 @@ export function buildCadPolyline(
   closed: boolean,
   ctx: CadBuildContext
 ): ShapeObject {
+  const { strokeStyle } = syncLineKindAndStrokeStyle(
+    ctx.toolOptions.lineKind,
+    ctx.toolOptions.shapeStrokeStyle,
+    {}
+  );
+  const isClosedPoly = closed && points.length >= 3;
   const template: ShapeObject = {
     id: uid('shp'),
     type: 'shape',
-    shapeKind: closed && points.length >= 3 ? 'custom-polygon' : 'polyline',
+    shapeKind: isClosedPoly ? 'custom-polygon' : 'polyline',
     layerId: ctx.layerId,
     x: 0,
     y: 0,
@@ -70,10 +86,13 @@ export function buildCadPolyline(
     strokeColor: ctx.toolOptions.shapeStrokeColor,
     fillColor: closed ? ctx.toolOptions.shapeFillColor : 'transparent',
     strokeWidth: ctx.toolOptions.shapeStrokeWidth,
-    strokeStyle: ctx.toolOptions.shapeStrokeStyle,
+    strokeStyle,
+    // V1.11.9-11: Las polilíneas abiertas llevan puntas en su primer y último vértice
+    startCap: !isClosedPoly ? ctx.toolOptions.lineStartCap ?? 'none' : undefined,
+    endCap: !isClosedPoly ? ctx.toolOptions.lineEndCap ?? 'none' : undefined,
   };
 
-  if (closed && points.length >= 3) {
+  if (isClosedPoly) {
     return buildShapeObjectFromWorldPolygon(template, points, template.id, ctx.zIndex);
   }
   return buildPolylineShapeFromWorldPoints(template, points, template.id, ctx.zIndex);

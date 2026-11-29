@@ -128,6 +128,7 @@ export function computeDimensionMetrics(
     | 'ordinateAxis'
     | 'fontSize'
     | 'textOverride'
+    | 'textOffsetX'
   >,
   config: CadDraftingConfig
 ): DimensionMetrics {
@@ -388,6 +389,14 @@ export function computeDimensionMetrics(
       textPos = { x: offsetPt.x + dirX * 26, y: offsetPt.y };
     }
     arrows.push({ tip: p1, dirX: 0, dirY: 0 });
+  }
+
+  // V1.11.9-14: Aplica desplazamiento horizontal manual al texto de cota sin mover líneas ni cambiar posiciones existentes
+  if (typeof dim.textOffsetX === 'number' && Number.isFinite(dim.textOffsetX) && dim.textOffsetX !== 0) {
+    textPos = {
+      x: textPos.x + dim.textOffsetX,
+      y: textPos.y,
+    };
   }
 
   const displayLabel =
@@ -1015,3 +1024,26 @@ export function applyDimensionManualOffsetDrag(
     return dim;
   }
 }
+
+// V1.11.9-14: Actualiza el desplazamiento horizontal manual del texto de cota y recalcula su envolvente
+export function withDimensionTextOffsetX(
+  dim: DimensionObject,
+  nextOffsetX: number,
+  config: CadDraftingConfig = DEFAULT_CAD_CONFIG
+): DimensionObject {
+  const rounded = Math.abs(nextOffsetX) < 0.25 ? 0 : Math.round(nextOffsetX * 100) / 100;
+  const clamped = Math.max(-4000, Math.min(4000, rounded));
+  const updated: DimensionObject = {
+    ...dim,
+    textOffsetX: clamped === 0 ? undefined : clamped,
+  };
+  const metrics = computeDimensionMetrics(updated, config);
+  return {
+    ...updated,
+    x: metrics.bbox.x,
+    y: metrics.bbox.y,
+    width: metrics.bbox.width,
+    height: metrics.bbox.height,
+  };
+}
+

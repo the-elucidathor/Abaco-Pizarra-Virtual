@@ -32,7 +32,8 @@ export const DimensionSvgContent: React.FC<DimensionSvgContentProps> = ({
   const oy = originY;
   const effectiveTextColor = textColor || strokeColor;
   const dashAttr = dashedPreview ? '5 3' : undefined;
-  const arrowLen = Math.max(7, fontSize * 0.68);
+  // V1.11.9-15: Permite flechas proporcionales cuando el texto de cota baja hasta 5 px
+  const arrowLen = Math.max(4, fontSize * 0.68);
   const arrowHalfW = arrowLen * 0.34;
 
   return (

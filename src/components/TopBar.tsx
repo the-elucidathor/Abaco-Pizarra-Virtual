@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { BackgroundPattern, ToolId } from '../types/whiteboard';
 import type { CadCommandId } from '../types/cad';
+import { LINE_QUICK_VARIANTS, type LineQuickVariantId } from '../utils/lineCaps';
 import { APP_VERSION } from '../version';
 
 interface TopBarProps {
@@ -69,6 +70,8 @@ interface TopBarProps {
   onInsertGraph: () => void;
   onInsertSticky: () => void;
   onInsertText: () => void;
+  // V1.11.9-11: Selección rápida de variantes de línea desde el menú Insertar
+  onSelectLineVariant?: (variantId: LineQuickVariantId) => void;
 }
 
 type MenuKey = 'archivo' | 'editar' | 'ver' | 'insertar' | 'herramientas' | null;
@@ -493,6 +496,28 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
                   <span>Nota adhesiva</span>
                   <span className="text-[10px] text-slate-400">N</span>
                 </button>
+                <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Líneas y flechas
+                </div>
+                {LINE_QUICK_VARIANTS.map((v) => (
+                  <button
+                    key={v.id}
+                    type="button"
+                    className={menuItemCls}
+                    onClick={() =>
+                      runAndClose(() => {
+                        if (props.onSelectLineVariant) {
+                          props.onSelectLineVariant(v.id);
+                        } else {
+                          props.onSelectTool('line');
+                        }
+                      })
+                    }
+                  >
+                    <span>{v.label}</span>
+                  </button>
+                ))}
                 <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
                 <button
                   type="button"

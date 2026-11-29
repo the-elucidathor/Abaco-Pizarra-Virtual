@@ -22,23 +22,31 @@ import {
   Type,
   X,
 } from 'lucide-react';
-import type { LineKind, ShapeKind, ToolId } from '../types/whiteboard';
+import type { LineEndpointCap, LineKind, ShapeKind, ToolId } from '../types/whiteboard';
 import {
   LINE_CATALOG,
   SHAPE_CATALOG_GROUPS,
   renderLinePreviewSvg,
   renderShapeSvgElement,
 } from '../utils/shapeRenderer';
+import {
+  LINE_QUICK_VARIANTS,
+  type LineQuickVariantId,
+  renderQuickLineVariantPreviewSvg,
+} from '../utils/lineCaps';
 
 interface LeftToolbarProps {
   activeTool: ToolId;
   activeShapeKind: ShapeKind;
   activeLineKind: LineKind;
+  activeLineStartCap?: LineEndpointCap;
+  activeLineEndCap?: LineEndpointCap;
   collapsed: boolean;
   onToggleCollapse: () => void;
   onSelectTool: (tool: ToolId) => void;
   onSelectShapeKind: (kind: ShapeKind) => void;
   onSelectLineKind: (kind: LineKind) => void;
+  onSelectLineVariant?: (variantId: LineQuickVariantId) => void;
   onOpenEquationModal: () => void;
   onOpenGraphModal: () => void;
   onImportFileClick: () => void;
@@ -50,11 +58,14 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
   activeTool,
   activeShapeKind,
   activeLineKind,
+  activeLineStartCap,
+  activeLineEndCap,
   collapsed,
   onToggleCollapse,
   onSelectTool,
   onSelectShapeKind,
   onSelectLineKind,
+  onSelectLineVariant,
   onOpenEquationModal,
   onOpenGraphModal,
   onImportFileClick,
@@ -294,9 +305,9 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
         </button>
 
         {openFlyout === 'line' && (
-          <div className="fixed left-16 top-40 w-[300px] max-w-[calc(100vw-5rem)] theme-surface border rounded-xl shadow-2xl flex flex-col z-50 overflow-hidden">
+          <div className="fixed left-16 top-28 w-[320px] max-w-[calc(100vw-5rem)] max-h-[calc(100vh-8rem)] theme-surface border rounded-xl shadow-2xl flex flex-col z-50 overflow-hidden">
             <div className="flex items-center justify-between px-3.5 py-2.5 border-b theme-border theme-surface-alt shrink-0">
-              <span className="text-xs font-semibold">Líneas y conectores</span>
+              <span className="text-xs font-semibold">Líneas, flechas y puntas</span>
               <button
                 type="button"
                 onClick={() => setOpenFlyout(null)}
@@ -306,33 +317,82 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
-            <div className="p-3 grid grid-cols-2 gap-2">
-              {LINE_CATALOG.map((item) => {
-                const isSel = activeLineKind === item.kind && activeTool === 'line';
-                return (
-                  <button
-                    key={item.kind}
-                    type="button"
-                    onClick={() => {
-                      onSelectLineKind(item.kind);
-                      onSelectTool('line');
-                      setOpenFlyout(null);
-                    }}
-                    className={`flex flex-col items-center gap-1 p-2 rounded-lg border transition-colors ${
-                      isSel
-                        ? 'theme-accent-soft border-current ring-1 ring-current'
-                        : 'theme-border hover:bg-black/5 dark:hover:bg-white/10'
-                    }`}
-                  >
-                    <div className="flex items-center justify-center">
-                      {renderLinePreviewSvg(item.kind, 'currentColor')}
-                    </div>
-                    <span className="text-[11px] font-medium text-center leading-tight">
-                      {item.label}
-                    </span>
-                  </button>
-                );
-              })}
+            <div className="p-3 overflow-y-auto space-y-3">
+              {/* V1.11.9-11: Variantes rápidas de líneas con puntas (sin nuevos atajos) */}
+              <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mb-1.5">
+                  Variantes rápidas
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {LINE_QUICK_VARIANTS.map((v) => {
+                    const isVarSel =
+                      activeTool === 'line' &&
+                      activeLineKind === v.lineKind &&
+                      (activeLineStartCap ?? 'none') === v.startCap &&
+                      (activeLineEndCap ?? 'none') === v.endCap;
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => {
+                          if (onSelectLineVariant) {
+                            onSelectLineVariant(v.id);
+                          } else {
+                            onSelectLineKind(v.lineKind);
+                            onSelectTool('line');
+                          }
+                          setOpenFlyout(null);
+                        }}
+                        className={`flex flex-col items-center gap-1 p-2 rounded-lg border transition-colors ${
+                          isVarSel
+                            ? 'theme-accent-soft border-current ring-1 ring-current'
+                            : 'theme-border hover:bg-black/5 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        <div className="flex items-center justify-center">
+                          {renderQuickLineVariantPreviewSvg(v, 'currentColor')}
+                        </div>
+                        <span className="text-[10px] font-medium text-center leading-tight">
+                          {v.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="border-t theme-border pt-2.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mb-1.5">
+                  Todos los conectores y trazos
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {LINE_CATALOG.map((item) => {
+                    const isSel = activeLineKind === item.kind && activeTool === 'line';
+                    return (
+                      <button
+                        key={item.kind}
+                        type="button"
+                        onClick={() => {
+                          onSelectLineKind(item.kind);
+                          onSelectTool('line');
+                          setOpenFlyout(null);
+                        }}
+                        className={`flex flex-col items-center gap-1 p-2 rounded-lg border transition-colors ${
+                          isSel
+                            ? 'theme-accent-soft border-current ring-1 ring-current'
+                            : 'theme-border hover:bg-black/5 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        <div className="flex items-center justify-center">
+                          {renderLinePreviewSvg(item.kind, 'currentColor')}
+                        </div>
+                        <span className="text-[10px] font-medium text-center leading-tight">
+                          {item.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </div>
         )}
