@@ -45,6 +45,7 @@ interface TextRibbonBarProps {
   onCancelColorPreview: () => void;
   onInsertEquation: () => void;
   onFinish: () => void;
+  onCancelFocus?: () => void;
 }
 
 // V1.11.9-18 / OPT: 2.6 — Cinta superior de formato de texto memorizada, replicando estética de EquationRibbonBar
@@ -65,13 +66,15 @@ export const TextRibbonBar: React.FC<TextRibbonBarProps> = React.memo(({
   onCancelColorPreview,
   onInsertEquation,
   onFinish,
+  onCancelFocus,
 }) => {
   const activeFont = summary?.fontFamily ?? textObject.fontFamily;
   const safeFontValue = activeFont === 'mixed' ? '__mixed__' : activeFont;
-  const activeSize =
-    summary?.fontSize === 'mixed' || summary?.fontSize === undefined
-      ? textObject.fontSize
-      : summary.fontSize;
+  // V1.11.10-6: Mostrar estado neutro ('mixed') en el campo numérico cuando hay tamaños mezclados
+  const activeSize: number | 'mixed' =
+    summary?.fontSize === 'mixed'
+      ? 'mixed'
+      : summary?.fontSize ?? textObject.fontSize;
   const activeColor =
     summary?.color === 'mixed'
       ? 'mixed'
@@ -156,6 +159,7 @@ export const TextRibbonBar: React.FC<TextRibbonBarProps> = React.memo(({
               value={activeSize}
               onCommit={(nextSize) => onApplyStyle({ fontSize: nextSize }, { restoreFocus: true })}
               onStep={(delta) => onStepFontSize(delta)}
+              onCancelFocus={onCancelFocus}
               ariaLabel="Tamaño de texto (px)"
               title="Tamaño de fuente (5–96 px)"
             />

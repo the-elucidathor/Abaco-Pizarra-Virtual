@@ -180,6 +180,12 @@
   color: var(--ui-accent-text);
 }
 
+/* V1.11.10-5: Resaltado discreto con el color de acento del tema para celdas seleccionadas */
+.table-cell-selected-highlight {
+  background-color: color-mix(in srgb, var(--ui-accent, #2563eb) 14%, transparent);
+  box-shadow: inset 0 0 0 1px var(--ui-accent, #2563eb);
+}
+
 .top-project-badge {
   background-color: color-mix(in srgb, var(--ui-accent) 12%, transparent);
   border: 1px solid color-mix(in srgb, var(--ui-accent) 45%, transparent);
@@ -254,6 +260,31 @@
 }
 
 /* KaTeX rendering adjustments on canvas */
+/* V1.11.10-11: Fuerza trazado vectorial/geométrico nítido en ecuaciones KaTeX con zoom alto */
+.katex-canvas-node,
+.katex-canvas-node .katex,
+.katex-canvas-node .katex-html {
+  text-rendering: geometricPrecision;
+  -webkit-font-smoothing: antialiased;
+}
+
+.katex-canvas-node svg {
+  shape-rendering: geometricPrecision;
+}
+
+.eq-zoom-crisp-inner {
+  font-size: calc(1em * var(--abaco-eq-ss, 1));
+  transform: scale(calc(1 / var(--abaco-eq-ss, 1)));
+  transform-origin: center center;
+}
+
+@media print {
+  .eq-zoom-crisp-inner {
+    font-size: 1em !important;
+    transform: none !important;
+  }
+}
+
 .katex-canvas-node .katex {
   font-size: 1em;
   line-height: 1.25;

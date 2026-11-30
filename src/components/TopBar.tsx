@@ -14,6 +14,7 @@ import {
 import type { BackgroundPattern, ToolId } from '../types/whiteboard';
 import type { CadCommandId } from '../types/cad';
 import { LINE_QUICK_VARIANTS, type LineQuickVariantId } from '../utils/lineCaps';
+import { QUICK_MARKER_CATALOG, type QuickMarkerKind } from '../utils/quickMarkers';
 import { APP_VERSION } from '../version';
 
 interface TopBarProps {
@@ -38,6 +39,8 @@ interface TopBarProps {
   onOpenFilePizarra: () => void;
   onDownloadPizarra: () => void;
   onImportExternalFile: () => void;
+  // V1.11.10-12: Importación directa de archivos tabulares (.csv, .tsv, .xlsx)
+  onImportTableFile?: () => void;
   onOpenExport: () => void;
   onStartAreaExport: () => void;
   onDownloadManual: () => void;
@@ -72,6 +75,9 @@ interface TopBarProps {
   onInsertText: () => void;
   // V1.11.9-11: Selección rápida de variantes de línea desde el menú Insertar
   onSelectLineVariant?: (variantId: LineQuickVariantId) => void;
+  // V1.11.10-4: Marcadores rápidos insertables con un clic (sin atajos)
+  pendingMarkerKind?: QuickMarkerKind | null;
+  onSelectPendingMarker?: (kind: QuickMarkerKind) => void;
 }
 
 type MenuKey = 'archivo' | 'editar' | 'ver' | 'insertar' | 'herramientas' | null;
@@ -518,6 +524,23 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
                     <span>{v.label}</span>
                   </button>
                 ))}
+                {/* V1.11.10-4: Marcadores rápidos sin atajos de teclado */}
+                <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Marcadores rápidos
+                </div>
+                {QUICK_MARKER_CATALOG.map((mk) => (
+                  <button
+                    key={mk.kind}
+                    type="button"
+                    className={`${menuItemCls} ${
+                      props.pendingMarkerKind === mk.kind ? 'font-semibold text-blue-600 dark:text-blue-400' : ''
+                    }`}
+                    onClick={() => runAndClose(() => props.onSelectPendingMarker?.(mk.kind))}
+                  >
+                    <span>{mk.label}</span>
+                  </button>
+                ))}
                 <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
                 <button
                   type="button"
@@ -525,6 +548,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
                   onClick={() => runAndClose(props.onImportExternalFile)}
                 >
                   <span>Imagen (PNG, JPG, SVG)...</span>
+                </button>
+                <button
+                  type="button"
+                  className={menuItemCls}
+                  onClick={() => runAndClose(props.onImportTableFile || props.onImportExternalFile)}
+                >
+                  <span>Importar tabla (.csv, .tsv, .xlsx)...</span>
                 </button>
                 <button
                   type="button"

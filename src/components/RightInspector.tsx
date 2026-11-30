@@ -15,6 +15,7 @@ import {
   ArrowUp,
   ArrowUpToLine,
   Bold,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -56,7 +57,9 @@ import type {
   StickyObject,
   StrokeObject,
   StrokeStyle,
+  TableBorderPresetId,
   TableObject,
+  TableVerticalAlign,
   TextFontFamily,
   TextObject,
   ToolId,
@@ -65,12 +68,18 @@ import type {
 import {
   TABLE_MAX_COLS,
   TABLE_MAX_ROWS,
+  type TableCellCoord,
   addTableCol,
   addTableRow,
+  applyFormattingToTableCells,
+  applyTableBorderPreset,
+  estimateTableRowMinHeights,
+  getTableCellsBatchSummary,
   normalizarTabla,
   removeTableCol,
   removeTableRow,
-  scaleTableToDimensions,
+  scaleTableFromInitial,
+  updateSelectedTableBordersAppearance,
 } from '../utils/tableUtils';
 import type { CadCommandId, CadDraftingConfig, CadLinearDimAxis } from '../types/cad';
 import {
@@ -181,8 +190,12 @@ interface RightInspectorProps {
   activeCadCommand?: CadCommandId | null;
   onSelectLineVariant?: (variantId: LineQuickVariantId) => void;
   editingTextId?: string | null;
+  editingTableCell?: { objectId: string; r: number; c: number } | null;
+  selectedTableCells?: TableCellCoord[];
   activeRichTextEditorRef?: React.RefObject<RichTextEditorHandle | null>;
   richTextSummary?: SelectionStyleSummary | null;
+  // V1.11.10-12: Convertir hoja XLSX a tabla editable
+  onConvertDocumentToTable?: (docId: string) => void;
 }
 
 const COLOR_SWATCHES = [
@@ -223,9 +236,24 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
   const [tableWidthDraft, setTableWidthDraft] = useState<string | null>(null);
   const [tableHeightDraft, setTableHeightDraft] = useState<string | null>(null);
   const tableDimSnapRef = React.useRef<CanvasObject[] | null>(null);
+  const tableDimInitRef = React.useRef<{
+    id: string;
+    colWidths: number[];
+    rowHeights: number[];
+    minRowHeights: number[];
+  } | null>(null);
+  // V1.11.10-10: Menú desplegable de bordes para tablas y apariencia activa de borde
+  const [borderMenuOpen, setBorderMenuOpen] = useState(false);
+  const [borderLineColor, setBorderLineColor] = useState<string>('auto');
+  const [borderLineStyle, setBorderLineStyle] = useState<'solid' | 'dashed' | 'dotted'>('solid');
+  const [borderLineWidth, setBorderLineWidth] = useState<number>(1);
   // V1.11.8-8: Instantáneas previas al arrastre de color o grosor para 1 sola entrada en historial
   const colorPreviewSnapRef = React.useRef<CanvasObject[] | null>(null);
   const strokeWidthSnapRef = React.useRef<CanvasObject[] | null>(null);
+  const selectedSingleId = props.selectedObjects.length === 1 ? props.selectedObjects[0].id : null;
+  React.useEffect(() => {
+    setBorderMenuOpen(false);
+  }, [selectedSingleId]);
 
   const updateCustomSwatches = (next: string[]) => {
     try {
@@ -855,6 +883,13 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         onFocus={() => {
                           if (single.type === 'table') {
                             tableDimSnapRef.current = props.board.objects;
+                            const norm = normalizarTabla(single);
+                            tableDimInitRef.current = {
+                              id: norm.id,
+                              colWidths: [...norm.colWidths],
+                              rowHeights: [...norm.rowHeights],
+                              minRowHeights: estimateTableRowMinHeights(norm),
+                            };
                           }
                         }}
                         onChange={(e) => {
@@ -864,15 +899,24 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                             if (raw.trim() === '') return;
                             const num = Number(raw);
                             if (!Number.isFinite(num) || num < 40) return;
-                            // V1.11.8-16: Escala proporcionalmente columnas sin bloquear compactación
+                            const initTracks =
+                              tableDimInitRef.current?.id === single.id
+                                ? tableDimInitRef.current
+                                : null;
+                            // V1.11.10-9: Escala proporcionalmente desde pistas iniciales sin deformación acumulada
                             props.onUpdateObjects(
                               [single.id],
-                              (o) =>
-                                scaleTableToDimensions(
-                                  o as TableObject,
+                              (o) => {
+                                const cur = normalizarTabla(o as TableObject);
+                                return scaleTableFromInitial(
+                                  initTracks ? initTracks.colWidths : cur.colWidths,
+                                  initTracks ? initTracks.rowHeights : cur.rowHeights,
+                                  cur,
                                   Math.max(40, Math.round(num)),
-                                  (o as TableObject).height
-                                ),
+                                  cur.height,
+                                  initTracks?.minRowHeights
+                                );
+                              },
                               false
                             );
                             return;
@@ -887,35 +931,33 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           const raw = tableWidthDraft;
                           setTableWidthDraft(null);
                           const snap = tableDimSnapRef.current;
+                          const initTracks =
+                            tableDimInitRef.current?.id === single.id
+                              ? tableDimInitRef.current
+                              : null;
                           tableDimSnapRef.current = null;
+                          tableDimInitRef.current = null;
                           if (raw !== null && raw.trim() !== '') {
                             const num = Number(raw);
                             const finalW = Number.isFinite(num)
                               ? Math.max(40, Math.round(num))
                               : single.width;
+                            const applyWidth = (o: CanvasObject) => {
+                              const cur = normalizarTabla(o as TableObject);
+                              return scaleTableFromInitial(
+                                initTracks ? initTracks.colWidths : cur.colWidths,
+                                initTracks ? initTracks.rowHeights : cur.rowHeights,
+                                cur,
+                                finalW,
+                                cur.height,
+                                initTracks?.minRowHeights
+                              );
+                            };
                             if (snap && props.onPushHistorySnapshot) {
                               props.onPushHistorySnapshot(snap);
-                              props.onUpdateObjects(
-                                [single.id],
-                                (o) =>
-                                  scaleTableToDimensions(
-                                    o as TableObject,
-                                    finalW,
-                                    (o as TableObject).height
-                                  ),
-                                false
-                              );
+                              props.onUpdateObjects([single.id], applyWidth, false);
                             } else {
-                              props.onUpdateObjects(
-                                [single.id],
-                                (o) =>
-                                  scaleTableToDimensions(
-                                    o as TableObject,
-                                    finalW,
-                                    (o as TableObject).height
-                                  ),
-                                true
-                              );
+                              props.onUpdateObjects([single.id], applyWidth, true);
                             }
                           }
                         }}
@@ -948,6 +990,13 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         onFocus={() => {
                           if (single.type === 'table') {
                             tableDimSnapRef.current = props.board.objects;
+                            const norm = normalizarTabla(single);
+                            tableDimInitRef.current = {
+                              id: norm.id,
+                              colWidths: [...norm.colWidths],
+                              rowHeights: [...norm.rowHeights],
+                              minRowHeights: estimateTableRowMinHeights(norm),
+                            };
                           }
                         }}
                         onChange={(e) => {
@@ -957,15 +1006,24 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                             if (raw.trim() === '') return;
                             const num = Number(raw);
                             if (!Number.isFinite(num) || num < 40) return;
-                            // V1.11.8-16: Escala proporcionalmente filas sin bloquear compactación
+                            const initTracks =
+                              tableDimInitRef.current?.id === single.id
+                                ? tableDimInitRef.current
+                                : null;
+                            // V1.11.10-9: Escala proporcionalmente desde pistas iniciales sin deformación acumulada
                             props.onUpdateObjects(
                               [single.id],
-                              (o) =>
-                                scaleTableToDimensions(
-                                  o as TableObject,
-                                  (o as TableObject).width,
-                                  Math.max(40, Math.round(num))
-                                ),
+                              (o) => {
+                                const cur = normalizarTabla(o as TableObject);
+                                return scaleTableFromInitial(
+                                  initTracks ? initTracks.colWidths : cur.colWidths,
+                                  initTracks ? initTracks.rowHeights : cur.rowHeights,
+                                  cur,
+                                  cur.width,
+                                  Math.max(40, Math.round(num)),
+                                  initTracks?.minRowHeights
+                                );
+                              },
                               false
                             );
                             return;
@@ -980,35 +1038,33 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           const raw = tableHeightDraft;
                           setTableHeightDraft(null);
                           const snap = tableDimSnapRef.current;
+                          const initTracks =
+                            tableDimInitRef.current?.id === single.id
+                              ? tableDimInitRef.current
+                              : null;
                           tableDimSnapRef.current = null;
+                          tableDimInitRef.current = null;
                           if (raw !== null && raw.trim() !== '') {
                             const num = Number(raw);
                             const finalH = Number.isFinite(num)
                               ? Math.max(40, Math.round(num))
                               : single.height;
+                            const applyHeight = (o: CanvasObject) => {
+                              const cur = normalizarTabla(o as TableObject);
+                              return scaleTableFromInitial(
+                                initTracks ? initTracks.colWidths : cur.colWidths,
+                                initTracks ? initTracks.rowHeights : cur.rowHeights,
+                                cur,
+                                cur.width,
+                                finalH,
+                                initTracks?.minRowHeights
+                              );
+                            };
                             if (snap && props.onPushHistorySnapshot) {
                               props.onPushHistorySnapshot(snap);
-                              props.onUpdateObjects(
-                                [single.id],
-                                (o) =>
-                                  scaleTableToDimensions(
-                                    o as TableObject,
-                                    (o as TableObject).width,
-                                    finalH
-                                  ),
-                                false
-                              );
+                              props.onUpdateObjects([single.id], applyHeight, false);
                             } else {
-                              props.onUpdateObjects(
-                                [single.id],
-                                (o) =>
-                                  scaleTableToDimensions(
-                                    o as TableObject,
-                                    (o as TableObject).width,
-                                    finalH
-                                  ),
-                                true
-                              );
+                              props.onUpdateObjects([single.id], applyHeight, true);
                             }
                           }
                         }}
@@ -2738,8 +2794,748 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     safeTable.lang === 'es'
                       ? safeTable.lang
                       : props.settings.spellcheckDefaultLang;
+                  const validSelectedCells = (props.selectedTableCells || []).filter(
+                    (pt) => pt.r >= 0 && pt.r < safeTable.rows && pt.c >= 0 && pt.c < safeTable.cols
+                  );
+                  const allTableCells: TableCellCoord[] = [];
+                  for (let r = 0; r < safeTable.rows; r++) {
+                    for (let c = 0; c < safeTable.cols; c++) {
+                      allTableCells.push({ r, c });
+                    }
+                  }
+                  const borderTargets =
+                    validSelectedCells.length > 0 ? validSelectedCells : allTableCells;
+                  const batchSummary =
+                    validSelectedCells.length > 0
+                      ? getTableCellsBatchSummary(safeTable, validSelectedCells)
+                      : null;
+                  const isEditingSingleCell = Boolean(
+                    validSelectedCells.length === 1 &&
+                      props.editingTableCell &&
+                      props.editingTableCell.objectId === single.id &&
+                      props.editingTableCell.r === validSelectedCells[0].r &&
+                      props.editingTableCell.c === validSelectedCells[0].c &&
+                      props.activeRichTextEditorRef?.current
+                  );
+                  const liveSummary =
+                    isEditingSingleCell && props.richTextSummary ? props.richTextSummary : null;
+                  const displayCellFont =
+                    liveSummary?.fontFamily ?? batchSummary?.fontFamily ?? safeTable.fontFamily;
+                  const displayCellSize =
+                    liveSummary?.fontSize ?? batchSummary?.fontSize ?? safeTable.fontSize;
+                  const displayCellBold = liveSummary?.bold ?? batchSummary?.bold ?? false;
+                  const displayCellItalic = liveSummary?.italic ?? batchSummary?.italic ?? false;
+                  const displayCellUnderline =
+                    liveSummary?.underline ?? batchSummary?.underline ?? false;
+                  const displayCellAlign = liveSummary?.align ?? batchSummary?.align ?? 'left';
+                  const displayCellColor =
+                    liveSummary?.color ?? batchSummary?.color ?? safeTable.color;
+
+                  const applyBatchCellStyle = (
+                    patch: Partial<{
+                      fontFamily: TextFontFamily;
+                      fontSize: number;
+                      bold: boolean;
+                      italic: boolean;
+                      underline: boolean;
+                      color: string;
+                    }>,
+                    recordHistory = true
+                  ) => {
+                    if (isEditingSingleCell && props.activeRichTextEditorRef?.current) {
+                      props.activeRichTextEditorRef.current.applyStyle(patch, {
+                        restoreFocus: true,
+                        recordHistory,
+                      });
+                      return;
+                    }
+                    if (validSelectedCells.length === 0) return;
+                    props.onUpdateObjects(
+                      [single.id],
+                      (o) =>
+                        applyFormattingToTableCells(
+                          normalizarTabla(o as TableObject),
+                          validSelectedCells,
+                          { stylePatch: patch }
+                        ),
+                      recordHistory
+                    );
+                  };
+
+                  const stepBatchCellFontSize = (delta: number) => {
+                    if (isEditingSingleCell && props.activeRichTextEditorRef?.current) {
+                      props.activeRichTextEditorRef.current.stepFontSize(delta, {
+                        restoreFocus: true,
+                      });
+                      return;
+                    }
+                    if (validSelectedCells.length === 0) return;
+                    props.onUpdateObjects(
+                      [single.id],
+                      (o) =>
+                        applyFormattingToTableCells(
+                          normalizarTabla(o as TableObject),
+                          validSelectedCells,
+                          { stepFontSizeDelta: delta }
+                        ),
+                      true
+                    );
+                  };
+
+                  const toggleBtnCls = (val: boolean | 'mixed') => {
+                    if (val === true) return 'theme-accent-btn border-transparent';
+                    if (val === 'mixed') return 'theme-accent-soft border-current';
+                    return 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10';
+                  };
+
+                  const BORDER_PRESETS: Array<
+                    | { kind: 'divider'; id: string }
+                    | { kind: 'preset'; id: TableBorderPresetId; label: string }
+                  > = [
+                    { kind: 'preset', id: 'bottom', label: 'Borde inferior' },
+                    { kind: 'preset', id: 'top', label: 'Borde superior' },
+                    { kind: 'preset', id: 'left', label: 'Borde izquierdo' },
+                    { kind: 'preset', id: 'right', label: 'Borde derecho' },
+                    { kind: 'divider', id: 'div1' },
+                    { kind: 'preset', id: 'none', label: 'Sin borde' },
+                    { kind: 'preset', id: 'all', label: 'Todos los bordes' },
+                    { kind: 'preset', id: 'outer', label: 'Bordes externos' },
+                    { kind: 'preset', id: 'outer-thick', label: 'Borde exterior grueso' },
+                    { kind: 'divider', id: 'div2' },
+                    { kind: 'preset', id: 'bottom-thick', label: 'Borde inferior grueso' },
+                    { kind: 'preset', id: 'top-bottom', label: 'Borde superior e inferior' },
+                    {
+                      kind: 'preset',
+                      id: 'top-bottom-thick',
+                      label: 'Borde superior e inferior grueso',
+                    },
+                  ];
+
+                  const renderPresetMiniIcon = (presetId: TableBorderPresetId) => {
+                    const top =
+                      presetId === 'top' ||
+                      presetId === 'all' ||
+                      presetId === 'outer' ||
+                      presetId === 'outer-thick' ||
+                      presetId === 'top-bottom' ||
+                      presetId === 'top-bottom-thick';
+                    const bottom =
+                      presetId === 'bottom' ||
+                      presetId === 'bottom-thick' ||
+                      presetId === 'all' ||
+                      presetId === 'outer' ||
+                      presetId === 'outer-thick' ||
+                      presetId === 'top-bottom' ||
+                      presetId === 'top-bottom-thick';
+                    const left =
+                      presetId === 'left' ||
+                      presetId === 'all' ||
+                      presetId === 'outer' ||
+                      presetId === 'outer-thick';
+                    const right =
+                      presetId === 'right' ||
+                      presetId === 'all' ||
+                      presetId === 'outer' ||
+                      presetId === 'outer-thick';
+                    const inner = presetId === 'all';
+                    const thickOuter = presetId === 'outer-thick';
+                    const thickBottom =
+                      presetId === 'bottom-thick' || presetId === 'top-bottom-thick';
+                    return (
+                      <svg width="16" height="16" viewBox="0 0 16 16" className="shrink-0">
+                        <rect
+                          x="2"
+                          y="2"
+                          width="12"
+                          height="12"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeOpacity="0.25"
+                          strokeWidth="0.75"
+                          strokeDasharray="1.5 1.5"
+                        />
+                        <line
+                          x1="8"
+                          y1="2"
+                          x2="8"
+                          y2="14"
+                          stroke="currentColor"
+                          strokeOpacity={inner ? 0.95 : 0.25}
+                          strokeWidth={inner ? 1.1 : 0.75}
+                          strokeDasharray={inner ? undefined : '1.5 1.5'}
+                        />
+                        <line
+                          x1="2"
+                          y1="8"
+                          x2="14"
+                          y2="8"
+                          stroke="currentColor"
+                          strokeOpacity={inner ? 0.95 : 0.25}
+                          strokeWidth={inner ? 1.1 : 0.75}
+                          strokeDasharray={inner ? undefined : '1.5 1.5'}
+                        />
+                        {top && (
+                          <line
+                            x1="2"
+                            y1="2"
+                            x2="14"
+                            y2="2"
+                            stroke="currentColor"
+                            strokeWidth={thickOuter ? 2.2 : 1.3}
+                          />
+                        )}
+                        {bottom && (
+                          <line
+                            x1="2"
+                            y1="14"
+                            x2="14"
+                            y2="14"
+                            stroke="currentColor"
+                            strokeWidth={thickOuter || thickBottom ? 2.2 : 1.3}
+                          />
+                        )}
+                        {left && (
+                          <line
+                            x1="2"
+                            y1="2"
+                            x2="2"
+                            y2="14"
+                            stroke="currentColor"
+                            strokeWidth={thickOuter ? 2.2 : 1.3}
+                          />
+                        )}
+                        {right && (
+                          <line
+                            x1="14"
+                            y1="2"
+                            x2="14"
+                            y2="14"
+                            stroke="currentColor"
+                            strokeWidth={thickOuter ? 2.2 : 1.3}
+                          />
+                        )}
+                      </svg>
+                    );
+                  };
+
                   return (
                     <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      {/* V1.11.10-5 / V1.11.10-8 / V1.11.10-10: Formato en lote, relleno y bordes sobre celdas seleccionadas */}
+                      {batchSummary && (
+                        <div className="rounded-lg border theme-border theme-surface-alt p-2.5 space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold">
+                              Celdas seleccionadas ({validSelectedCells.length})
+                            </span>
+                            <span className="text-[10px] opacity-65">
+                              {validSelectedCells.length === 1
+                                ? `F${validSelectedCells[0].r + 1}·C${validSelectedCells[0].c + 1}`
+                                : 'Lote'}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="opacity-75 text-[11px]">Tipografía</span>
+                            <select
+                              value={
+                                displayCellFont === 'mixed' ? '__mixed__' : displayCellFont
+                              }
+                              onChange={(e) => {
+                                if (e.target.value === '__mixed__') return;
+                                applyBatchCellStyle(
+                                  { fontFamily: e.target.value as TextFontFamily },
+                                  true
+                                );
+                              }}
+                              className="rounded border theme-border theme-surface px-2 py-1 text-xs max-w-[140px]"
+                            >
+                              {displayCellFont === 'mixed' && (
+                                <option value="__mixed__" disabled>
+                                  Mixta
+                                </option>
+                              )}
+                              {TEXT_FONT_OPTIONS.map((f) => (
+                                <option key={f.id} value={f.id} style={{ fontFamily: f.css }}>
+                                  {f.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="opacity-75 text-[11px]">Tamaño (px)</span>
+                            <div className="flex items-center gap-1 border theme-border rounded theme-surface px-1 py-0.5">
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => stepBatchCellFontSize(-2)}
+                                className="px-1.5 py-0.5 text-[11px] rounded hover:bg-black/5 dark:hover:bg-white/10"
+                                title="Reducir tamaño"
+                              >
+                                A-
+                              </button>
+                              <FontSizeInput
+                                variant="inspector"
+                                min={5}
+                                max={96}
+                                value={
+                                  displayCellSize === 'mixed'
+                                    ? 'mixed'
+                                    : sanitizeStoredFontSize(displayCellSize, 12)
+                                }
+                                onCommit={(nextSize) =>
+                                  applyBatchCellStyle({ fontSize: nextSize }, true)
+                                }
+                                onStep={(delta) => stepBatchCellFontSize(delta)}
+                                ariaLabel="Tamaño de fuente en celdas"
+                              />
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => stepBatchCellFontSize(2)}
+                                className="px-1.5 py-0.5 text-[11px] rounded hover:bg-black/5 dark:hover:bg-white/10"
+                                title="Aumentar tamaño"
+                              >
+                                A+
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() =>
+                                  applyBatchCellStyle(
+                                    { bold: displayCellBold === true ? false : true },
+                                    true
+                                  )
+                                }
+                                className={`p-1.5 rounded border ${toggleBtnCls(displayCellBold)}`}
+                                title="Negrita"
+                              >
+                                <Bold className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() =>
+                                  applyBatchCellStyle(
+                                    { italic: displayCellItalic === true ? false : true },
+                                    true
+                                  )
+                                }
+                                className={`p-1.5 rounded border ${toggleBtnCls(displayCellItalic)}`}
+                                title="Cursiva"
+                              >
+                                <Italic className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() =>
+                                  applyBatchCellStyle(
+                                    { underline: displayCellUnderline === true ? false : true },
+                                    true
+                                  )
+                                }
+                                className={`p-1.5 rounded border ${toggleBtnCls(
+                                  displayCellUnderline
+                                )}`}
+                                title="Subrayado"
+                              >
+                                <Underline className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            <ColorSwatchPicker
+                              compact
+                              value={
+                                displayCellColor === 'mixed'
+                                  ? 'mixed'
+                                  : displayCellColor || '#0f172a'
+                              }
+                              customSwatches={props.settings.customColorSwatches}
+                              onUpdateCustomSwatches={updateCustomSwatches}
+                              onStartPreview={startObjectColorPreview}
+                              onPreviewColor={(c) => {
+                                if (isEditingSingleCell && props.activeRichTextEditorRef?.current) {
+                                  props.activeRichTextEditorRef.current.applyStyle(
+                                    { color: c },
+                                    { restoreFocus: false, recordHistory: false }
+                                  );
+                                } else {
+                                  applyBatchCellStyle({ color: c }, false);
+                                }
+                              }}
+                              onCommitColor={(c) => {
+                                if (isEditingSingleCell && props.activeRichTextEditorRef?.current) {
+                                  colorPreviewSnapRef.current = null;
+                                  props.activeRichTextEditorRef.current.applyStyle(
+                                    { color: c },
+                                    { restoreFocus: true, recordHistory: true }
+                                  );
+                                } else {
+                                  commitObjectColorWithPreview([single.id], (o) =>
+                                    applyFormattingToTableCells(
+                                      normalizarTabla(o as TableObject),
+                                      validSelectedCells,
+                                      { stylePatch: { color: c } }
+                                    )
+                                  );
+                                }
+                              }}
+                              onCancelPreview={cancelObjectColorPreview}
+                              title="Color de texto de celda"
+                            />
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="opacity-75 text-[11px]">Alineación</span>
+                            <div className="flex items-center gap-1">
+                              {(
+                                [
+                                  ['left', AlignLeft, 'Izquierda'],
+                                  ['center', AlignCenter, 'Centrar'],
+                                  ['right', AlignRight, 'Derecha'],
+                                  ['justify', AlignJustify, 'Justificar'],
+                                ] as const
+                              ).map(([al, Icon, tip]) => (
+                                <button
+                                  key={al}
+                                  type="button"
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => {
+                                    if (
+                                      isEditingSingleCell &&
+                                      props.activeRichTextEditorRef?.current
+                                    ) {
+                                      props.activeRichTextEditorRef.current.applyAlign(al, {
+                                        restoreFocus: true,
+                                      });
+                                    } else {
+                                      props.onUpdateObjects(
+                                        [single.id],
+                                        (o) =>
+                                          applyFormattingToTableCells(
+                                            normalizarTabla(o as TableObject),
+                                            validSelectedCells,
+                                            { align: al }
+                                          ),
+                                        true
+                                      );
+                                    }
+                                  }}
+                                  className={`p-1 rounded border ${
+                                    displayCellAlign === al
+                                      ? 'theme-accent-btn border-transparent'
+                                      : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
+                                  }`}
+                                  title={tip}
+                                >
+                                  <Icon className="w-3.5 h-3.5" />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="opacity-75 text-[11px]">Vertical</span>
+                            <div className="flex items-center gap-1">
+                              {(
+                                [
+                                  ['top', 'Alinear arriba'],
+                                  ['middle', 'Centrar verticalmente'],
+                                  ['bottom', 'Alinear abajo'],
+                                ] as Array<[TableVerticalAlign, string]>
+                              ).map(([va, tip]) => (
+                                <button
+                                  key={va}
+                                  type="button"
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() =>
+                                    props.onUpdateObjects(
+                                      [single.id],
+                                      (o) =>
+                                        applyFormattingToTableCells(
+                                          normalizarTabla(o as TableObject),
+                                          validSelectedCells,
+                                          { verticalAlign: va }
+                                        ),
+                                      true
+                                    )
+                                  }
+                                  className={`p-1 rounded border ${
+                                    batchSummary.verticalAlign === va
+                                      ? 'theme-accent-btn border-transparent'
+                                      : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
+                                  }`}
+                                  title={tip}
+                                >
+                                  <svg width="14" height="14" viewBox="0 0 14 14">
+                                    <line
+                                      x1="2"
+                                      y1={va === 'top' ? 3 : va === 'middle' ? 6 : 9}
+                                      x2="12"
+                                      y2={va === 'top' ? 3 : va === 'middle' ? 6 : 9}
+                                      stroke="currentColor"
+                                      strokeWidth="1.4"
+                                    />
+                                    <line
+                                      x1="3.5"
+                                      y1={va === 'top' ? 6 : va === 'middle' ? 9 : 11.5}
+                                      x2="10.5"
+                                      y2={va === 'top' ? 6 : va === 'middle' ? 9 : 11.5}
+                                      stroke="currentColor"
+                                      strokeWidth="1.4"
+                                    />
+                                  </svg>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="opacity-75 text-[11px]">Relleno de celda</span>
+                            <div className="flex items-center gap-1.5">
+                              {batchSummary.backgroundColor &&
+                                batchSummary.backgroundColor !== 'auto' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    props.onUpdateObjects([single.id], (o) =>
+                                      applyFormattingToTableCells(
+                                        normalizarTabla(o as TableObject),
+                                        validSelectedCells,
+                                        { backgroundColor: 'auto' }
+                                      )
+                                    )
+                                  }
+                                  className="text-[10px] text-blue-600 hover:underline"
+                                >
+                                  Auto
+                                </button>
+                              )}
+                              <ColorSwatchPicker
+                                compact
+                                allowAuto
+                                autoLabel="Auto"
+                                allowTransparent
+                                value={
+                                  batchSummary.backgroundColor === 'mixed'
+                                    ? 'mixed'
+                                    : batchSummary.backgroundColor || 'auto'
+                                }
+                                customSwatches={props.settings.customColorSwatches}
+                                onUpdateCustomSwatches={updateCustomSwatches}
+                                onStartPreview={startObjectColorPreview}
+                                onPreviewColor={(c) =>
+                                  props.onUpdateObjects(
+                                    [single.id],
+                                    (o) =>
+                                      applyFormattingToTableCells(
+                                        normalizarTabla(o as TableObject),
+                                        validSelectedCells,
+                                        { backgroundColor: c === 'auto' ? 'auto' : c }
+                                      ),
+                                    false
+                                  )
+                                }
+                                onCommitColor={(c) =>
+                                  commitObjectColorWithPreview([single.id], (o) =>
+                                    applyFormattingToTableCells(
+                                      normalizarTabla(o as TableObject),
+                                      validSelectedCells,
+                                      { backgroundColor: c === 'auto' ? 'auto' : c }
+                                    )
+                                  )
+                                }
+                                onCancelPreview={cancelObjectColorPreview}
+                                title="Color de relleno para celdas seleccionadas"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* V1.11.10-10: Menú desplegable de bordes adaptado al estilo visual de Ábaco */}
+                      <div className="relative">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="opacity-75 text-[11px]">Bordes</span>
+                          <button
+                            type="button"
+                            onClick={() => setBorderMenuOpen((v) => !v)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 text-[11px] font-medium"
+                          >
+                            {renderPresetMiniIcon('all')}
+                            <span>Bordes</span>
+                            <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+                          </button>
+                        </div>
+
+                        {borderMenuOpen && (
+                          <div className="mt-1.5 rounded-lg border theme-border theme-surface shadow-xl p-2 space-y-1.5 z-30">
+                            <div className="text-[10px] font-semibold uppercase tracking-wider opacity-60 px-1">
+                              Aplicar a{' '}
+                              {validSelectedCells.length > 0
+                                ? `${validSelectedCells.length} celda(s)`
+                                : 'toda la tabla'}
+                            </div>
+                            <div className="space-y-0.5 max-h-60 overflow-y-auto pr-0.5">
+                              {BORDER_PRESETS.map((item) =>
+                                item.kind === 'divider' ? (
+                                  <div
+                                    key={item.id}
+                                    className="my-1 border-t theme-border opacity-60"
+                                  />
+                                ) : (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    onClick={() => {
+                                      props.onUpdateObjects(
+                                        [single.id],
+                                        (o) =>
+                                          applyTableBorderPreset(
+                                            normalizarTabla(o as TableObject),
+                                            borderTargets,
+                                            item.id,
+                                            {
+                                              color:
+                                                borderLineColor === 'auto'
+                                                  ? undefined
+                                                  : borderLineColor,
+                                              style: borderLineStyle,
+                                              width: borderLineWidth,
+                                            }
+                                          ),
+                                        true
+                                      );
+                                      setBorderMenuOpen(false);
+                                    }}
+                                    className="w-full flex items-center gap-2 px-2 py-1 rounded text-left text-[11px] hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                                  >
+                                    {renderPresetMiniIcon(item.id)}
+                                    <span className="truncate">{item.label}</span>
+                                  </button>
+                                )
+                              )}
+                            </div>
+
+                            <div className="pt-1.5 border-t theme-border space-y-1.5">
+                              <div className="flex items-center justify-between gap-2 px-1">
+                                <span className="text-[10px] opacity-75">Color de línea</span>
+                                <ColorSwatchPicker
+                                  compact
+                                  allowAuto
+                                  autoLabel="Auto"
+                                  value={borderLineColor}
+                                  customSwatches={props.settings.customColorSwatches}
+                                  onUpdateCustomSwatches={updateCustomSwatches}
+                                  onStartPreview={startObjectColorPreview}
+                                  onPreviewColor={(c) => {
+                                    setBorderLineColor(c);
+                                    props.onUpdateObjects(
+                                      [single.id],
+                                      (o) =>
+                                        updateSelectedTableBordersAppearance(
+                                          normalizarTabla(o as TableObject),
+                                          borderTargets,
+                                          { color: c === 'auto' ? undefined : c }
+                                        ),
+                                      false
+                                    );
+                                  }}
+                                  onCommitColor={(c) => {
+                                    setBorderLineColor(c);
+                                    commitObjectColorWithPreview([single.id], (o) =>
+                                      updateSelectedTableBordersAppearance(
+                                        normalizarTabla(o as TableObject),
+                                        borderTargets,
+                                        { color: c === 'auto' ? undefined : c }
+                                      )
+                                    );
+                                  }}
+                                  onCancelPreview={cancelObjectColorPreview}
+                                  title="Color de línea de borde"
+                                />
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 px-1">
+                                <span className="text-[10px] opacity-75">Estilo</span>
+                                <div className="inline-flex rounded border theme-border overflow-hidden">
+                                  {(
+                                    [
+                                      ['solid', 'Sólida'],
+                                      ['dashed', 'Guiones'],
+                                      ['dotted', 'Puntos'],
+                                    ] as Array<['solid' | 'dashed' | 'dotted', string]>
+                                  ).map(([st, lbl]) => (
+                                    <button
+                                      key={st}
+                                      type="button"
+                                      onClick={() => {
+                                        setBorderLineStyle(st);
+                                        props.onUpdateObjects(
+                                          [single.id],
+                                          (o) =>
+                                            updateSelectedTableBordersAppearance(
+                                              normalizarTabla(o as TableObject),
+                                              borderTargets,
+                                              { style: st }
+                                            ),
+                                          true
+                                        );
+                                      }}
+                                      className={`px-1.5 py-0.5 text-[10px] font-medium ${
+                                        borderLineStyle === st
+                                          ? 'theme-accent-btn'
+                                          : 'theme-surface hover:bg-black/5 dark:hover:bg-white/10'
+                                      }`}
+                                    >
+                                      {lbl}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 px-1">
+                                <span className="text-[10px] opacity-75">Grosor</span>
+                                <div className="inline-flex rounded border theme-border overflow-hidden">
+                                  {[1, 2, 3].map((w) => (
+                                    <button
+                                      key={w}
+                                      type="button"
+                                      onClick={() => {
+                                        setBorderLineWidth(w);
+                                        props.onUpdateObjects(
+                                          [single.id],
+                                          (o) =>
+                                            updateSelectedTableBordersAppearance(
+                                              normalizarTabla(o as TableObject),
+                                              borderTargets,
+                                              { width: w }
+                                            ),
+                                          true
+                                        );
+                                      }}
+                                      className={`px-2 py-0.5 text-[10px] font-medium ${
+                                        borderLineWidth === w
+                                          ? 'theme-accent-btn'
+                                          : 'theme-surface hover:bg-black/5 dark:hover:bg-white/10'
+                                      }`}
+                                    >
+                                      {w} px
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
                       <div className="grid grid-cols-2 gap-1.5">
                         <button
                           type="button"
@@ -2805,7 +3601,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       </label>
 
                       <div className="flex items-center justify-between">
-                        <span className="text-slate-600 dark:text-slate-400">Tipografía</span>
+                        <span className="text-slate-600 dark:text-slate-400">Tipografía base</span>
                         <select
                           value={safeTable.fontFamily}
                           onChange={(e) =>
@@ -2830,7 +3626,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           <div className="w-20">
                             <FontSizeInput
                               variant="inspector"
-                              value={sanitizeStoredFontSize(safeTable.fontSize, 15)}
+                              value={sanitizeStoredFontSize(safeTable.fontSize, 12)}
                               onCommit={(nextSize) =>
                                 props.onUpdateObjects([single.id], (o) => ({
                                   ...(o as TableObject),
@@ -3359,6 +4155,20 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         Restablecer proporción original
                       </button>
                     )}
+                    {/* V1.11.10-12: Convierte la hoja activa de Excel en una tabla editable */}
+                    {single.type === 'document' &&
+                      single.docKind === 'xlsx' &&
+                      !single.isReferenceBackground &&
+                      props.onConvertDocumentToTable && (
+                        <button
+                          type="button"
+                          onClick={() => props.onConvertDocumentToTable?.(single.id)}
+                          className="w-full py-1.5 px-3 rounded border border-blue-500/40 theme-accent-soft hover:opacity-90 font-medium text-xs"
+                          title="Convierte la hoja activa de Excel en una tabla editable con formato Times New Roman 12"
+                        >
+                          Convertir hoja a tabla editable
+                        </button>
+                      )}
                   </div>
                 )}
 

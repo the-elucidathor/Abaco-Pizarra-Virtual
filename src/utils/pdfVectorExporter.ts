@@ -15,6 +15,7 @@ import type {
   ShapeObject,
   StickyObject,
   StrokeObject,
+  TableObject,
   TextFontFamily,
   TextObject,
   TextRun,
@@ -47,6 +48,7 @@ import {
 import { renderShapeSvgElement } from './shapeRenderer';
 import { getStrokeSvgPath } from './strokePathCache';
 import { renderSvgToPdf } from './svgToPdfVector';
+import { getTableDefaultRunStyle, normalizarTabla } from './tableUtils';
 import {
   adaptStrokeColorForCanvasBg,
   getEffectiveBoardColors,
@@ -87,6 +89,8 @@ export interface PdfRasterCaptureResult {
   heightPx: number;
   offsetX?: number;
   offsetY?: number;
+  // V1.11.10-perf: Alias estable para deduplicar XObjects en jsPDF cuando se repiten fórmulas o imágenes
+  cacheAlias?: string;
 }
 
 export interface PdfRasterCaptureHelper {
@@ -94,6 +98,8 @@ export interface PdfRasterCaptureHelper {
     obj: CanvasObject,
     options?: PdfRasterCaptureOptions
   ) => Promise<PdfRasterCaptureResult | null>;
+  getDomElement?: (id: string) => HTMLElement | null;
+  prewarmResources?: () => Promise<void>;
 }
 
 type Rgb = [number, number, number];
@@ -163,12 +169,18 @@ function parseColorRgb(raw: string, bgRgb: Rgb = [255, 255, 255]): { rgb: Rgb; v
   return { rgb: [15, 23, 42], visible: true };
 }
 
-function getTextDomMeasure(obj: TextObject): { width: number; height: number } | null {
+function getTextDomMeasure(
+  obj: TextObject,
+  captureHelper?: PdfRasterCaptureHelper
+): { width: number; height: number } | null {
   if (typeof document === 'undefined') return null;
-  // V1.11.9-16: CanvasStageLayers etiqueta los nodos del lienzo con data-canvas-obj-id
-  const escapedId = CSS.escape(obj.id);
-  const el = (document.querySelector(`[data-canvas-obj-id="${escapedId}"]`) ||
-    document.querySelector(`[data-object-id="${escapedId}"]`)) as HTMLElement | null;
+  // V1.11.9-16 & V1.11.10-perf: Reutiliza índice DOM O(1) cuando está disponible
+  let el = captureHelper?.getDomElement?.(obj.id) ?? null;
+  if (!el) {
+    const escapedId = CSS.escape(obj.id);
+    el = (document.querySelector(`[data-canvas-obj-id="${escapedId}"]`) ||
+      document.querySelector(`[data-object-id="${escapedId}"]`)) as HTMLElement | null;
+  }
   if (!el) return null;
   const w = el.offsetWidth;
   const h = el.offsetHeight;
@@ -319,9 +331,15 @@ function replaceCommandWithArgs(
   return result;
 }
 
+// V1.11.10-perf: Caché acotada para evitar re-parsear fórmulas LaTeX repetidas en capa buscable PDF
+const SEARCHABLE_LATEX_CACHE = new Map<string, string>();
+const MAX_SEARCHABLE_LATEX_CACHE = 500;
+
 // V1.11.9-16: Convierte LaTeX a texto legible compatible con WinAnsi para capa buscable/seleccionable en PDF
 export function latexToSearchablePdfText(rawLatex: string): string {
   if (!rawLatex || typeof rawLatex !== 'string') return '';
+  const cached = SEARCHABLE_LATEX_CACHE.get(rawLatex);
+  if (cached !== undefined) return cached;
   let s = rawLatex.trim();
   if (!s) return '';
 
@@ -456,7 +474,12 @@ export function latexToSearchablePdfText(rawLatex: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 
-  return sanitizePdfWinAnsiText(s);
+  const out = sanitizePdfWinAnsiText(s);
+  if (SEARCHABLE_LATEX_CACHE.size >= MAX_SEARCHABLE_LATEX_CACHE) {
+    SEARCHABLE_LATEX_CACHE.clear();
+  }
+  SEARCHABLE_LATEX_CACHE.set(rawLatex, out);
+  return out;
 }
 
 // V1.11.9-16: Detecta símbolos fuera de WinAnsi (∑, ≤, α, →, −, etc.) para capturarlos fielmente desde DOM
@@ -984,11 +1007,29 @@ function wrapStyledRunsToLines(
 
   if (tokens.length === 0) return [[]];
 
+  // V1.11.10-perf: Caché de ancho de tokens y seguimiento de fuente activa para evitar llamadas repetidas a setFont/getTextWidth
+  const widthCache = new Map<string, number>();
+  let activeFontKey = '';
+  let activePt = -1;
   const measureSegMm = (seg: StyledTokenSegment): number => {
     const pt = Math.max(1.5, seg.style.fontSize * scalePxToMm * 2.83465);
-    doc.setFont(mapFontToPdf(seg.style.fontFamily), pdfFontStyle(seg.style.bold, seg.style.italic));
-    doc.setFontSize(pt);
-    return doc.getTextWidth(seg.text);
+    const pdfFont = mapFontToPdf(seg.style.fontFamily);
+    const pdfStyle = pdfFontStyle(seg.style.bold, seg.style.italic);
+    const fontKey = `${pdfFont}:${pdfStyle}`;
+    const cacheKey = `${fontKey}:${pt.toFixed(2)}:${seg.text}`;
+    const cached = widthCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    if (activeFontKey !== fontKey) {
+      doc.setFont(pdfFont, pdfStyle);
+      activeFontKey = fontKey;
+    }
+    if (activePt !== pt) {
+      doc.setFontSize(pt);
+      activePt = pt;
+    }
+    const measured = doc.getTextWidth(seg.text);
+    widthCache.set(cacheKey, measured);
+    return measured;
   };
 
   const lines: StyledTokenSegment[][] = [];
@@ -1046,12 +1087,13 @@ function renderTextObjectVector(
   obj: TextObject,
   vp: PdfViewportSpec,
   sheetBgRgb: Rgb,
-  resolveColor: (c: string) => string
+  resolveColor: (c: string) => string,
+  captureHelper?: PdfRasterCaptureHelper
 ): void {
   const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
   const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
 
-  const domMeasure = getTextDomMeasure(obj);
+  const domMeasure = getTextDomMeasure(obj, captureHelper);
   const isAuto = resolveTextWidthMode(obj) === 'auto';
   const boxW = domMeasure
     ? domMeasure.width
@@ -1293,7 +1335,9 @@ async function embedFallbackRaster(
   boxH: number,
   vp: PdfViewportSpec,
   offsetX = 0,
-  offsetY = 0
+  offsetY = 0,
+  cacheAlias?: string,
+  rotatedCache?: Map<string, string>
 ): Promise<void> {
   const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
   const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
@@ -1309,7 +1353,9 @@ async function embedFallbackRaster(
       toX(drawX),
       toY(drawY),
       boxW * vp.scalePxToMm,
-      boxH * vp.scalePxToMm
+      boxH * vp.scalePxToMm,
+      cacheAlias,
+      'FAST'
     );
     return;
   }
@@ -1317,35 +1363,49 @@ async function embedFallbackRaster(
   // Si está rotado y hay DOM disponible, rasteriza rotación centrada limpia
   if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
     try {
-      const img = new Image();
-      await new Promise<void>((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = (e) => reject(e);
-        img.src = dataUrl;
-      });
       const rad = (rotDeg * Math.PI) / 180;
       const absCos = Math.abs(Math.cos(rad));
       const absSin = Math.abs(Math.sin(rad));
       const rotW = boxW * absCos + boxH * absSin;
       const rotH = boxW * absSin + boxH * absCos;
-      const scale = Math.max(1, Math.min(3, img.width / Math.max(1, boxW)));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(rotW * scale));
-      canvas.height = Math.max(1, Math.round(rotH * scale));
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate(rad);
-        ctx.drawImage(
-          img,
-          (-boxW * scale) / 2,
-          (-boxH * scale) / 2,
-          boxW * scale,
-          boxH * scale
-        );
-        const rotDataUrl = canvas.toDataURL('image/png');
-        canvas.width = 0;
-        canvas.height = 0;
+      const rotAlias = cacheAlias ? `${cacheAlias}::rot::${Math.round(rotDeg * 100)}` : undefined;
+      let rotDataUrl = rotAlias && rotatedCache ? rotatedCache.get(rotAlias) : undefined;
+
+      if (!rotDataUrl) {
+        const img = new Image();
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = (e) => reject(e);
+          img.src = dataUrl;
+        });
+        const maxRotScale = Math.min(8, 4096 / Math.max(1, rotW, rotH));
+        const scale = Math.max(1, Math.min(maxRotScale, img.width / Math.max(1, boxW)));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(rotW * scale));
+        canvas.height = Math.max(1, Math.round(rotH * scale));
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.translate(canvas.width / 2, canvas.height / 2);
+          ctx.rotate(rad);
+          ctx.drawImage(
+            img,
+            (-boxW * scale) / 2,
+            (-boxH * scale) / 2,
+            boxW * scale,
+            boxH * scale
+          );
+          rotDataUrl = canvas.toDataURL('image/png');
+          canvas.width = 0;
+          canvas.height = 0;
+          if (rotAlias && rotatedCache) {
+            rotatedCache.set(rotAlias, rotDataUrl);
+          }
+        }
+      }
+
+      if (rotDataUrl) {
         // V1.11.9-16: Centrar usando drawX/drawY para respetar offsetX/offsetY en objetos rotados
         const cx = drawX + boxW / 2;
         const cy = drawY + boxH / 2;
@@ -1355,7 +1415,9 @@ async function embedFallbackRaster(
           toX(cx - rotW / 2),
           toY(cy - rotH / 2),
           rotW * vp.scalePxToMm,
-          rotH * vp.scalePxToMm
+          rotH * vp.scalePxToMm,
+          rotAlias,
+          'FAST'
         );
         return;
       }
@@ -1370,7 +1432,9 @@ async function embedFallbackRaster(
     toX(drawX),
     toY(drawY),
     boxW * vp.scalePxToMm,
-    boxH * vp.scalePxToMm
+    boxH * vp.scalePxToMm,
+    cacheAlias,
+    'FAST'
   );
 }
 
@@ -1464,11 +1528,12 @@ function renderEquationVectorFallback(
 function renderTextSearchableFallbackLayer(
   doc: jsPDF,
   obj: TextObject,
-  vp: PdfViewportSpec
+  vp: PdfViewportSpec,
+  captureHelper?: PdfRasterCaptureHelper
 ): void {
   const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
   const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
-  const domMeasure = getTextDomMeasure(obj);
+  const domMeasure = getTextDomMeasure(obj, captureHelper);
   const isAuto = resolveTextWidthMode(obj) === 'auto';
   const boxW = domMeasure
     ? domMeasure.width
@@ -1519,6 +1584,143 @@ function renderTextSearchableFallbackLayer(
       cursorYWorld += fs * 1.375;
     }
   });
+}
+
+// V1.11.10-10: Capa de texto invisible seleccionable/buscable para tablas exportadas con respaldo visual
+function renderTableSearchableTextLayer(
+  doc: jsPDF,
+  rawTable: TableObject,
+  vp: PdfViewportSpec
+): void {
+  const table = normalizarTabla(rawTable);
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+  const rotDeg = table.rotation || 0;
+  const cxWorld = table.x + table.width / 2;
+  const cyWorld = table.y + table.height / 2;
+  const padX = 8;
+  const padY = 6;
+
+  const colOffsets: number[] = [];
+  let accX = 0;
+  for (let c = 0; c < table.cols; c += 1) {
+    colOffsets.push(accX);
+    accX += table.colWidths[c] ?? 0;
+  }
+
+  let accY = 0;
+  for (let r = 0; r < table.rows; r += 1) {
+    const rowH = table.rowHeights[r] ?? 0;
+    const isHeaderRow = Boolean(table.hasHeaderRow && r === 0);
+    const cellDefaults = getTableDefaultRunStyle(table, isHeaderRow);
+    const rowCells = table.cells[r] || [];
+
+    for (let c = 0; c < table.cols; c += 1) {
+      const cell = rowCells[c];
+      if (!cell) continue;
+      const colW = table.colWidths[c] ?? 0;
+      const cellX = table.x + colOffsets[c];
+      const cellY = table.y + accY;
+      const maxWidthMm = Math.max(4, (colW - padX * 2) * vp.scalePxToMm);
+      const cellAlign = normalizeTextAlign(cell.align, 'left');
+      const vAlign = cell.verticalAlign || 'top';
+      const paragraphs = normalizarContenidoTexto(
+        Array.isArray(cell.paragraphs) && cell.paragraphs.length > 0 ? cell.paragraphs : cell.content,
+        cellDefaults,
+        cellAlign
+      );
+
+      const preparedLines: Array<{
+        lines: string[];
+        fs: number;
+        fontFamily: string;
+        bold: boolean;
+        italic: boolean;
+      }> = [];
+      let totalBlockHeight = 0;
+
+      paragraphs.forEach((p, pIdx) => {
+        const prefix =
+          cell.listStyle === 'bullet'
+            ? '- '
+            : cell.listStyle === 'numbered'
+            ? `${pIdx + 1}. `
+            : '';
+        const runs = Array.isArray(p.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
+        const leadStyle = resolveRunStyle(runs[0], cellDefaults);
+        const plain =
+          prefix +
+          runs
+            .map((run) =>
+              run.math
+                ? latexToSearchablePdfText(run.math.latex)
+                : sanitizePdfWinAnsiText(run.text || '')
+            )
+            .join('');
+        const fs = runs.reduce(
+          (m, run) => Math.max(m, resolveRunStyle(run, cellDefaults).fontSize),
+          cellDefaults.fontSize
+        );
+        const pt = Math.max(3.5, fs * vp.scalePxToMm * 2.83465);
+        doc.setFont(
+          mapFontToPdf(leadStyle.fontFamily),
+          pdfFontStyle(leadStyle.bold, leadStyle.italic)
+        );
+        doc.setFontSize(pt);
+        const trimmed = plain.trim();
+        const wrapped: string[] = trimmed ? doc.splitTextToSize(trimmed, maxWidthMm) : [''];
+        preparedLines.push({
+          lines: wrapped,
+          fs,
+          fontFamily: leadStyle.fontFamily,
+          bold: leadStyle.bold,
+          italic: leadStyle.italic,
+        });
+        totalBlockHeight += wrapped.length * fs * 1.32;
+      });
+
+      const innerAvailH = Math.max(0, rowH - padY * 2);
+      const vOffset =
+        vAlign === 'middle'
+          ? Math.max(0, (innerAvailH - totalBlockHeight) / 2)
+          : vAlign === 'bottom'
+          ? Math.max(0, innerAvailH - totalBlockHeight)
+          : 0;
+      let cursorYWorld = cellY + padY + vOffset;
+
+      for (const block of preparedLines) {
+        const pt = Math.max(3.5, block.fs * vp.scalePxToMm * 2.83465);
+        doc.setFont(
+          mapFontToPdf(block.fontFamily as TableObject['fontFamily']),
+          pdfFontStyle(block.bold, block.italic)
+        );
+        doc.setFontSize(pt);
+        for (const line of block.lines) {
+          if (cursorYWorld > cellY + rowH - 2) break;
+          if (line.trim()) {
+            const baselineYWorld = cursorYWorld + block.fs * 0.9;
+            const anchorX =
+              cellAlign === 'center'
+                ? cellX + colW / 2
+                : cellAlign === 'right'
+                ? cellX + colW - padX
+                : cellX + padX;
+            const [rx, ry] =
+              Math.abs(rotDeg) > 0.25
+                ? rotatePointAround(anchorX, baselineYWorld, cxWorld, cyWorld, rotDeg)
+                : [anchorX, baselineYWorld];
+            doc.text(line, toX(rx), toY(ry), {
+              renderingMode: 'invisible',
+              ...(cellAlign === 'center' || cellAlign === 'right' ? { align: cellAlign } : {}),
+              ...(Math.abs(rotDeg) > 0.25 ? { angle: -rotDeg } : {}),
+            });
+          }
+          cursorYWorld += block.fs * 1.32;
+        }
+      }
+    }
+    accY += rowH;
+  }
 }
 
 /**
@@ -1595,7 +1797,72 @@ export async function renderBoardPageToVectorPdf(
   const GStateCtor = (doc as unknown as { GState?: new (p: Record<string, unknown>) => unknown })
     .GState;
 
-  for (const obj of objectsToRender) {
+  // V1.11.10-perf: Pre-captura objetos que requieren rasterización en lotes concurrentes acotados antes del bucle secuencial zIndex
+  const rotatedCache = new Map<string, string>();
+  const prewarmedCaps = new Map<string, PdfRasterCaptureResult | null>();
+  const getFallbackCapture = async (
+    targetObj: CanvasObject,
+    colorOverride?: string
+  ): Promise<PdfRasterCaptureResult | null> => {
+    if (!captureHelper) return null;
+    const key = colorOverride ? `${targetObj.id}::${colorOverride}` : targetObj.id;
+    if (prewarmedCaps.has(key)) {
+      return prewarmedCaps.get(key) ?? null;
+    }
+    const res = await captureHelper.captureObjectFallback(
+      targetObj,
+      colorOverride ? { colorOverride } : undefined
+    );
+    prewarmedCaps.set(key, res);
+    return res;
+  };
+
+  if (captureHelper) {
+    const fallbackTasks: Array<() => Promise<void>> = [];
+    for (const obj of objectsToRender) {
+      if (obj.type === 'dimension' && needsDimensionRasterFallback(obj)) {
+        fallbackTasks.push(async () => {
+          await getFallbackCapture(obj);
+        });
+      } else if (obj.type === 'text' && needsTextRasterFallback(obj)) {
+        fallbackTasks.push(async () => {
+          await getFallbackCapture(obj);
+        });
+      } else if (obj.type === 'equation') {
+        const eqObj = obj as EquationObject;
+        const colorOverride =
+          eqObj.backgroundColor === 'transparent' ? resolveColor(eqObj.color) : undefined;
+        fallbackTasks.push(async () => {
+          await getFallbackCapture(eqObj, colorOverride);
+        });
+      } else if (obj.type === 'document' && !(obj as DocumentObject).renderedPageDataUrl) {
+        fallbackTasks.push(async () => {
+          await getFallbackCapture(obj);
+        });
+      } else if (obj.type === 'graph' || obj.type === 'table') {
+        fallbackTasks.push(async () => {
+          await getFallbackCapture(obj);
+        });
+      }
+    }
+    if (fallbackTasks.length > 0) {
+      await captureHelper.prewarmResources?.();
+      const CONCURRENCY = 3;
+      for (let i = 0; i < fallbackTasks.length; i += CONCURRENCY) {
+        const slice = fallbackTasks.slice(i, i + CONCURRENCY);
+        await Promise.all(slice.map((run) => run()));
+        if (i + CONCURRENCY < fallbackTasks.length && typeof window !== 'undefined') {
+          await new Promise<void>((r) => window.setTimeout(r, 0));
+        }
+      }
+    }
+  }
+
+  for (let idx = 0; idx < objectsToRender.length; idx += 1) {
+    const obj = objectsToRender[idx];
+    if (idx > 0 && idx % 80 === 0 && typeof window !== 'undefined') {
+      await new Promise<void>((r) => window.setTimeout(r, 0));
+    }
     const opacity = typeof obj.opacity === 'number' ? Math.max(0, Math.min(1, obj.opacity)) : 1;
     const useOpacityState = Boolean(opacity < 0.99 && GStateCtor);
     if (useOpacityState && GStateCtor) {
@@ -1653,16 +1920,7 @@ export async function renderBoardPageToVectorPdf(
             svg.h * vp.scalePxToMm
           );
         } else if (captureHelper) {
-          const cap = await captureHelper.captureObjectFallback(obj);
-          if (cap) {
-            await embedFallbackRaster(doc, obj, cap.dataUrl, cap.widthPx, cap.heightPx, vp);
-          }
-        }
-      } else if (obj.type === 'text') {
-        if (!needsTextRasterFallback(obj)) {
-          renderTextObjectVector(doc, obj, vp, sheetBgRgb, resolveColor);
-        } else if (captureHelper) {
-          const cap = await captureHelper.captureObjectFallback(obj);
+          const cap = await getFallbackCapture(obj);
           if (cap) {
             await embedFallbackRaster(
               doc,
@@ -1672,22 +1930,42 @@ export async function renderBoardPageToVectorPdf(
               cap.heightPx,
               vp,
               cap.offsetX,
-              cap.offsetY
+              cap.offsetY,
+              cap.cacheAlias,
+              rotatedCache
             );
-            renderTextSearchableFallbackLayer(doc, obj, vp);
+          }
+        }
+      } else if (obj.type === 'text') {
+        if (!needsTextRasterFallback(obj)) {
+          renderTextObjectVector(doc, obj, vp, sheetBgRgb, resolveColor, captureHelper);
+        } else if (captureHelper) {
+          const cap = await getFallbackCapture(obj);
+          if (cap) {
+            await embedFallbackRaster(
+              doc,
+              obj,
+              cap.dataUrl,
+              cap.widthPx,
+              cap.heightPx,
+              vp,
+              cap.offsetX,
+              cap.offsetY,
+              cap.cacheAlias,
+              rotatedCache
+            );
+            renderTextSearchableFallbackLayer(doc, obj, vp, captureHelper);
           } else {
-            renderTextObjectVector(doc, obj, vp, sheetBgRgb, resolveColor);
+            renderTextObjectVector(doc, obj, vp, sheetBgRgb, resolveColor, captureHelper);
           }
         } else {
-          renderTextObjectVector(doc, obj, vp, sheetBgRgb, resolveColor);
+          renderTextObjectVector(doc, obj, vp, sheetBgRgb, resolveColor, captureHelper);
         }
       } else if (obj.type === 'equation') {
         const eqObj = obj as EquationObject;
         const colorOverride =
           eqObj.backgroundColor === 'transparent' ? resolveColor(eqObj.color) : undefined;
-        const cap = captureHelper
-          ? await captureHelper.captureObjectFallback(eqObj, { colorOverride })
-          : null;
+        const cap = captureHelper ? await getFallbackCapture(eqObj, colorOverride) : null;
         if (cap) {
           await embedFallbackRaster(
             doc,
@@ -1697,7 +1975,9 @@ export async function renderBoardPageToVectorPdf(
             cap.heightPx,
             vp,
             cap.offsetX,
-            cap.offsetY
+            cap.offsetY,
+            cap.cacheAlias,
+            rotatedCache
           );
           renderEquationSearchableTextLayer(doc, eqObj, vp);
         } else {
@@ -1708,7 +1988,18 @@ export async function renderBoardPageToVectorPdf(
       } else if (obj.type === 'image') {
         const imgObj = obj as ImageObject;
         if (imgObj.src) {
-          await embedFallbackRaster(doc, imgObj, imgObj.src, imgObj.width, imgObj.height, vp);
+          await embedFallbackRaster(
+            doc,
+            imgObj,
+            imgObj.src,
+            imgObj.width,
+            imgObj.height,
+            vp,
+            0,
+            0,
+            `img:${imgObj.id}`,
+            rotatedCache
+          );
         }
       } else if (obj.type === 'document') {
         const docObj = obj as DocumentObject;
@@ -1719,10 +2010,14 @@ export async function renderBoardPageToVectorPdf(
             docObj.renderedPageDataUrl,
             docObj.width,
             docObj.height,
-            vp
+            vp,
+            0,
+            0,
+            `doc:${docObj.id}:${docObj.currentPage ?? 1}`,
+            rotatedCache
           );
         } else if (captureHelper) {
-          const cap = await captureHelper.captureObjectFallback(docObj);
+          const cap = await getFallbackCapture(docObj);
           if (cap) {
             await embedFallbackRaster(
               doc,
@@ -1732,13 +2027,15 @@ export async function renderBoardPageToVectorPdf(
               cap.heightPx,
               vp,
               cap.offsetX,
-              cap.offsetY
+              cap.offsetY,
+              cap.cacheAlias,
+              rotatedCache
             );
           }
         }
       } else if (captureHelper) {
         // Objetos complejos (graph, table) usan respaldo selectivo por objeto
-        const cap = await captureHelper.captureObjectFallback(obj);
+        const cap = await getFallbackCapture(obj);
         if (cap) {
           await embedFallbackRaster(
             doc,
@@ -1748,8 +2045,14 @@ export async function renderBoardPageToVectorPdf(
             cap.heightPx,
             vp,
             cap.offsetX,
-            cap.offsetY
+            cap.offsetY,
+            cap.cacheAlias,
+            rotatedCache
           );
+          // V1.11.10-10: Capa de texto seleccionable/buscable para tablas exportadas
+          if (obj.type === 'table') {
+            renderTableSearchableTextLayer(doc, obj as TableObject, vp);
+          }
         }
       }
     } finally {

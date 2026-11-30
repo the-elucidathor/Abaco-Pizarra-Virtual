@@ -377,12 +377,39 @@ export interface DimensionObject extends BaseCanvasObject {
   textOffsetX?: number;
 }
 
+// V1.11.10-5 / V1.11.10-10: Alineación vertical y bordes compartidos opcionales para celdas de tabla
+export type TableVerticalAlign = 'top' | 'middle' | 'bottom';
+export type TableBorderLineStyle = 'solid' | 'dashed' | 'dotted' | 'none';
+export interface TableBorderEdge {
+  style: TableBorderLineStyle;
+  width?: number;
+  color?: string;
+}
+export type TableBorderPresetId =
+  | 'bottom'
+  | 'top'
+  | 'left'
+  | 'right'
+  | 'none'
+  | 'all'
+  | 'outer'
+  | 'outer-thick'
+  | 'bottom-thick'
+  | 'top-bottom'
+  | 'top-bottom-thick';
+
 // Celda individual dentro de un objeto de tabla con soporte de texto enriquecido
 export interface TableCellData {
   id: string;
   content: string;
   paragraphs: RichTextParagraph[];
   align?: TextAlign;
+  // V1.11.10-5: Alineación vertical opcional dentro de la celda
+  verticalAlign?: TableVerticalAlign;
+  // V1.11.10-7: Estilo de lista opcional dentro de la celda
+  listStyle?: 'none' | 'bullet' | 'numbered';
+  // V1.11.10-8: Color de relleno individual opcional ('#rrggbb' o 'transparent')
+  backgroundColor?: string;
 }
 
 // Tabla editable posicionada en coordenadas del mundo sobre el lienzo
@@ -400,6 +427,9 @@ export interface TableObject extends BaseCanvasObject {
   borderColor?: string;
   headerFillColor?: string;
   lang?: SpellcheckLanguage;
+  // V1.11.10-10: Aristas compartidas horizontales ("r:c", r=0..rows, c=0..cols-1) y verticales ("r:c", r=0..rows-1, c=0..cols)
+  hBorders?: Record<string, TableBorderEdge>;
+  vBorders?: Record<string, TableBorderEdge>;
 }
 
 export type CanvasObject =

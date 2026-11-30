@@ -55,9 +55,18 @@ import {
 } from './RichTextEditor';
 import { TextObjectErrorBoundary } from './TextObjectErrorBoundary';
 import { DocumentNodeView } from './nodes/DocumentNodeView';
-import { EquationNodeView } from './nodes/EquationNodeView';
+import { EquationNodeView, type EquationNodeEditorHandle } from './nodes/EquationNodeView';
 import { GraphNodeView } from './nodes/GraphNodeView';
 import { TableErrorBoundary, TableNodeView } from './nodes/TableNodeView';
+// V1.11.10-2: Caché de área de selección ajustada al texto real
+import { useKatexReady } from '../utils/katexLoader';
+import {
+  buildTextTightMeasureKey,
+  getCachedTextTightLocalBox,
+  measureTextHostTightLocalBox,
+  setCachedTextTightLocalBox,
+  tightLocalBoxesEqual,
+} from '../utils/textTightBoundsCache';
 
 const DEFAULT_EQ_CURSOR: MathCursor = { path: [], offset: 0 };
 
@@ -304,7 +313,12 @@ interface CanvasObjectItemProps {
   defaultSpellcheckLang: SpellcheckLanguage;
   editingTextareaRef: React.RefObject<HTMLTextAreaElement | null>;
   equationInputRef: React.RefObject<HTMLInputElement | null>;
+  // V1.11.10-1: Controlador imperativo del editor de ecuación activo
+  equationEditorRef?: React.RefObject<EquationNodeEditorHandle | null>;
   activeRichTextEditorRef?: React.RefObject<RichTextEditorHandle | null>;
+  // V1.11.10-2: Medición ceñida de texto usando ref de zoom para no invalidar React.memo durante zoom/pan
+  measureZoomRef?: React.RefObject<number>;
+  onTextTightBoundsMeasured?: () => void;
   onObjectPointerDown: (
     e: React.PointerEvent,
     obj: CanvasObject,
@@ -343,6 +357,9 @@ interface CanvasObjectItemProps {
     snapshotBefore: TableObject,
     nextTable: TableObject
   ) => void;
+  clearTableCellSelectionVersion?: number;
+  onTableSelectedCellsChange?: (tableId: string, cells: TableCellCoord[]) => void;
+  onConvertDocumentToTable?: (docId: string) => void;
   onDimOverrideDraftChange: (val: string) => void;
   onUndo?: () => void;
   onRedo?: () => void;
@@ -372,7 +389,10 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
     defaultSpellcheckLang,
     editingTextareaRef,
     equationInputRef,
+    equationEditorRef,
     activeRichTextEditorRef,
+    measureZoomRef,
+    onTextTightBoundsMeasured,
     onObjectPointerDown,
     onObjectDoubleClick,
     onObjectContextMenu,
@@ -393,15 +413,66 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
     onRepairTextBox,
     onRepairTableObject,
     onCommitTableWithSnapshot,
+    clearTableCellSelectionVersion = 0,
+    onTableSelectedCellsChange,
+    onConvertDocumentToTable,
     onDimOverrideDraftChange,
     onUndo,
     onRedo,
   }) => {
+    const itemRef = React.useRef<HTMLDivElement>(null);
+    const katexReady = useKatexReady();
     const resolveDisplayStrokeColor = (color: string): string =>
       adaptStrokeColorsToCanvasBg ? adaptStrokeColorForCanvasBg(color, boardBg) : color;
 
+    const handleTableRequestEq = React.useCallback(
+      (req: InlineEquationRequest) => {
+        onRequestTextEquationEditor?.(obj.id, req);
+      },
+      [obj.id, onRequestTextEquationEditor]
+    );
+    const handleTableInlineEqChange = React.useCallback(
+      (session: ActiveInlineEquationSession | null) => {
+        onActiveInlineTextEquationChange?.(obj.id, session);
+      },
+      [obj.id, onActiveInlineTextEquationChange]
+    );
+    const handleTableSummaryChange = React.useCallback(
+      (summary: SelectionStyleSummary) => {
+        onRichTextSelectionSummaryChange?.(summary);
+      },
+      [onRichTextSelectionSummaryChange]
+    );
+
     const isRefBg =
       (obj.type === 'image' || obj.type === 'document') && obj.isReferenceBackground;
+
+    // V1.11.10-2: Mide y memoriza el área ajustada de cuadros de texto solo cuando cambia su texto, formato o ancho
+    const textTightKey =
+      obj.type === 'text' && !isEditingText ? buildTextTightMeasureKey(obj, katexReady) : '';
+    React.useLayoutEffect(() => {
+      if (obj.type !== 'text' || isEditingText || isDragging) return;
+      const host = itemRef.current;
+      if (!host) return;
+      const curZoom = measureZoomRef?.current ?? 1;
+      const prev = getCachedTextTightLocalBox(obj, katexReady);
+      const measured = measureTextHostTightLocalBox(host, obj, curZoom);
+      if (measured) {
+        setCachedTextTightLocalBox(obj, measured, katexReady);
+        if (isSelected && !tightLocalBoxesEqual(prev, measured)) {
+          onTextTightBoundsMeasured?.();
+        }
+      }
+    }, [
+      textTightKey,
+      isEditingText,
+      isDragging,
+      isSelected,
+      katexReady,
+      obj,
+      measureZoomRef,
+      onTextTightBoundsMeasured,
+    ]);
 
     const renderShapeSvg = (shape: ShapeObject) => {
       const w = Math.max(10, shape.width);
@@ -701,10 +772,11 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                   : undefined
               }
               onChangeListStyle={(nextListStyle) => {
+                // V1.11.10-1: El cambio de viñetas/numeración se deshace localmente dentro del editor sin fragmentar la pizarra
                 onUpdateObjects(
                   [txt.id],
                   (o) => ({ ...(o as TextObject), listStyle: nextListStyle }),
-                  true
+                  false
                 );
                 requestAnimationFrame(() => activeRichTextEditorRef?.current?.focus());
               }}
@@ -731,11 +803,16 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
               onAutoSizeChange={({ width, height }) => {
                 const curHeight = Number.isFinite(txt.height) ? txt.height : 40;
                 const curWidth = Number.isFinite(txt.width) ? txt.width : 160;
+                const hasTextOrMath = paragraphs.some((p) =>
+                  (p.runs || []).some((r) => Boolean(r.math) || (r.text || '').length > 0)
+                );
+                const minAutoW = hasTextOrMath ? 24 : 64;
+                // V1.11.10-2: Evita inflar la altura mínima por encima de 28 px en cuadros automáticos
                 const nextHeight = isAuto
-                  ? Math.max(40, height)
+                  ? Math.max(28, height)
                   : Math.max(curHeight, height);
                 const nextWidth =
-                  isAuto && width !== undefined ? Math.max(64, width) : curWidth;
+                  isAuto && width !== undefined ? Math.max(minAutoW, width) : curWidth;
 
                 if (
                   Math.abs(nextHeight - curHeight) > 1 ||
@@ -774,6 +851,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
 
     return (
       <div
+        ref={itemRef}
         data-canvas-obj-id={obj.id}
         onPointerDown={(e) => onObjectPointerDown(e, obj)}
         onDoubleClick={(e) => onObjectDoubleClick(e, obj, locked)}
@@ -788,7 +866,13 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
               : obj.width,
           minWidth:
             obj.type === 'text' && resolveTextWidthMode(obj) === 'auto'
-              ? 64
+              ? (Array.isArray(obj.paragraphs)
+                  ? obj.paragraphs.some((p) =>
+                      (p.runs || []).some((r) => Boolean(r.math) || (r.text || '').length > 0)
+                    )
+                  : Boolean((obj.content || '').length > 0))
+                ? 24
+                : 64
               : undefined,
           maxWidth:
             obj.type === 'text' && resolveTextWidthMode(obj) === 'auto'
@@ -868,12 +952,14 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 defaultSpellcheckLang={defaultSpellcheckLang}
                 activeEditingCell={activeTableCell}
                 activeCellEditorRef={activeRichTextEditorRef}
+                clearSelectionVersion={clearTableCellSelectionVersion}
                 resolveDisplayColor={resolveDisplayStrokeColor}
                 onSelectObject={() => onSelectIds([obj.id])}
                 onStartDragObject={(e) => onObjectPointerDown(e, obj, true)}
                 onSetEditingCell={(cell) =>
                   onSetEditingTableCell?.(cell ? obj.id : null, cell)
                 }
+                onSelectedCellsChange={onTableSelectedCellsChange}
                 onUpdateTable={(nextTable, recordHistory) =>
                   onUpdateObjects([obj.id], () => nextTable, recordHistory)
                 }
@@ -884,6 +970,15 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 onUndo={onUndo}
                 onRedo={onRedo}
                 dockBarBottom={tableDockBarBottom}
+                onRequestEquationEditor={
+                  onRequestTextEquationEditor ? handleTableRequestEq : undefined
+                }
+                onActiveInlineEquationChange={
+                  onActiveInlineTextEquationChange ? handleTableInlineEqChange : undefined
+                }
+                onSelectionSummaryChange={
+                  onRichTextSelectionSummaryChange ? handleTableSummaryChange : undefined
+                }
               />
             </TableErrorBoundary>
           );
@@ -911,7 +1006,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 onKeyDown={(e) => {
                   e.stopPropagation();
                   if (e.key === 'Escape') {
-                    onUpdateObjects([obj.id], (o) => o, true);
+                    // V1.11.10-1: El guardado único ocurre al cerrar mediante onSetEditingTextId(null)
                     onSetEditingTextId(null);
                   }
                 }}
@@ -932,6 +1027,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
 
         {obj.type === 'equation' && (
           <EquationNodeView
+            ref={isEditingEquation ? equationEditorRef : undefined}
             obj={
               adaptStrokeColorsToCanvasBg && obj.backgroundColor === 'transparent'
                 ? { ...obj, color: resolveDisplayStrokeColor(obj.color) }
@@ -951,11 +1047,11 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 Boolean(recordHistory)
               )
             }
-            onUpdateMeta={(patch) =>
+            onUpdateMeta={(patch, recordHistory) =>
               onUpdateObjects(
                 [obj.id],
                 (o) => ({ ...(o as EquationObject), ...patch }),
-                true
+                Boolean(recordHistory)
               )
             }
             onAutoResize={(width, height) =>
@@ -966,7 +1062,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
               )
             }
             onFinishEditing={() => {
-              onUpdateObjects([obj.id], (o) => o, true);
+              // V1.11.10-1: El cierre confirma una sola acción de historial usando la instantánea previa en App
               onSetEditingEquationId(null);
             }}
             onOpenFullModal={() => onOpenEquationModal(obj)}
@@ -996,6 +1092,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 true
               )
             }
+            onConvertToTable={onConvertDocumentToTable}
           />
         )}
       </div>
@@ -1031,7 +1128,12 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       prev.onActiveInlineTextEquationChange === next.onActiveInlineTextEquationChange &&
       prev.onEquationSelectionChange === next.onEquationSelectionChange &&
       prev.onPushTextParagraphsSnapshot === next.onPushTextParagraphsSnapshot &&
-      prev.onUpdateObjects === next.onUpdateObjects
+      prev.onUpdateObjects === next.onUpdateObjects &&
+      prev.equationEditorRef === next.equationEditorRef &&
+      prev.onTextTightBoundsMeasured === next.onTextTightBoundsMeasured &&
+      prev.clearTableCellSelectionVersion === next.clearTableCellSelectionVersion &&
+      prev.onTableSelectedCellsChange === next.onTableSelectedCellsChange &&
+      prev.onConvertDocumentToTable === next.onConvertDocumentToTable
     );
   }
 );
@@ -1063,7 +1165,9 @@ export interface StaticObjectsLayerProps {
   defaultSpellcheckLang: SpellcheckLanguage;
   editingTextareaRef: React.RefObject<HTMLTextAreaElement | null>;
   equationInputRef: React.RefObject<HTMLInputElement | null>;
+  equationEditorRef?: React.RefObject<EquationNodeEditorHandle | null>;
   activeRichTextEditorRef?: React.RefObject<RichTextEditorHandle | null>;
+  onTextTightBoundsMeasured?: () => void;
   onObjectPointerDown: (
     e: React.PointerEvent,
     obj: CanvasObject,
@@ -1102,6 +1206,9 @@ export interface StaticObjectsLayerProps {
     snapshotBefore: TableObject,
     nextTable: TableObject
   ) => void;
+  clearTableCellSelectionVersion?: number;
+  onTableSelectedCellsChange?: (tableId: string, cells: TableCellCoord[]) => void;
+  onConvertDocumentToTable?: (docId: string) => void;
   onDimOverrideDraftChange: (val: string) => void;
   onUndo?: () => void;
   onRedo?: () => void;
@@ -1134,7 +1241,9 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
     defaultSpellcheckLang,
     editingTextareaRef,
     equationInputRef,
+    equationEditorRef,
     activeRichTextEditorRef,
+    onTextTightBoundsMeasured,
     onObjectPointerDown,
     onObjectDoubleClick,
     onObjectContextMenu,
@@ -1155,10 +1264,15 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
     onRepairTextBox,
     onRepairTableObject,
     onCommitTableWithSnapshot,
+    clearTableCellSelectionVersion = 0,
+    onTableSelectedCellsChange,
+    onConvertDocumentToTable,
     onDimOverrideDraftChange,
     onUndo,
     onRedo,
   }) => {
+    const zoomRef = React.useRef(zoom);
+    zoomRef.current = zoom;
     return (
       <>
         {objects.map((obj) => {
@@ -1198,7 +1312,12 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
               defaultSpellcheckLang={defaultSpellcheckLang}
               editingTextareaRef={editingTextareaRef}
               equationInputRef={equationInputRef}
+              equationEditorRef={isEq ? equationEditorRef : undefined}
               activeRichTextEditorRef={activeRichTextEditorRef}
+              measureZoomRef={obj.type === 'text' ? zoomRef : undefined}
+              onTextTightBoundsMeasured={
+                obj.type === 'text' ? onTextTightBoundsMeasured : undefined
+              }
               onObjectPointerDown={onObjectPointerDown}
               onObjectDoubleClick={onObjectDoubleClick}
               onObjectContextMenu={onObjectContextMenu}
@@ -1219,6 +1338,9 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
               onRepairTextBox={onRepairTextBox}
               onRepairTableObject={onRepairTableObject}
               onCommitTableWithSnapshot={onCommitTableWithSnapshot}
+              clearTableCellSelectionVersion={isSelected ? clearTableCellSelectionVersion : 0}
+              onTableSelectedCellsChange={onTableSelectedCellsChange}
+              onConvertDocumentToTable={obj.type === 'document' ? onConvertDocumentToTable : undefined}
               onDimOverrideDraftChange={onDimOverrideDraftChange}
               onUndo={onUndo}
               onRedo={onRedo}

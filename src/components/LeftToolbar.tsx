@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  Check,
   ChevronLeft,
   ChevronRight,
   Circle,
@@ -12,6 +13,7 @@ import {
   Minus,
   MousePointer2,
   PenTool,
+  Plus,
   PlusSquare,
   Scissors,
   Sigma,
@@ -34,6 +36,7 @@ import {
   type LineQuickVariantId,
   renderQuickLineVariantPreviewSvg,
 } from '../utils/lineCaps';
+import { QUICK_MARKER_CATALOG, type QuickMarkerKind } from '../utils/quickMarkers';
 
 interface LeftToolbarProps {
   activeTool: ToolId;
@@ -41,15 +44,19 @@ interface LeftToolbarProps {
   activeLineKind: LineKind;
   activeLineStartCap?: LineEndpointCap;
   activeLineEndCap?: LineEndpointCap;
+  pendingMarkerKind?: QuickMarkerKind | null;
   collapsed: boolean;
   onToggleCollapse: () => void;
   onSelectTool: (tool: ToolId) => void;
   onSelectShapeKind: (kind: ShapeKind) => void;
   onSelectLineKind: (kind: LineKind) => void;
   onSelectLineVariant?: (variantId: LineQuickVariantId) => void;
+  onSelectPendingMarker?: (kind: QuickMarkerKind) => void;
   onOpenEquationModal: () => void;
   onOpenGraphModal: () => void;
   onImportFileClick: () => void;
+  // V1.11.10-12: Importación directa de archivos de hoja de cálculo como tabla editable
+  onImportTableFileClick?: () => void;
   onInsertTable: (rows: number, cols: number, mode?: 'center' | 'click') => void;
 }
 
@@ -60,15 +67,18 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
   activeLineKind,
   activeLineStartCap,
   activeLineEndCap,
+  pendingMarkerKind = null,
   collapsed,
   onToggleCollapse,
   onSelectTool,
   onSelectShapeKind,
   onSelectLineKind,
   onSelectLineVariant,
+  onSelectPendingMarker,
   onOpenEquationModal,
   onOpenGraphModal,
   onImportFileClick,
+  onImportTableFileClick,
   onInsertTable,
 }) => {
   const [openFlyout, setOpenFlyout] = useState<'shape' | 'line' | 'insert' | null>(null);
@@ -278,6 +288,52 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
                   </div>
                 </div>
               ))}
+              {/* V1.11.10-4: Marcadores rápidos insertables con 1 clic (sin atajos de teclado) */}
+              {onSelectPendingMarker && (
+                <div className="border-t theme-border pt-3">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider opacity-65 mb-2">
+                    Marcadores rápidos
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {QUICK_MARKER_CATALOG.map((mk) => {
+                      const isSel = pendingMarkerKind === mk.kind;
+                      const Icon =
+                        mk.kind === 'arrow'
+                          ? ArrowUpRight
+                          : mk.kind === 'cross-x'
+                          ? X
+                          : mk.kind === 'check'
+                          ? Check
+                          : mk.kind === 'plus'
+                          ? Plus
+                          : Circle;
+                      return (
+                        <button
+                          key={mk.kind}
+                          type="button"
+                          onClick={() => {
+                            onSelectPendingMarker(mk.kind);
+                            setOpenFlyout(null);
+                          }}
+                          className={`flex flex-col items-center justify-between gap-1 p-1.5 rounded-lg border transition-colors ${
+                            isSel
+                              ? 'theme-accent-soft border-current ring-1 ring-current'
+                              : 'theme-border hover:bg-black/5 dark:hover:bg-white/10'
+                          }`}
+                          title={`Colocar ${mk.label} con un clic`}
+                        >
+                          <div className="w-8 h-7 flex items-center justify-center">
+                            <Icon className="w-4.5 h-4.5" />
+                          </div>
+                          <span className="text-[9.5px] leading-tight text-center line-clamp-2 w-full">
+                            {mk.label.split(' ')[0]}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -614,6 +670,20 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
                         Clic en lienzo
                       </button>
                     </div>
+                    {onImportTableFileClick && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenFlyout(null);
+                          onImportTableFileClick();
+                        }}
+                        className="w-full py-1.5 px-2 rounded-lg border theme-border hover:bg-black/5 dark:hover:bg-white/10 text-[10.5px] font-medium flex items-center justify-center gap-1.5"
+                        title="Importar archivo tabular (.csv, .tsv, .xlsx, .xls) como tabla editable"
+                      >
+                        <FileUp className="w-3.5 h-3.5 opacity-80" />
+                        <span>Importar tabla (.csv, .tsv, .xlsx)...</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -627,7 +697,7 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
                   onImportFileClick();
                 }}
                 className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-                title="Importar imagen o documento (PNG, JPG, SVG, PDF, DOCX, XLSX, TXT)"
+                title="Importar imagen, tabla o documento (PNG, JPG, SVG, PDF, DOCX, XLSX, CSV, TSV, TXT)"
               >
                 <span className="flex items-center gap-2.5">
                   <FileUp className="w-4 h-4 opacity-80" />

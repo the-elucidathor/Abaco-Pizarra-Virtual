@@ -21,6 +21,8 @@ import {
   resolveLineEndpointCaps,
   resolvePolylineCaps,
 } from '../lineCaps';
+// V1.11.10-2: Hitbox ajustado al contenido real de cuadros de texto transparentes
+import { getCachedTextTightLocalBox } from '../textTightBoundsCache';
 
 export interface TightWorldBounds {
   minX: number;
@@ -928,6 +930,21 @@ export function isPointOnObjectTightHitbox(
         return Math.hypot(lp.x - obj.points[0].x, lp.y - obj.points[0].y) <= tolWorld;
       }
       return minDistanceToPolyline(lp, obj.points, false) <= tolWorld;
+    }
+
+    // V1.11.10-2: Cuadros de texto transparentes usan el contorno ajustado real al contenido en caché
+    if (obj.type === 'text' && (!obj.backgroundColor || obj.backgroundColor === 'transparent')) {
+      const tight = getCachedTextTightLocalBox(obj);
+      if (tight) {
+        const boxTol = 3.5 / safeZoom;
+        const lp = worldToLocal(worldPt, obj);
+        return (
+          lp.x >= tight.x - boxTol &&
+          lp.x <= tight.x + tight.width + boxTol &&
+          lp.y >= tight.y - boxTol &&
+          lp.y <= tight.y + tight.height + boxTol
+        );
+      }
     }
 
     // V1.11.9-4: Textos, ecuaciones, notas, imágenes, documentos, gráficas y tablas con margen ajustado de ~3 px en pantalla

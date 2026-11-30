@@ -1,38 +1,35 @@
 import React, { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  AlignCenter,
-  AlignJustify,
-  AlignLeft,
-  AlignRight,
-  Bold,
   Eraser,
   GripVertical,
   Heading,
-  Italic,
   Move,
   Plus,
   RotateCcw,
   Trash2,
-  Underline,
 } from 'lucide-react';
 import type {
   RichTextParagraph,
   SpellcheckLanguage,
+  TableCellData,
   TableObject,
-  TextAlign,
 } from '../../types/whiteboard';
-import { normalizarContenidoTexto } from '../../utils/richText';
 import {
-  TABLE_COMPACT_MIN_COL_WIDTH,
-  TABLE_COMPACT_MIN_ROW_HEIGHT,
+  normalizarContenidoTexto,
+  paragraphsToPlainText,
+  isMathRun,
+  type ResolvedTextRunStyle,
+  type SelectionStyleSummary,
+} from '../../utils/richText';
+import {
   TABLE_MAX_COLS,
   TABLE_MAX_ROWS,
-  TABLE_MIN_ROW_HEIGHT,
+  TABLE_RESIZE_MIN_COL_WIDTH,
+  TABLE_RESIZE_MIN_ROW_HEIGHT,
   type TableCellCoord,
   addTableCol,
   addTableRow,
-  applyFormattingToTableCells,
   clearTableCellsContent,
   getTableDefaultRunStyle,
   normalizarTabla,
@@ -42,7 +39,13 @@ import {
   removeTableRow,
   updateTableCellParagraphs,
 } from '../../utils/tableUtils';
-import { RichTextEditor, type RichTextEditorHandle, RichTextViewer } from '../RichTextEditor';
+import {
+  type ActiveInlineEquationSession,
+  type InlineEquationRequest,
+  RichTextEditor,
+  type RichTextEditorHandle,
+  RichTextViewer,
+} from '../RichTextEditor';
 
 // Error Boundary dedicado por tabla: aísla fallos para mostrar un aviso discreto sin afectar la pizarra
 interface TableErrorBoundaryProps {
@@ -115,16 +118,242 @@ export interface TableNodeViewProps {
   defaultSpellcheckLang: SpellcheckLanguage;
   activeEditingCell: TableCellCoord | null;
   activeCellEditorRef?: React.RefObject<RichTextEditorHandle | null>;
+  clearSelectionVersion?: number;
   resolveDisplayColor: (color: string) => string;
   onSelectObject: () => void;
   onStartDragObject: (e: React.PointerEvent) => void;
   onSetEditingCell: (cell: TableCellCoord | null) => void;
+  onSelectedCellsChange?: (tableId: string, cells: TableCellCoord[]) => void;
   onUpdateTable: (nextTable: TableObject, recordHistory: boolean) => void;
   onCommitTableWithSnapshot: (snapshotBefore: TableObject, nextTable: TableObject) => void;
   onDeleteTable: () => void;
   onUndo?: () => void;
   onRedo?: () => void;
   dockBarBottom?: boolean;
+  // V1.11.10-5 & V1.11.10-7: Conexión de celdas con cinta superior y editor de ecuaciones
+  onRequestEquationEditor?: (req: InlineEquationRequest) => void;
+  onActiveInlineEquationChange?: (session: ActiveInlineEquationSession | null) => void;
+  onSelectionSummaryChange?: (summary: SelectionStyleSummary) => void;
+}
+
+// V1.11.10-1: Celda individual memorizada para que editar una celda no redibuje las demás
+interface TableCellViewProps {
+  rIdx: number;
+  cIdx: number;
+  cell: TableCellData;
+  rowH: number;
+  colW: number;
+  isHeader: boolean;
+  isSelected: boolean;
+  isEditingThisCell: boolean;
+  isCellInSelection: boolean;
+  headerBg: string;
+  defaults: ResolvedTextRunStyle;
+  activeLang: SpellcheckLanguage;
+  spellcheckEnabled: boolean;
+  activeCellEditorRef?: React.RefObject<RichTextEditorHandle | null>;
+  resolveCellTextColor: (color: string) => string;
+  onCellPointerDown: (rIdx: number, cIdx: number, e: React.PointerEvent<HTMLTableCellElement>) => void;
+  onCellPointerEnter: (rIdx: number, cIdx: number) => void;
+  onCellDoubleClick: (rIdx: number, cIdx: number, e: React.MouseEvent<HTMLTableCellElement>) => void;
+  onChangeLang: (nextLang: SpellcheckLanguage) => void;
+  onChangeCellParagraphs: (
+    rIdx: number,
+    cIdx: number,
+    nextParas: RichTextParagraph[],
+    defaults: ResolvedTextRunStyle,
+    recordHistory: boolean
+  ) => void;
+  onCellKeyDown: (
+    rIdx: number,
+    cIdx: number,
+    e: React.KeyboardEvent<HTMLDivElement>,
+    info: {
+      atStart: boolean;
+      atEnd: boolean;
+      hasSelection: boolean;
+      flush: () => RichTextParagraph[];
+    }
+  ) => boolean;
+  onCellPaste: (rIdx: number, cIdx: number, plain: string, html: string) => boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onFinishEditingCell: () => void;
+  onRequestEquationEditor?: (req: InlineEquationRequest) => void;
+  onActiveInlineEquationChange?: (session: ActiveInlineEquationSession | null) => void;
+  onSelectionSummaryChange?: (summary: SelectionStyleSummary) => void;
+}
+
+const TableCellView: React.FC<TableCellViewProps> = React.memo(({
+  rIdx,
+  cIdx,
+  cell,
+  rowH,
+  colW,
+  isHeader,
+  isSelected,
+  isEditingThisCell,
+  isCellInSelection,
+  headerBg,
+  defaults,
+  activeLang,
+  spellcheckEnabled,
+  activeCellEditorRef,
+  resolveCellTextColor,
+  onCellPointerDown,
+  onCellPointerEnter,
+  onCellDoubleClick,
+  onChangeLang,
+  onChangeCellParagraphs,
+  onCellKeyDown,
+  onCellPaste,
+  onUndo,
+  onRedo,
+  onFinishEditingCell,
+  onRequestEquationEditor,
+  onActiveInlineEquationChange,
+  onSelectionSummaryChange,
+}) => {
+  const safeAlign = cell?.align || 'left';
+  const vAlign = cell?.verticalAlign || 'top';
+  const listStyle = cell?.listStyle ?? 'none';
+  const paragraphs = useMemo(
+    () => normalizarContenidoTexto(cell?.paragraphs, defaults, safeAlign),
+    [cell?.paragraphs, defaults, safeAlign]
+  );
+  const compactTight = rowH < 28 || colW < 48;
+  const compactScale = compactTight
+    ? Math.max(0.4, Math.min(1, rowH / 28, colW / 44))
+    : 1;
+
+  // V1.11.10-8: Relleno individual de celda con precedencia sobre encabezado
+  const cellFill = cell?.backgroundColor
+    ? cell.backgroundColor === 'transparent'
+      ? 'transparent'
+      : cell.backgroundColor
+    : isHeader
+    ? headerBg
+    : 'transparent';
+
+  const justifyContent =
+    vAlign === 'middle' ? 'center' : vAlign === 'bottom' ? 'flex-end' : 'flex-start';
+
+  return (
+    <td
+      onPointerDown={(e) => onCellPointerDown(rIdx, cIdx, e)}
+      onPointerEnter={() => onCellPointerEnter(rIdx, cIdx)}
+      onDoubleClick={(e) => onCellDoubleClick(rIdx, cIdx, e)}
+      data-table-cell={`${rIdx}:${cIdx}`}
+      className="relative align-top p-0"
+      style={{
+        border: 'none',
+        padding: 0,
+        backgroundColor: cellFill,
+        width: colW,
+        height: rowH,
+        boxSizing: 'border-box',
+      }}
+    >
+      {/* V1.11.10-5: Resaltado de selección de celda con color de acento excluido de exportaciones */}
+      {isSelected && isCellInSelection && !isEditingThisCell && (
+        <div
+          data-export-ignore="true"
+          className="pointer-events-none absolute inset-0 table-cell-selected-highlight z-10"
+        />
+      )}
+
+      <div
+        className="w-full flex flex-col overflow-hidden"
+        style={{
+          height: rowH,
+          maxHeight: rowH,
+          justifyContent,
+        }}
+      >
+        <div data-table-cell-measure="1" className="w-full">
+          {isEditingThisCell ? (
+            // V1.11.10-7: Sin barra flotante oscura; usa la cinta superior unificada con listas y Ecuación
+            <RichTextEditor
+              ref={activeCellEditorRef}
+              paragraphs={paragraphs}
+              defaults={defaults}
+              defaultAlign={safeAlign}
+              listStyle={listStyle}
+              backgroundColor="transparent"
+              autoWidth={false}
+              compactCell
+              lang={activeLang}
+              spellcheckEnabled={spellcheckEnabled}
+              showToolbar={false}
+              showListControls={true}
+              showDoneButton={false}
+              autoFocus={true}
+              placeholderDefaultsToSelectAll={[]}
+              resolveColor={resolveCellTextColor}
+              onChangeLang={onChangeLang}
+              onChangeParagraphs={(nextParas, recordHistory) =>
+                onChangeCellParagraphs(rIdx, cIdx, nextParas, defaults, recordHistory)
+              }
+              onTableCellKeyDown={(ev, info) => onCellKeyDown(rIdx, cIdx, ev, info)}
+              onTablePaste={(plain, html) => onCellPaste(rIdx, cIdx, plain, html)}
+              onUndo={onUndo}
+              onRedo={onRedo}
+              onFinish={onFinishEditingCell}
+              onRequestEquationEditor={onRequestEquationEditor}
+              onActiveInlineEquationChange={onActiveInlineEquationChange}
+              onSelectionSummaryChange={onSelectionSummaryChange}
+            />
+          ) : (
+            <RichTextViewer
+              paragraphs={paragraphs}
+              defaults={defaults}
+              defaultAlign={safeAlign}
+              listStyle={listStyle}
+              backgroundColor="transparent"
+              autoWidth={false}
+              compactCell
+              compactTight={compactTight}
+              compactScale={compactScale}
+              resolveColor={resolveCellTextColor}
+            />
+          )}
+        </div>
+      </div>
+    </td>
+  );
+});
+
+function buildRectCoords(a: TableCellCoord, b: TableCellCoord, rows: number, cols: number): TableCellCoord[] {
+  const minR = Math.max(0, Math.min(a.r, b.r));
+  const maxR = Math.min(rows - 1, Math.max(a.r, b.r));
+  const minC = Math.max(0, Math.min(a.c, b.c));
+  const maxC = Math.min(cols - 1, Math.max(a.c, b.c));
+  const list: TableCellCoord[] = [];
+  for (let r = minR; r <= maxR; r++) {
+    for (let c = minC; c <= maxC; c++) {
+      list.push({ r, c });
+    }
+  }
+  return list;
+}
+
+function dedupeCoords(coords: TableCellCoord[], rows: number, cols: number): TableCellCoord[] {
+  const seen = new Set<string>();
+  const out: TableCellCoord[] = [];
+  for (const pt of coords) {
+    if (pt.r < 0 || pt.r >= rows || pt.c < 0 || pt.c >= cols) continue;
+    const k = `${pt.r}:${pt.c}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push({ r: pt.r, c: pt.c });
+  }
+  return out;
+}
+
+function borderDashArray(style: 'solid' | 'dashed' | 'dotted', width: number): string | undefined {
+  if (style === 'dashed') return `${Math.max(4, width * 4)} ${Math.max(3, width * 2.5)}`;
+  if (style === 'dotted') return `${Math.max(1, width)} ${Math.max(2, width * 2)}`;
+  return undefined;
 }
 
 // OPT: 2.6 — Vista interactiva de tabla memorizada cuando sus props no cambian
@@ -138,48 +367,126 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
   defaultSpellcheckLang,
   activeEditingCell,
   activeCellEditorRef,
+  clearSelectionVersion = 0,
   resolveDisplayColor,
   onSelectObject,
   onStartDragObject,
   onSetEditingCell,
+  onSelectedCellsChange,
   onUpdateTable,
   onCommitTableWithSnapshot,
   onDeleteTable,
   onUndo,
   onRedo,
   dockBarBottom = false,
+  onRequestEquationEditor,
+  onActiveInlineEquationChange,
+  onSelectionSummaryChange,
 }) => {
   // Normaliza antes de cada renderizado para blindar filas irregulares o datos incompletos
   const table = useMemo(() => normalizarTabla(obj), [obj]);
 
+  // V1.11.10-5: Selección soporta clic, arrastre rectangular, Shift+clic y Ctrl/Cmd+clic no contiguo
+  const [selectedCoords, setSelectedCoords] = useState<TableCellCoord[]>([]);
   const [anchorCell, setAnchorCell] = useState<TableCellCoord | null>(null);
-  const [focusCell, setFocusCell] = useState<TableCellCoord | null>(null);
   const [isSelectingRange, setIsSelectingRange] = useState(false);
+
+  // V1.11.10-9: Resaltado azul solo mientras el cursor pasa o arrastra sobre un divisor activo
+  const [hoveredDivider, setHoveredDivider] = useState<{ kind: 'col' | 'row'; index: number } | null>(null);
+  const [activeDivider, setActiveDivider] = useState<{ kind: 'col' | 'row'; index: number } | null>(null);
 
   const rowRefs = useRef<(HTMLTableRowElement | null)[]>([]);
   const tableRef = useRef<TableObject>(table);
   tableRef.current = table;
   const activeEditingCellRef = useRef(activeEditingCell);
   activeEditingCellRef.current = activeEditingCell;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const isSelectedRef = useRef(isSelected);
+  isSelectedRef.current = isSelected;
+  const anchorCellRef = useRef(anchorCell);
+  anchorCellRef.current = anchorCell;
+  const selectedCoordsRef = useRef(selectedCoords);
+  selectedCoordsRef.current = selectedCoords;
+  const isSelectingRangeRef = useRef(isSelectingRange);
+  isSelectingRangeRef.current = isSelectingRange;
+  const dragBaseCoordsRef = useRef<TableCellCoord[]>([]);
+  const dividerRafRef = useRef<number | null>(null);
 
-  // Limpia selección interna de celdas al deseleccionar el objeto tabla
+  const onSelectObjectRef = useRef(onSelectObject);
+  onSelectObjectRef.current = onSelectObject;
+  const onSetEditingCellRef = useRef(onSetEditingCell);
+  onSetEditingCellRef.current = onSetEditingCell;
+  const onUpdateTableRef = useRef(onUpdateTable);
+  onUpdateTableRef.current = onUpdateTable;
+  const onSelectedCellsChangeRef = useRef(onSelectedCellsChange);
+  onSelectedCellsChangeRef.current = onSelectedCellsChange;
+
+  // Limpia selección interna de celdas y divisores al deseleccionar el objeto tabla
   useEffect(() => {
     if (!isSelected) {
+      setSelectedCoords([]);
       setAnchorCell(null);
-      setFocusCell(null);
       setIsSelectingRange(false);
+      setHoveredDivider(null);
+      setActiveDivider(null);
     }
   }, [isSelected]);
+
+  // Limpia selección de celdas cuando el usuario pulsa Esc sin estar editando una celda
+  useEffect(() => {
+    if (clearSelectionVersion > 0) {
+      setSelectedCoords([]);
+      setAnchorCell(null);
+      setIsSelectingRange(false);
+    }
+  }, [clearSelectionVersion]);
+
+  // Cuando cambia dimensiones (p.ej. eliminar fila/columna), depurar coordenadas fuera de rango
+  useEffect(() => {
+    setSelectedCoords((prev) => {
+      const next = dedupeCoords(prev, table.rows, table.cols);
+      return next.length === prev.length ? prev : next;
+    });
+    if (anchorCell && (anchorCell.r >= table.rows || anchorCell.c >= table.cols)) {
+      setAnchorCell(null);
+    }
+  }, [table.rows, table.cols, anchorCell]);
+
+  // Al entrar a editar una celda concreta, reflejarla como selección actual
+  useEffect(() => {
+    if (activeEditingCell) {
+      setAnchorCell(activeEditingCell);
+      setSelectedCoords([activeEditingCell]);
+    }
+  }, [activeEditingCell]);
 
   // Finaliza selección por arrastre de celdas al soltar el botón en cualquier lugar
   useEffect(() => {
     if (!isSelectingRange) return;
-    const onUp = () => setIsSelectingRange(false);
+    const onUp = () => {
+      setIsSelectingRange(false);
+      dragBaseCoordsRef.current = [];
+    };
     window.addEventListener('pointerup', onUp);
-    return () => window.removeEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
   }, [isSelectingRange]);
 
-  // V1.11.8-16: Sincroniza altura solo cuando el usuario escribe en una fila activa y el contenido supera la altura actual (sin bloquear el encogimiento compacto)
+  // V1.11.10-5: Sincroniza celdas seleccionadas hacia el panel de propiedades
+  const effectiveSelectedCells: TableCellCoord[] = useMemo(() => {
+    if (activeEditingCell) return [activeEditingCell];
+    return selectedCoords;
+  }, [activeEditingCell, selectedCoords]);
+
+  useEffect(() => {
+    onSelectedCellsChangeRef.current?.(table.id, isSelected ? effectiveSelectedCells : []);
+  }, [table.id, isSelected, effectiveSelectedCells]);
+
+  // V1.11.10-5: Auto-expande la fila solo cuando su contenido real (texto, lista o KaTeX) supera rowHeights[rIdx]
   const syncMeasuredRowHeights = useCallback(
     (targetRowIdx?: number) => {
       if (locked) return;
@@ -190,12 +497,24 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
         const tr = rowRefs.current[rIdx];
         if (!tr) return storedH;
         const rowCells = cur.cells[rIdx] || [];
-        const hasText = rowCells.some((c) => Boolean(c?.content?.trim()));
-        if (!hasText) return storedH;
-        const measured = Math.ceil(tr.getBoundingClientRect().height / Math.max(0.15, zoom));
-        if (measured > storedH + 2 && storedH >= TABLE_MIN_ROW_HEIGHT) {
+        const hasContent = rowCells.some((c) => {
+          if (c?.content?.trim()) return true;
+          return (c?.paragraphs || []).some(
+            (p) =>
+              paragraphsToPlainText([p]).trim().length > 0 ||
+              (p.runs || []).some((run) => isMathRun(run))
+          );
+        });
+        if (!hasContent) return storedH;
+        let maxMeasured = 0;
+        tr.querySelectorAll('[data-table-cell-measure="1"]').forEach((node) => {
+          if (node instanceof HTMLElement) {
+            maxMeasured = Math.max(maxMeasured, Math.ceil(node.scrollHeight));
+          }
+        });
+        if (maxMeasured > storedH + 1 && storedH >= TABLE_RESIZE_MIN_ROW_HEIGHT) {
           changed = true;
-          return measured;
+          return maxMeasured;
         }
         return storedH;
       });
@@ -209,34 +528,47 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
         );
       }
     },
-    [locked, onUpdateTable, zoom]
+    [locked, onUpdateTable]
   );
 
-  // Calcula lista rectangular de celdas seleccionadas actualmente
-  const selectedCells: TableCellCoord[] = useMemo(() => {
-    if (activeEditingCell) return [activeEditingCell];
-    if (!anchorCell) return [];
-    const target = focusCell || anchorCell;
-    const minR = Math.max(0, Math.min(anchorCell.r, target.r));
-    const maxR = Math.min(table.rows - 1, Math.max(anchorCell.r, target.r));
-    const minC = Math.max(0, Math.min(anchorCell.c, target.c));
-    const maxC = Math.min(table.cols - 1, Math.max(anchorCell.c, target.c));
-    const list: TableCellCoord[] = [];
-    for (let r = minR; r <= maxR; r++) {
-      for (let c = minC; c <= maxC; c++) {
-        list.push({ r, c });
-      }
+  // V1.11.10-5 / V1.11.10-7: Al editar, aplicar formato por lotes o cambiar listas/tipografía, expandir filas si el contenido crece
+  useEffect(() => {
+    if (locked) return;
+    if (activeEditingCell) {
+      const raf = requestAnimationFrame(() => syncMeasuredRowHeights(activeEditingCell.r));
+      return () => cancelAnimationFrame(raf);
     }
-    return list;
-  }, [activeEditingCell, anchorCell, focusCell, table.cols, table.rows]);
+    const raf = requestAnimationFrame(() => syncMeasuredRowHeights());
+    return () => cancelAnimationFrame(raf);
+  }, [
+    locked,
+    activeEditingCell,
+    table.cells,
+    table.colWidths,
+    table.fontSize,
+    table.fontFamily,
+    table.hasHeaderRow,
+    syncMeasuredRowHeights,
+  ]);
 
   const selectedCellSet = useMemo(
-    () => new Set(selectedCells.map((pt) => `${pt.r}:${pt.c}`)),
-    [selectedCells]
+    () => new Set(effectiveSelectedCells.map((pt) => `${pt.r}:${pt.c}`)),
+    [effectiveSelectedCells]
   );
 
-  const primaryCell: TableCellCoord | null = activeEditingCell || anchorCell;
+  const primaryCell: TableCellCoord | null =
+    activeEditingCell || anchorCell || effectiveSelectedCells[0] || null;
   const activeLang: SpellcheckLanguage = table.lang ?? defaultSpellcheckLang;
+
+  // V1.11.10-1: Estilos base memorizados para conservar referencias estables entre celdas no editadas
+  const headerDefaults = useMemo(
+    () => getTableDefaultRunStyle(table, true),
+    [table.fontFamily, table.fontSize, table.color]
+  );
+  const bodyDefaults = useMemo(
+    () => getTableDefaultRunStyle(table, false),
+    [table.fontFamily, table.fontSize, table.color]
+  );
 
   // Paleta de tabla adaptada dinámicamente al tema activo y al color actual del lienzo
   const tableBg = isDarkSurface
@@ -254,7 +586,29 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
     [resolveDisplayColor]
   );
 
-  // Arrastre para ajustar manualmente el ancho de una columna en coordenadas del mundo
+  // Mide la altura mínima real de contenido en una fila para evitar recortar texto al estrechar filas
+  const measureRowMinContentHeight = useCallback((rowIdx: number, cur: TableObject): number => {
+    const tr = rowRefs.current[rowIdx];
+    const rowCells = cur.cells[rowIdx] || [];
+    const hasNonEmpty = rowCells.some((c) => {
+      if (c?.content?.trim()) return true;
+      return (c?.paragraphs || []).some(
+        (p) =>
+          paragraphsToPlainText([p]).trim().length > 0 ||
+          (p.runs || []).some((run) => isMathRun(run))
+      );
+    });
+    if (!hasNonEmpty || !tr) return TABLE_RESIZE_MIN_ROW_HEIGHT;
+    let maxH = TABLE_RESIZE_MIN_ROW_HEIGHT;
+    tr.querySelectorAll('[data-table-cell-measure="1"]').forEach((node) => {
+      if (node instanceof HTMLElement) {
+        maxH = Math.max(maxH, Math.ceil(node.scrollHeight));
+      }
+    });
+    return maxH;
+  }, []);
+
+  // V1.11.10-9: Arrastre fluido con rAF para ajustar únicamente la columna seleccionada
   const startColResize = (e: React.PointerEvent, colIdx: number) => {
     if (locked) return;
     e.preventDefault();
@@ -263,15 +617,16 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
     const startX = e.clientX;
     const snapshot = normalizarTabla(tableRef.current);
     const initialW = snapshot.colWidths[colIdx] ?? 120;
+    setActiveDivider({ kind: 'col', index: colIdx });
 
-    const onMove = (ev: PointerEvent) => {
-      const dxWorld = (ev.clientX - startX) / Math.max(0.15, zoom);
+    let pendingWidth: number | null = null;
+    const flushMove = () => {
+      dividerRafRef.current = null;
+      if (pendingWidth === null) return;
       const nextColWidths = [...snapshot.colWidths];
-      nextColWidths[colIdx] = Math.max(
-        TABLE_COMPACT_MIN_COL_WIDTH,
-        Math.round(initialW + dxWorld)
-      );
-      onUpdateTable(
+      nextColWidths[colIdx] = pendingWidth;
+      pendingWidth = null;
+      onUpdateTableRef.current(
         recomputeTableOuterSize({
           ...tableRef.current,
           colWidths: nextColWidths,
@@ -280,17 +635,43 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
       );
     };
 
-    const onUp = () => {
+    const onMove = (ev: PointerEvent) => {
+      const dxWorld = (ev.clientX - startX) / Math.max(0.15, zoom);
+      pendingWidth = Math.max(TABLE_RESIZE_MIN_COL_WIDTH, Math.round(initialW + dxWorld));
+      if (dividerRafRef.current === null) {
+        dividerRafRef.current = requestAnimationFrame(flushMove);
+      }
+    };
+
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (dividerRafRef.current !== null) {
+        cancelAnimationFrame(dividerRafRef.current);
+        dividerRafRef.current = null;
+      }
+      setActiveDivider(null);
+      setHoveredDivider(null);
+    };
+
+    const onUp = () => {
+      if (pendingWidth !== null) flushMove();
+      cleanup();
       onCommitTableWithSnapshot(snapshot, normalizarTabla(tableRef.current));
+    };
+
+    const onCancel = () => {
+      cleanup();
+      onUpdateTableRef.current(snapshot, false);
     };
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
-  // V1.11.8-16: Arrastre para ajustar manualmente el alto de una fila hasta dimensiones compactas
+  // V1.11.10-9: Arrastre fluido con rAF para ajustar únicamente la fila seleccionada respetando su contenido
   const startRowResize = (e: React.PointerEvent, rowIdx: number) => {
     if (locked) return;
     e.preventDefault();
@@ -299,13 +680,17 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
     const startY = e.clientY;
     const snapshot = normalizarTabla(tableRef.current);
     const initialH = snapshot.rowHeights[rowIdx] ?? 40;
-    const minContentH = TABLE_COMPACT_MIN_ROW_HEIGHT;
+    const minContentH = measureRowMinContentHeight(rowIdx, snapshot);
+    setActiveDivider({ kind: 'row', index: rowIdx });
 
-    const onMove = (ev: PointerEvent) => {
-      const dyWorld = (ev.clientY - startY) / Math.max(0.15, zoom);
+    let pendingHeight: number | null = null;
+    const flushMove = () => {
+      dividerRafRef.current = null;
+      if (pendingHeight === null) return;
       const nextRowHeights = [...snapshot.rowHeights];
-      nextRowHeights[rowIdx] = Math.max(minContentH, Math.round(initialH + dyWorld));
-      onUpdateTable(
+      nextRowHeights[rowIdx] = pendingHeight;
+      pendingHeight = null;
+      onUpdateTableRef.current(
         recomputeTableOuterSize({
           ...tableRef.current,
           rowHeights: nextRowHeights,
@@ -314,14 +699,40 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
       );
     };
 
-    const onUp = () => {
+    const onMove = (ev: PointerEvent) => {
+      const dyWorld = (ev.clientY - startY) / Math.max(0.15, zoom);
+      pendingHeight = Math.max(minContentH, Math.round(initialH + dyWorld));
+      if (dividerRafRef.current === null) {
+        dividerRafRef.current = requestAnimationFrame(flushMove);
+      }
+    };
+
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (dividerRafRef.current !== null) {
+        cancelAnimationFrame(dividerRafRef.current);
+        dividerRafRef.current = null;
+      }
+      setActiveDivider(null);
+      setHoveredDivider(null);
+    };
+
+    const onUp = () => {
+      if (pendingHeight !== null) flushMove();
+      cleanup();
       onCommitTableWithSnapshot(snapshot, normalizarTabla(tableRef.current));
+    };
+
+    const onCancel = () => {
+      cleanup();
+      onUpdateTableRef.current(snapshot, false);
     };
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
   // Mueve la edición a otra celda concreta (y selecciona también su coordenada)
@@ -330,54 +741,12 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
     const clampedC = Math.max(0, Math.min(tableRef.current.cols - 1, c));
     const coord = { r: clampedR, c: clampedC };
     setAnchorCell(coord);
-    setFocusCell(coord);
+    setSelectedCoords([coord]);
     onSetEditingCell(coord);
   };
 
-  // Aplica negrita / cursiva / subrayado / color / alineación sobre celdas seleccionadas o celda en edición
-  const handleQuickFormat = (opts: {
-    stylePatch?: Partial<{ bold: boolean; italic: boolean; underline: boolean; color: string }>;
-    align?: TextAlign;
-    wholeColumn?: boolean;
-  }) => {
-    if (locked) return;
-    // Si hay texto seleccionado dentro de una celda en edición activa, usa el editor enriquecido directamente
-    if (activeEditingCell && activeCellEditorRef?.current && !opts.wholeColumn) {
-      if (opts.stylePatch) {
-        activeCellEditorRef.current.applyStyle(opts.stylePatch, { restoreFocus: true });
-      }
-      if (opts.align) {
-        activeCellEditorRef.current.applyAlign(opts.align, { restoreFocus: true });
-      }
-      return;
-    }
-
-    let targets: TableCellCoord[] = [];
-    if (opts.wholeColumn && primaryCell) {
-      for (let r = 0; r < table.rows; r++) {
-        targets.push({ r, c: primaryCell.c });
-      }
-    } else if (selectedCells.length > 0) {
-      targets = selectedCells;
-    } else {
-      for (let r = 0; r < table.rows; r++) {
-        for (let c = 0; c < table.cols; c++) {
-          targets.push({ r, c });
-        }
-      }
-    }
-
-    onUpdateTable(
-      applyFormattingToTableCells(table, targets, {
-        stylePatch: opts.stylePatch,
-        align: opts.align,
-      }),
-      true
-    );
-  };
-
   // Maneja navegación con Tab, Shift+Tab, Enter y flechas dentro de la celda activa
-  const handleCellKeyDown = (
+  const handleCellKeyDown = useCallback((
     r: number,
     c: number,
     e: React.KeyboardEvent<HTMLDivElement>,
@@ -402,25 +771,24 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
 
       if (e.shiftKey) {
         if (c > 0) {
-          onUpdateTable(updated, false);
+          onUpdateTableRef.current(updated, false);
           focusCellEditor(r, c - 1);
         } else if (r > 0) {
-          onUpdateTable(updated, false);
+          onUpdateTableRef.current(updated, false);
           focusCellEditor(r - 1, updated.cols - 1);
         }
         return true;
       }
 
       if (c + 1 < updated.cols) {
-        onUpdateTable(updated, false);
+        onUpdateTableRef.current(updated, false);
         focusCellEditor(r, c + 1);
       } else if (r + 1 < updated.rows) {
-        onUpdateTable(updated, false);
+        onUpdateTableRef.current(updated, false);
         focusCellEditor(r + 1, 0);
       } else if (updated.rows < TABLE_MAX_ROWS) {
-        // Al pulsar Tab en la última celda agrega una fila nueva en un solo paso de deshacer y salta a ella
         updated = addTableRow(updated);
-        onUpdateTable(updated, true);
+        onUpdateTableRef.current(updated, false);
         focusCellEditor(updated.rows - 1, 0);
       }
       return true;
@@ -435,11 +803,11 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
         curTable.hasHeaderRow && r === 0
       );
       const updated = updateTableCellParagraphs(curTable, r, c, flushed, cellDefaults);
-      onUpdateTable(updated, true);
+      onUpdateTableRef.current(updated, false);
       if (r + 1 < updated.rows) {
         focusCellEditor(r + 1, c);
       } else {
-        onSetEditingCell(null);
+        onSetEditingCellRef.current(null);
       }
       return true;
     }
@@ -483,19 +851,144 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
     }
 
     return false;
-  };
+  }, []);
+
+  // V1.11.10-5: Manejadores estables con soporte de clic, arrastre rectangular, Shift+clic y Ctrl/Cmd+clic
+  const handleCellPointerDown = useCallback(
+    (rIdx: number, cIdx: number, e: React.PointerEvent<HTMLTableCellElement>) => {
+      if (lockedRef.current) return;
+      if (!isSelectedRef.current) return;
+      const curEdit = activeEditingCellRef.current;
+      if (curEdit?.r === rIdx && curEdit?.c === cIdx) {
+        e.stopPropagation();
+        return;
+      }
+      e.stopPropagation();
+      const curTable = tableRef.current;
+      const coord: TableCellCoord = { r: rIdx, c: cIdx };
+      const isCtrlToggle = e.ctrlKey || e.metaKey;
+
+      onSetEditingCellRef.current(null);
+
+      if (e.shiftKey && anchorCellRef.current) {
+        const rect = buildRectCoords(anchorCellRef.current, coord, curTable.rows, curTable.cols);
+        if (isCtrlToggle) {
+          setSelectedCoords(dedupeCoords([...selectedCoordsRef.current, ...rect], curTable.rows, curTable.cols));
+        } else {
+          setSelectedCoords(rect);
+        }
+        setIsSelectingRange(false);
+        return;
+      }
+
+      if (isCtrlToggle) {
+        const exists = selectedCoordsRef.current.some((pt) => pt.r === rIdx && pt.c === cIdx);
+        const nextList = exists
+          ? selectedCoordsRef.current.filter((pt) => !(pt.r === rIdx && pt.c === cIdx))
+          : [...selectedCoordsRef.current, coord];
+        setSelectedCoords(nextList);
+        setAnchorCell(coord);
+        dragBaseCoordsRef.current = nextList;
+        setIsSelectingRange(false);
+        return;
+      }
+
+      setAnchorCell(coord);
+      setSelectedCoords([coord]);
+      dragBaseCoordsRef.current = [];
+      setIsSelectingRange(true);
+    },
+    []
+  );
+
+  const handleCellPointerEnter = useCallback((rIdx: number, cIdx: number) => {
+    if (isSelectingRangeRef.current && !lockedRef.current && anchorCellRef.current) {
+      const curTable = tableRef.current;
+      setSelectedCoords(
+        buildRectCoords(anchorCellRef.current, { r: rIdx, c: cIdx }, curTable.rows, curTable.cols)
+      );
+    }
+  }, []);
+
+  const handleCellDoubleClick = useCallback(
+    (rIdx: number, cIdx: number, e: React.MouseEvent<HTMLTableCellElement>) => {
+      if (lockedRef.current) return;
+      e.stopPropagation();
+      onSelectObjectRef.current();
+      const coord = { r: rIdx, c: cIdx };
+      setAnchorCell(coord);
+      setSelectedCoords([coord]);
+      onSetEditingCellRef.current(coord);
+    },
+    []
+  );
+
+  const handleCellChangeLang = useCallback((nextLang: SpellcheckLanguage) => {
+    onUpdateTableRef.current({ ...tableRef.current, lang: nextLang }, false);
+  }, []);
+
+  const handleCellChangeParagraphs = useCallback(
+    (
+      rIdx: number,
+      cIdx: number,
+      nextParas: RichTextParagraph[],
+      cellDefaults: ResolvedTextRunStyle,
+      recordHistory: boolean
+    ) => {
+      const updated = updateTableCellParagraphs(
+        tableRef.current,
+        rIdx,
+        cIdx,
+        nextParas,
+        cellDefaults
+      );
+      onUpdateTableRef.current(updated, recordHistory);
+      requestAnimationFrame(() => syncMeasuredRowHeights(rIdx));
+    },
+    [syncMeasuredRowHeights]
+  );
+
+  const handleCellPaste = useCallback(
+    (rIdx: number, cIdx: number, plain: string, html: string): boolean => {
+      const res = pasteTabularTextIntoTable(
+        tableRef.current,
+        rIdx,
+        cIdx,
+        plain,
+        html
+      );
+      if (!res) return false;
+      onUpdateTableRef.current(res.table, false);
+      onSetEditingCellRef.current(null);
+      const endR = Math.min(res.table.rows - 1, rIdx + res.matrix.length - 1);
+      const endC = Math.min(
+        res.table.cols - 1,
+        cIdx + Math.max(1, ...res.matrix.map((rowItems) => rowItems.length)) - 1
+      );
+      setAnchorCell({ r: rIdx, c: cIdx });
+      setSelectedCoords(
+        buildRectCoords({ r: rIdx, c: cIdx }, { r: endR, c: endC }, res.table.rows, res.table.cols)
+      );
+      return true;
+    },
+    []
+  );
+
+  const handleFinishEditingCell = useCallback(() => {
+    onSetEditingCellRef.current(null);
+  }, []);
 
   // Maneja borrado de contenido cuando hay varias celdas seleccionadas fuera del modo de escritura
   const handleContainerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (activeEditingCell) return;
     if (
       (e.key === 'Delete' || e.key === 'Backspace') &&
-      selectedCells.length > 1 &&
+      effectiveSelectedCells.length > 0 &&
       !locked
     ) {
       e.preventDefault();
       e.stopPropagation();
-      onUpdateTable(clearTableCellsContent(table, selectedCells), true);
+      onUpdateTable(clearTableCellsContent(table, effectiveSelectedCells), true);
     }
   };
 
@@ -504,22 +997,33 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
     activeEditingCell?.r === table.rows - 1 &&
     activeEditingCell?.c === table.cols - 1;
 
-  // Coordenadas acumuladas para dibujar divisores interactivos sobre los bordes exactos de columnas y filas
-  const colPositions: number[] = [];
-  let accX = 0;
-  for (let c = 0; c < table.cols; c++) {
-    accX += table.colWidths[c] ?? 120;
-    colPositions.push(accX);
-  }
+  // V1.11.10-6 & V1.11.10-10: Coordenadas acumuladas exactas de columnas y filas para rejilla SVG contenida y divisores
+  const { colOffsets, rowOffsets } = useMemo(() => {
+    const cOff: number[] = [0];
+    let accX = 0;
+    for (let c = 0; c < table.cols; c++) {
+      accX += table.colWidths[c] ?? TABLE_RESIZE_MIN_COL_WIDTH;
+      cOff.push(accX);
+    }
+    const rOff: number[] = [0];
+    let accY = 0;
+    for (let r = 0; r < table.rows; r++) {
+      accY += table.rowHeights[r] ?? TABLE_RESIZE_MIN_ROW_HEIGHT;
+      rOff.push(accY);
+    }
+    return { colOffsets: cOff, rowOffsets: rOff };
+  }, [table.colWidths, table.cols, table.rowHeights, table.rows]);
+
+  const colPositions = colOffsets.slice(1);
+  const rowPositions = rowOffsets.slice(1);
 
   return (
     <div
       tabIndex={isSelected ? 0 : -1}
       onKeyDown={handleContainerKeyDown}
       className="relative w-full h-full select-none outline-none"
-      style={{ backgroundColor: tableBg }}
     >
-      {/* Asidero superior izquierdo para arrastrar la tabla fácilmente incluso cuando está seleccionada */}
+      {/* Asidero superior izquierdo para arrastrar toda la tabla incluso cuando está seleccionada */}
       {isSelected && !locked && (
         <div
           data-export-ignore="true"
@@ -535,8 +1039,8 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
         </div>
       )}
 
-      {/* Mini barra contextual de operaciones de tabla cuando está seleccionada */}
-      {isSelected && !locked && (
+      {/* Mini barra contextual compacta de estructura de tabla (se oculta al escribir en una celda para no tapar filas vecinas) */}
+      {isSelected && !locked && !activeEditingCell && (
         <div
           data-export-ignore="true"
           onPointerDown={(e) => e.stopPropagation()}
@@ -581,7 +1085,7 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
               const targetR = primaryCell ? primaryCell.r : table.rows - 1;
               onSetEditingCell(null);
               setAnchorCell(null);
-              setFocusCell(null);
+              setSelectedCoords([]);
               onUpdateTable(removeTableRow(table, targetR), true);
             }}
             title="Eliminar fila actual"
@@ -612,7 +1116,7 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
               const targetC = primaryCell ? primaryCell.c : table.cols - 1;
               onSetEditingCell(null);
               setAnchorCell(null);
-              setFocusCell(null);
+              setSelectedCoords([]);
               onUpdateTable(removeTableCol(table, targetC), true);
             }}
             title="Eliminar columna actual"
@@ -640,72 +1144,16 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
             Encab.
           </button>
 
-          <span className="w-px h-4 bg-slate-200 dark:bg-slate-700" />
-
-          {/* Formato rápido sobre la selección de texto en celda o rango de celdas */}
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => handleQuickFormat({ stylePatch: { bold: true } })}
-            title="Negrita (Ctrl+B)"
-            className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            <Bold className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => handleQuickFormat({ stylePatch: { italic: true } })}
-            title="Cursiva (Ctrl+I)"
-            className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            <Italic className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => handleQuickFormat({ stylePatch: { underline: true } })}
-            title="Subrayado (Ctrl+U)"
-            className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            <Underline className="w-3 h-3" />
-          </button>
-
-          <span className="w-px h-4 bg-slate-200 dark:bg-slate-700" />
-
-          {/* Alineación de celda / selección (o Shift+clic para toda la columna) */}
-          {(
-            [
-              ['left', AlignLeft, 'Alinear a la izquierda (Shift+clic: columna)'],
-              ['center', AlignCenter, 'Centrar (Shift+clic: columna)'],
-              ['right', AlignRight, 'Alinear a la derecha (Shift+clic: columna)'],
-              ['justify', AlignJustify, 'Justificar (Shift+clic: columna)'],
-            ] as const
-          ).map(([al, Icon, tip]) => (
-            <button
-              key={al}
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={(ev) =>
-                handleQuickFormat({ align: al, wholeColumn: ev.shiftKey })
-              }
-              title={tip}
-              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              <Icon className="w-3 h-3" />
-            </button>
-          ))}
-
-          {selectedCells.length > 1 && (
+          {effectiveSelectedCells.length > 0 && (
             <>
               <span className="w-px h-4 bg-slate-200 dark:bg-slate-700" />
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() =>
-                  onUpdateTable(clearTableCellsContent(table, selectedCells), true)
+                  onUpdateTable(clearTableCellsContent(table, effectiveSelectedCells), true)
                 }
-                title={`Vaciar contenido de ${selectedCells.length} celdas seleccionadas`}
+                title={`Vaciar contenido de ${effectiveSelectedCells.length} celda(s)`}
                 className="px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-0.5"
               >
                 <Eraser className="w-3 h-3" />
@@ -731,222 +1179,225 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
       {isSelected && isOnLastCell && !locked && table.rows < TABLE_MAX_ROWS && (
         <div
           data-export-ignore="true"
-          className="no-print absolute -bottom-6 right-0 px-2 py-0.5 rounded bg-slate-900/90 text-white text-[10px] shadow pointer-events-none whitespace-nowrap"
+          className="no-print absolute -bottom-6 right-0 px-2 py-0.5 rounded bg-slate-900/90 text-white text-[10px] shadow pointer-events-none whitespace-nowrap z-30"
         >
           Pulsa Tab para agregar una fila nueva
         </div>
       )}
 
-      {/* Estructura HTML de tabla con dimensiones exactas y escalado limpio para celdas compactas */}
-      <table
-        className="border-collapse table-fixed"
+      {/* V1.11.10-6 & V1.11.10-10: Contenedor recortado al tamaño exacto + cuadrícula SVG compartida */}
+      <div
+        className="relative box-border overflow-hidden"
         style={{
           width: table.width,
           height: table.height,
-          border: `1.5px solid ${borderColor}`,
+          backgroundColor: tableBg,
         }}
       >
-        <colgroup>
-          {table.colWidths.map((w, cIdx) => (
-            <col key={cIdx} style={{ width: w }} />
-          ))}
-        </colgroup>
-        <tbody>
-          {table.cells.map((row, rIdx) => {
-            const isHeader = table.hasHeaderRow && rIdx === 0;
-            const rowH = table.rowHeights[rIdx] ?? TABLE_COMPACT_MIN_ROW_HEIGHT;
+        <table
+          className="border-collapse table-fixed"
+          style={{
+            width: table.width,
+            height: table.height,
+            border: 'none',
+            borderSpacing: 0,
+          }}
+        >
+          <colgroup>
+            {table.colWidths.map((w, cIdx) => (
+              <col key={cIdx} style={{ width: w }} />
+            ))}
+          </colgroup>
+          <tbody>
+            {table.cells.map((row, rIdx) => {
+              const isHeader = table.hasHeaderRow && rIdx === 0;
+              const rowH = table.rowHeights[rIdx] ?? TABLE_RESIZE_MIN_ROW_HEIGHT;
+              return (
+                <tr
+                  key={rIdx}
+                  ref={(el) => {
+                    rowRefs.current[rIdx] = el;
+                  }}
+                  style={{ height: rowH }}
+                >
+                  {row.map((cell, cIdx) => {
+                    const isEditingThisCell =
+                      activeEditingCell?.r === rIdx && activeEditingCell?.c === cIdx;
+                    const isCellInSelection = selectedCellSet.has(`${rIdx}:${cIdx}`);
+                    const defaults = isHeader ? headerDefaults : bodyDefaults;
+                    const colW = table.colWidths[cIdx] ?? TABLE_RESIZE_MIN_COL_WIDTH;
+
+                    return (
+                      <TableCellView
+                        key={cell?.id || `${rIdx}-${cIdx}`}
+                        rIdx={rIdx}
+                        cIdx={cIdx}
+                        cell={cell}
+                        rowH={rowH}
+                        colW={colW}
+                        isHeader={isHeader}
+                        isSelected={isSelected}
+                        isEditingThisCell={isEditingThisCell}
+                        isCellInSelection={isCellInSelection}
+                        headerBg={headerBg}
+                        defaults={defaults}
+                        activeLang={activeLang}
+                        spellcheckEnabled={spellcheckEnabled}
+                        activeCellEditorRef={isEditingThisCell ? activeCellEditorRef : undefined}
+                        resolveCellTextColor={resolveCellTextColor}
+                        onCellPointerDown={handleCellPointerDown}
+                        onCellPointerEnter={handleCellPointerEnter}
+                        onCellDoubleClick={handleCellDoubleClick}
+                        onChangeLang={handleCellChangeLang}
+                        onChangeCellParagraphs={handleCellChangeParagraphs}
+                        onCellKeyDown={handleCellKeyDown}
+                        onCellPaste={handleCellPaste}
+                        onUndo={onUndo}
+                        onRedo={onRedo}
+                        onFinishEditingCell={handleFinishEditingCell}
+                        onRequestEquationEditor={onRequestEquationEditor}
+                        onActiveInlineEquationChange={onActiveInlineEquationChange}
+                        onSelectionSummaryChange={onSelectionSummaryChange}
+                      />
+                    );
+                  })}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+
+        {/* Capa vectorial de bordes compartidos contenida exactamente dentro del marco */}
+        <svg
+          width={table.width}
+          height={table.height}
+          viewBox={`0 0 ${table.width} ${table.height}`}
+          className="pointer-events-none absolute inset-0 z-10"
+        >
+          {/* Aristas horizontales (r = 0..rows, c = 0..cols-1) */}
+          {Array.from({ length: table.rows + 1 }).map((_, r) =>
+            Array.from({ length: table.cols }).map((__, c) => {
+              const edge = table.hBorders?.[`${r}:${c}`];
+              if (edge?.style === 'none') return null;
+              const isOuter = r === 0 || r === table.rows;
+              const strokeW = edge?.width ?? (isOuter ? 1.5 : 1);
+              const strokeStyle = edge?.style ?? 'solid';
+              const strokeColor = edge?.color
+                ? resolveDisplayColor(edge.color)
+                : borderColor;
+              const yRaw = rowOffsets[r] ?? table.height;
+              const y =
+                r === 0
+                  ? Math.min(strokeW / 2, 1.5)
+                  : r === table.rows
+                  ? table.height - Math.min(strokeW / 2, 1.5)
+                  : yRaw;
+              return (
+                <line
+                  key={`hb-${r}-${c}`}
+                  x1={colOffsets[c]}
+                  y1={y}
+                  x2={colOffsets[c + 1]}
+                  y2={y}
+                  stroke={strokeColor}
+                  strokeWidth={strokeW}
+                  strokeDasharray={borderDashArray(strokeStyle, strokeW)}
+                  strokeLinecap={strokeStyle === 'dotted' ? 'round' : 'butt'}
+                />
+              );
+            })
+          )}
+          {/* Aristas verticales (r = 0..rows-1, c = 0..cols) */}
+          {Array.from({ length: table.rows }).map((_, r) =>
+            Array.from({ length: table.cols + 1 }).map((__, c) => {
+              const edge = table.vBorders?.[`${r}:${c}`];
+              if (edge?.style === 'none') return null;
+              const isOuter = c === 0 || c === table.cols;
+              const strokeW = edge?.width ?? (isOuter ? 1.5 : 1);
+              const strokeStyle = edge?.style ?? 'solid';
+              const strokeColor = edge?.color
+                ? resolveDisplayColor(edge.color)
+                : borderColor;
+              const xRaw = colOffsets[c] ?? table.width;
+              const x =
+                c === 0
+                  ? Math.min(strokeW / 2, 1.5)
+                  : c === table.cols
+                  ? table.width - Math.min(strokeW / 2, 1.5)
+                  : xRaw;
+              return (
+                <line
+                  key={`vb-${r}-${c}`}
+                  x1={x}
+                  y1={rowOffsets[r]}
+                  x2={x}
+                  y2={rowOffsets[r + 1]}
+                  stroke={strokeColor}
+                  strokeWidth={strokeW}
+                  strokeDasharray={borderDashArray(strokeStyle, strokeW)}
+                  strokeLinecap={strokeStyle === 'dotted' ? 'round' : 'butt'}
+                />
+              );
+            })
+          )}
+        </svg>
+      </div>
+
+      {/* V1.11.10-9: Divisores de columnas y filas con línea azul visible solo durante hover o arrastre */}
+      {isSelected && !locked && (
+        <div
+          data-export-ignore="true"
+          onPointerLeave={() => {
+            if (!activeDivider) setHoveredDivider(null);
+          }}
+          className="pointer-events-none absolute inset-0 z-20"
+        >
+          {colPositions.map((xPos, colIdx) => {
+            const isHighlighted =
+              (activeDivider?.kind === 'col' && activeDivider.index === colIdx) ||
+              (!activeDivider && hoveredDivider?.kind === 'col' && hoveredDivider.index === colIdx);
             return (
-              <tr
-                key={rIdx}
-                ref={(el) => {
-                  rowRefs.current[rIdx] = el;
+              <div
+                key={`col-res-${colIdx}`}
+                onPointerDown={(e) => startColResize(e, colIdx)}
+                onPointerEnter={() => setHoveredDivider({ kind: 'col', index: colIdx })}
+                onPointerLeave={() => {
+                  setHoveredDivider((cur) =>
+                    cur?.kind === 'col' && cur.index === colIdx ? null : cur
+                  );
                 }}
-                style={{ height: rowH }}
+                title="Arrastrar para ajustar ancho de columna"
+                style={{ left: xPos - 3, top: 0, width: 6, height: table.height }}
+                className="pointer-events-auto absolute cursor-col-resize bg-transparent flex justify-center"
               >
-                {row.map((cell, cIdx) => {
-                  const isEditingThisCell =
-                    activeEditingCell?.r === rIdx && activeEditingCell?.c === cIdx;
-                  const isCellInSelection = selectedCellSet.has(`${rIdx}:${cIdx}`);
-                  const defaults = getTableDefaultRunStyle(table, isHeader);
-                  const safeAlign = cell?.align || 'left';
-                  const paragraphs = normalizarContenidoTexto(
-                    cell?.paragraphs,
-                    defaults,
-                    safeAlign
-                  );
-                  const colW = table.colWidths[cIdx] ?? TABLE_COMPACT_MIN_COL_WIDTH;
-                  const compactTight = rowH < 28 || colW < 48;
-                  const compactScale = compactTight
-                    ? Math.max(0.4, Math.min(1, rowH / 28, colW / 44))
-                    : 1;
-
-                  return (
-                    <td
-                      key={cell?.id || `${rIdx}-${cIdx}`}
-                      onPointerDown={(e) => {
-                        if (locked) return;
-                        // Si la tabla no está seleccionada aún, deja que el clic inicial la seleccione/arrastre
-                        if (!isSelected) return;
-                        if (isEditingThisCell) {
-                          e.stopPropagation();
-                          return;
-                        }
-                        e.stopPropagation();
-                        if (e.shiftKey && anchorCell) {
-                          setFocusCell({ r: rIdx, c: cIdx });
-                        } else {
-                          onSetEditingCell(null);
-                          setAnchorCell({ r: rIdx, c: cIdx });
-                          setFocusCell({ r: rIdx, c: cIdx });
-                          setIsSelectingRange(true);
-                        }
-                      }}
-                      onPointerEnter={() => {
-                        if (isSelectingRange && !locked) {
-                          setFocusCell({ r: rIdx, c: cIdx });
-                        }
-                      }}
-                      onDoubleClick={(e) => {
-                        if (locked) return;
-                        e.stopPropagation();
-                        onSelectObject();
-                        setAnchorCell({ r: rIdx, c: cIdx });
-                        setFocusCell({ r: rIdx, c: cIdx });
-                        onSetEditingCell({ r: rIdx, c: cIdx });
-                      }}
-                      className="relative align-top p-0"
-                      style={{
-                        border: `1px solid ${borderColor}`,
-                        backgroundColor: isHeader ? headerBg : 'transparent',
-                        height: rowH,
-                      }}
-                    >
-                      {/* Resaltado de selección de celda excluido de exportaciones */}
-                      {isSelected && isCellInSelection && !isEditingThisCell && (
-                        <div
-                          data-export-ignore="true"
-                          className="pointer-events-none absolute inset-0 bg-blue-500/15 ring-1 ring-inset ring-blue-500 z-10"
-                        />
-                      )}
-
-                      {isEditingThisCell ? (
-                        <RichTextEditor
-                          ref={activeCellEditorRef}
-                          paragraphs={paragraphs}
-                          defaults={defaults}
-                          defaultAlign={safeAlign}
-                          listStyle="none"
-                          backgroundColor="transparent"
-                          autoWidth={false}
-                          compactCell
-                          lang={activeLang}
-                          spellcheckEnabled={spellcheckEnabled}
-                          showToolbar={true}
-                          showListControls={false}
-                          showDoneButton={true}
-                          autoFocus={true}
-                          placeholderDefaultsToSelectAll={[]}
-                          resolveColor={resolveCellTextColor}
-                          onChangeLang={(nextLang) => {
-                            onUpdateTable({ ...table, lang: nextLang }, true);
-                          }}
-                          onChangeParagraphs={(nextParas, recordHistory) => {
-                            const updated = updateTableCellParagraphs(
-                              tableRef.current,
-                              rIdx,
-                              cIdx,
-                              nextParas,
-                              defaults
-                            );
-                            onUpdateTable(updated, recordHistory);
-                            requestAnimationFrame(() => syncMeasuredRowHeights(rIdx));
-                          }}
-                          onTableCellKeyDown={(ev, info) =>
-                            handleCellKeyDown(rIdx, cIdx, ev, info)
-                          }
-                          onTablePaste={(plain, html) => {
-                            const res = pasteTabularTextIntoTable(
-                              tableRef.current,
-                              rIdx,
-                              cIdx,
-                              plain,
-                              html
-                            );
-                            if (!res) return false;
-                            onUpdateTable(res.table, true);
-                            onSetEditingCell(null);
-                            setAnchorCell({ r: rIdx, c: cIdx });
-                            setFocusCell({
-                              r: Math.min(res.table.rows - 1, rIdx + res.matrix.length - 1),
-                              c: Math.min(
-                                res.table.cols - 1,
-                                cIdx +
-                                  Math.max(
-                                    1,
-                                    ...res.matrix.map((rowItems) => rowItems.length)
-                                  ) -
-                                  1
-                              ),
-                            });
-                            return true;
-                          }}
-                          onUndo={onUndo}
-                          onRedo={onRedo}
-                          onFinish={() => onSetEditingCell(null)}
-                        />
-                      ) : (
-                        <div
-                          className="w-full overflow-hidden"
-                          style={{ height: rowH, maxHeight: rowH }}
-                        >
-                          <RichTextViewer
-                            paragraphs={paragraphs}
-                            defaults={defaults}
-                            defaultAlign={safeAlign}
-                            listStyle="none"
-                            backgroundColor="transparent"
-                            autoWidth={false}
-                            compactCell
-                            compactTight={compactTight}
-                            compactScale={compactScale}
-                            resolveColor={resolveCellTextColor}
-                          />
-                        </div>
-                      )}
-                    </td>
-                  );
-                })}
-              </tr>
+                {isHighlighted && (
+                  <div className="h-full w-[2px] bg-blue-500 pointer-events-none" />
+                )}
+              </div>
             );
           })}
-        </tbody>
-      </table>
-
-      {/* Divisores arrastrables de columnas (excluidos de exportación) */}
-      {isSelected && !locked && (
-        <div data-export-ignore="true" className="pointer-events-none absolute inset-0 z-20">
-          {colPositions.map((xPos, colIdx) => (
-            <div
-              key={`col-res-${colIdx}`}
-              onPointerDown={(e) => startColResize(e, colIdx)}
-              title="Arrastrar para ajustar ancho de columna"
-              style={{ left: xPos - 3, top: 0, width: 6, height: '100%' }}
-              className="pointer-events-auto absolute cursor-col-resize hover:bg-blue-500/35 transition-colors"
-            />
-          ))}
-          {rowRefs.current.slice(0, table.rows).map((_, rowIdx) => {
-            const topPos =
-              table.rowHeights
-                .slice(0, rowIdx + 1)
-                .reduce((a, b) => a + b, 0) - 3;
+          {rowPositions.map((yPos, rowIdx) => {
+            const isHighlighted =
+              (activeDivider?.kind === 'row' && activeDivider.index === rowIdx) ||
+              (!activeDivider && hoveredDivider?.kind === 'row' && hoveredDivider.index === rowIdx);
             return (
               <div
                 key={`row-res-${rowIdx}`}
                 onPointerDown={(e) => startRowResize(e, rowIdx)}
+                onPointerEnter={() => setHoveredDivider({ kind: 'row', index: rowIdx })}
+                onPointerLeave={() => {
+                  setHoveredDivider((cur) =>
+                    cur?.kind === 'row' && cur.index === rowIdx ? null : cur
+                  );
+                }}
                 title="Arrastrar para ajustar alto de fila"
-                style={{ left: 0, top: topPos, width: '100%', height: 6 }}
-                className="pointer-events-auto absolute cursor-row-resize hover:bg-blue-500/35 transition-colors"
-              />
+                style={{ left: 0, top: yPos - 3, width: table.width, height: 6 }}
+                className="pointer-events-auto absolute cursor-row-resize bg-transparent flex items-center"
+              >
+                {isHighlighted && (
+                  <div className="w-full h-[2px] bg-blue-500 pointer-events-none" />
+                )}
+              </div>
             );
           })}
         </div>
@@ -954,4 +1405,3 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
     </div>
   );
 });
-

@@ -1,7 +1,18 @@
 // OPT: 1.1 — Carga diferida de pdfjs-dist, mammoth y xlsx únicamente cuando se importan o abren documentos
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import type { CanvasObject, DocumentObject, ImageObject } from '../types/whiteboard';
+import type {
+  CanvasObject,
+  DocumentObject,
+  ImageObject,
+  SpellcheckLanguage,
+  TableObject,
+  TextFontFamily,
+} from '../types/whiteboard';
 import { uid } from './id';
+import {
+  createTableObjectFromMatrix,
+  parseDelimitedTableText,
+} from './tableUtils';
 
 const SAFE_DOC_TAGS = new Set([
   'p', 'br', 'div', 'span', 'strong', 'b', 'em', 'i', 'u', 's', 'del', 'ins',
@@ -308,12 +319,84 @@ export async function renderPdfPageToDataUrl(
   }
 }
 
+export interface ImportExternalFileOptions {
+  preferTable?: boolean;
+  fontSize?: number;
+  fontFamily?: TextFontFamily;
+  color?: string;
+  lang?: SpellcheckLanguage;
+  onTableTruncated?: (truncatedRows: number, truncatedCols: number) => void;
+}
+
+// V1.11.10-12: Importa matriz tabular desde archivo (.csv / .tsv ligero sin dependencias, o .xlsx/.xls usando xlsx ya instalada)
+export async function readSpreadsheetMatrixFromFile(file: File): Promise<string[][]> {
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.tsv') || file.type === 'text/tab-separated-values') {
+    const text = await readFileAsText(file);
+    return parseDelimitedTableText(text, '\t');
+  }
+  if (lower.endsWith('.csv') || file.type === 'text/csv') {
+    const text = await readFileAsText(file);
+    return parseDelimitedTableText(text);
+  }
+  const buffer = await readFileAsArrayBuffer(file);
+  const XLSX = await import('xlsx');
+  const wb = XLSX.read(buffer, { type: 'array' });
+  for (const sheetName of wb.SheetNames) {
+    const sheet = wb.Sheets[sheetName];
+    if (!sheet) continue;
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1 });
+    const normalized = rows.map((r) =>
+      (Array.isArray(r) ? r : []).map((cell) => (cell == null ? '' : String(cell)))
+    );
+    if (normalized.some((r) => r.some((c) => c.trim().length > 0))) {
+      return normalized;
+    }
+  }
+  return [['']];
+}
+
+// V1.11.10-12: Convierte una hoja activa de un DocumentObject xlsx/csv en una TableObject editable
+export function createTableObjectFromDocumentSheet(
+  doc: DocumentObject,
+  layerId: string,
+  zIndex: number,
+  styleOpts?: {
+    fontSize?: number;
+    fontFamily?: TextFontFamily;
+    color?: string;
+    lang?: SpellcheckLanguage;
+  }
+): {
+  table: TableObject;
+  truncatedRows: number;
+  truncatedCols: number;
+} {
+  const sheets = doc.sheets || [];
+  const activeIdx = doc.activeSheetIndex || 0;
+  const currentSheet = sheets[activeIdx] || sheets[0] || { name: 'Hoja 1', rows: [['']] };
+  const rows = Array.isArray(currentSheet.rows) && currentSheet.rows.length > 0
+    ? currentSheet.rows
+    : [['']];
+  return createTableObjectFromMatrix(rows, {
+    x: doc.x,
+    y: doc.y,
+    layerId,
+    zIndex,
+    fontSize: styleOpts?.fontSize,
+    fontFamily: styleOpts?.fontFamily,
+    color: styleOpts?.color,
+    lang: styleOpts?.lang,
+  });
+}
+
 export async function importExternalFile(
   file: File,
   centerX: number,
   centerY: number,
   layerId: string,
-  zIndex: number
+  zIndex: number,
+  options?: ImportExternalFileOptions
 ): Promise<CanvasObject> {
   const name = file.name;
   const lower = name.toLowerCase();
@@ -411,8 +494,37 @@ export async function importExternalFile(
     return docObj;
   }
 
-  // XLSX / XLS / CSV
-  if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
+  // V1.11.10-12: Archivos tabulares ligeros (.csv / .tsv) se importan directamente como tabla editable (Times New Roman 12)
+  if (
+    lower.endsWith('.csv') ||
+    lower.endsWith('.tsv') ||
+    file.type === 'text/csv' ||
+    file.type === 'text/tab-separated-values' ||
+    (options?.preferTable && (lower.endsWith('.xlsx') || lower.endsWith('.xls')))
+  ) {
+    const matrix = await readSpreadsheetMatrixFromFile(file);
+    const { table, truncatedRows, truncatedCols } = createTableObjectFromMatrix(matrix, {
+      x: centerX,
+      y: centerY,
+      layerId,
+      zIndex,
+      fontSize: options?.fontSize,
+      fontFamily: options?.fontFamily,
+      color: options?.color,
+      lang: options?.lang,
+    });
+    if (truncatedRows > 0 || truncatedCols > 0) {
+      options?.onTableTruncated?.(truncatedRows, truncatedCols);
+    }
+    return {
+      ...table,
+      x: Math.round(centerX - table.width / 2),
+      y: Math.round(centerY - table.height / 2),
+    };
+  }
+
+  // XLSX / XLS (visor multihoja con opción de convertir a tabla editable)
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
     const buffer = await readFileAsArrayBuffer(file);
     // OPT: 1.1 — Carga diferida de xlsx
     const XLSX = await import('xlsx');

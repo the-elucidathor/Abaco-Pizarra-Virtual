@@ -86,12 +86,14 @@ import type {
   Board,
   BoardSheet,
   CanvasObject,
+  DocumentObject,
   EquationObject,
   GraphObject,
   GroupRecord,
   Layer,
   LineKind,
   Point2D,
+  TableObject,
   TextObject,
   ToolId,
   ToolOptions,
@@ -108,6 +110,11 @@ import type {
   InlineEquationRequest,
   RichTextEditorHandle,
 } from './components/RichTextEditor';
+import type { EquationNodeEditorHandle } from './components/nodes/EquationNodeView';
+import {
+  createQuickMarkerBundle,
+  type QuickMarkerKind,
+} from './utils/quickMarkers';
 import { SAFE_MODE_BOOT_KEY } from './components/AppErrorBoundary';
 import {
   type SelectionStyleSummary,
@@ -126,8 +133,12 @@ import {
 } from './utils/richText';
 import {
   createTableObject,
+  createTableObjectFromMatrix,
+  getTableDefaultRunStyle,
   normalizarTabla,
+  parseClipboardTabularMatrix,
   type TableCellCoord,
+  updateTableCellParagraphs,
 } from './utils/tableUtils';
 import { getRememberedTextLang } from './utils/spellcheck/personalDictionary';
 import { clamp, formatDateTime, getObjectsBoundingBox, uid } from './utils/id';
@@ -354,6 +365,8 @@ export default function App() {
     rows: number;
     cols: number;
   } | null>(null);
+  // V1.11.10-4: Marcador rápido pendiente de colocación con 1 clic en el lienzo
+  const [pendingMarkerKind, setPendingMarkerKind] = useState<QuickMarkerKind | null>(null);
   const [equationCursor, setEquationCursor] = useState<MathCursor>({ path: [], offset: 0 });
   // V1.11.8-7d / V1.11.8-8: Subselección en editor de ecuaciones e instantánea para vista previa de color en cinta
   const [equationSelection, setEquationSelection] = useState<MathSelectionRange | null>(null);
@@ -421,12 +434,27 @@ export default function App() {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const equationInputRef = useRef<HTMLInputElement | null>(null);
+  // V1.11.10-1: Referencia imperativa al editor en línea de ecuación para Ctrl+Z/Ctrl+Y interno y puntos de control
+  const equationEditorRef = useRef<EquationNodeEditorHandle | null>(null);
   const activeRichTextEditorRef = useRef<RichTextEditorHandle | null>(null);
   const [richTextSummary, setRichTextSummary] = useState<SelectionStyleSummary | null>(null);
+  const [selectedTableCellsByTableId, setSelectedTableCellsByTableId] = useState<
+    Record<string, TableCellCoord[]>
+  >({});
+  const [clearTableCellSelVersion, setClearTableCellSelVersion] = useState(0);
+  const tableRibbonColorSnapRef = useRef<TableObject | null>(null);
   const cadInputRef = useRef<HTMLInputElement | null>(null);
   const savedGridPatternRef = useRef<Board['backgroundPattern']>('grid');
   const fileImportInputRef = useRef<HTMLInputElement | null>(null);
+  // V1.11.10-12: Selector dedicado para importar tablas desde CSV / TSV / XLSX
+  const tableImportInputRef = useRef<HTMLInputElement | null>(null);
   const pizarraOpenInputRef = useRef<HTMLInputElement | null>(null);
+  const insertTableFromMatrixRef = useRef<
+    ((matrix: string[][], targetWorld?: Point2D | null) => void) | null
+  >(null);
+  const processIncomingFilesRef = useRef<
+    ((files: FileList | File[], worldX?: number, worldY?: number, options?: { preferTable?: boolean }) => Promise<void>) | null
+  >(null);
   const lastPointerStageRef = useRef<Point2D | null>(null);
   const lastResolvedCursorRef = useRef<CadResolvedCursor | null>(null);
   const cursorWorldRef = useRef<Point2D>({ x: 0, y: 0 }); // OPT: 2.6
@@ -638,6 +666,34 @@ export default function App() {
     );
   }, [project]);
 
+  // V1.11.10-1: Referencia vigente del tablero activo, IDs recién creados y snapshots previos a edición para confirmar 1 paso al cerrar
+  const activeBoardRef = useRef<Board>(activeBoard);
+  activeBoardRef.current = activeBoard;
+  const newlyCreatedObjectIdsRef = useRef<Set<string>>(new Set());
+  const equationEditSnapRef = useRef<{
+    id: string;
+    isNew: boolean;
+    objects: CanvasObject[];
+    groups: GroupRecord[];
+    initialSerialized: string;
+  } | null>(null);
+  const textEditSnapRef = useRef<{
+    id: string;
+    isNew: boolean;
+    objects: CanvasObject[];
+    groups: GroupRecord[];
+    initialSerialized: string;
+  } | null>(null);
+  const tableCellEditSnapRef = useRef<{
+    objectId: string;
+    r: number;
+    c: number;
+    isNew: boolean;
+    objects: CanvasObject[];
+    groups: GroupRecord[];
+    initialSerialized: string;
+  } | null>(null);
+
   const selectedObjects = useMemo(() => {
     if (selectedIds.length === 0) return [];
     const selectedSet = new Set(selectedIds);
@@ -671,19 +727,48 @@ export default function App() {
   }, [activeBoard.objects, editingTextId]);
 
   useEffect(() => {
-    if (activeInlineEquation && editingTextId !== activeInlineEquation.objId) {
+    if (
+      activeInlineEquation &&
+      editingTextId !== activeInlineEquation.objId &&
+      editingTableCell?.objectId !== activeInlineEquation.objId
+    ) {
       setActiveInlineEquation(null);
     }
-  }, [activeInlineEquation, editingTextId]);
+  }, [activeInlineEquation, editingTextId, editingTableCell?.objectId]);
 
   useEffect(() => {
     setEquationSelection(null);
     eqRibbonColorSnapRef.current = null;
   }, [editingEquationId]);
 
+  const handleTableSelectedCellsChange = useCallback(
+    (tableId: string, cells: TableCellCoord[]) => {
+      setSelectedTableCellsByTableId((prev) => {
+        const cur = prev[tableId] || [];
+        if (
+          cur.length === cells.length &&
+          cur.every((pt, i) => pt.r === cells[i]?.r && pt.c === cells[i]?.c)
+        ) {
+          return prev;
+        }
+        if (cells.length === 0) {
+          if (!(tableId in prev)) return prev;
+          const next = { ...prev };
+          delete next[tableId];
+          return next;
+        }
+        return { ...prev, [tableId]: cells };
+      });
+    },
+    []
+  );
+
   // V1.11.9-19: Compensa mínimamente panY una única vez al abrir la cinta si el objeto editado quedaría tapado arriba
   useEffect(() => {
-    const editedObj = editingEquation || editingText;
+    const editingTableObj = editingTableCell
+      ? activeBoard.objects.find((o) => o.id === editingTableCell.objectId) || null
+      : null;
+    const editedObj = editingEquation || editingText || editingTableObj;
     if (!editedObj) {
       lastRibbonPanKeyRef.current = null;
       return;
@@ -708,7 +793,7 @@ export default function App() {
     });
     return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editingEquationId, editingTextId, activeBoard.id]);
+  }, [editingEquationId, editingTextId, editingTableCell?.objectId, activeBoard.id]);
 
   const inlineRibbonEquation = useMemo<EquationObject | null>(() => {
     if (!activeInlineEquation || editingEquation) return null;
@@ -912,6 +997,8 @@ export default function App() {
       markDirty = true,
       options?: { persistViewport?: boolean }
     ) => {
+      // V1.11.10-1: Sincroniza inmediatamente la referencia para confirmaciones síncronas al cerrar/cambiar celda
+      activeBoardRef.current = updater(activeBoardRef.current);
       setProject((prev) => ({
         ...prev,
         updatedAt: Date.now(),
@@ -941,13 +1028,13 @@ export default function App() {
       // OPT: 2.7 — Captura estructural segura para evitar JSON.stringify/parse en cada trazo
       const clonedSnap = captureBoardHistorySnapshot(
         snapshotObjects,
-        snapshotGroups ?? ensureGroupsArray(activeBoard.groups),
-        snapshotSheets ?? activeBoard.sheets
+        snapshotGroups ?? ensureGroupsArray(activeBoardRef.current.groups),
+        snapshotSheets ?? activeBoardRef.current.sheets
       );
       setUndoStack((prev) => [...prev.slice(-59), clonedSnap]);
       setRedoStack([]);
     },
-    [activeBoard.groups, activeBoard.sheets]
+    []
   );
 
   // Auto-oculta los avisos discretos después de unos segundos
@@ -1046,6 +1133,10 @@ export default function App() {
 
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
+    equationEditSnapRef.current = null;
+    textEditSnapRef.current = null;
+    tableCellEditSnapRef.current = null;
+    newlyCreatedObjectIdsRef.current.clear();
     const previous = undoStack[undoStack.length - 1];
     // OPT: 2.7
     const currentSnap = captureBoardHistorySnapshot(
@@ -1067,6 +1158,9 @@ export default function App() {
       setEditingTextId(null);
       setSelectedIds([]);
     }
+    setEditingEquationId((prev) =>
+      prev && previous.objects.some((o) => o.id === prev) ? prev : null
+    );
     setEditingTableCell((prev) =>
       prev && previous.objects.some((o) => o.id === prev.objectId) ? prev : null
     );
@@ -1075,6 +1169,10 @@ export default function App() {
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0) return;
+    equationEditSnapRef.current = null;
+    textEditSnapRef.current = null;
+    tableCellEditSnapRef.current = null;
+    newlyCreatedObjectIdsRef.current.clear();
     const next = redoStack[redoStack.length - 1];
     // OPT: 2.7
     const currentSnap = captureBoardHistorySnapshot(
@@ -1096,6 +1194,9 @@ export default function App() {
       setEditingTextId(null);
       setSelectedIds([]);
     }
+    setEditingEquationId((prev) =>
+      prev && next.objects.some((o) => o.id === prev) ? prev : null
+    );
     setEditingTableCell((prev) =>
       prev && next.objects.some((o) => o.id === prev.objectId) ? prev : null
     );
@@ -1104,6 +1205,8 @@ export default function App() {
 
   const handleAddObject = useCallback(
     (obj: CanvasObject) => {
+      // V1.11.10-1: Marca objetos recién creados para no duplicar la entrada en historial al cerrar su edición inicial
+      newlyCreatedObjectIdsRef.current.add(obj.id);
       pushHistory(activeBoard.objects, activeBoard.groups);
       mutateActiveBoard((b) => ({
         ...b,
@@ -1166,6 +1269,15 @@ export default function App() {
         };
       });
       setSelectedIds((prev) => prev.filter((id) => !removeSet.has(id)));
+      if (equationEditSnapRef.current && removeSet.has(equationEditSnapRef.current.id)) {
+        equationEditSnapRef.current = null;
+      }
+      if (textEditSnapRef.current && removeSet.has(textEditSnapRef.current.id)) {
+        textEditSnapRef.current = null;
+      }
+      if (tableCellEditSnapRef.current && removeSet.has(tableCellEditSnapRef.current.objectId)) {
+        tableCellEditSnapRef.current = null;
+      }
       setEditingTextId((prev) => (prev && removeSet.has(prev) ? null : prev));
       setEditingEquationId((prev) => (prev && removeSet.has(prev) ? null : prev));
       setEditingDimensionId((prev) => (prev && removeSet.has(prev) ? null : prev));
@@ -1204,6 +1316,7 @@ export default function App() {
   const handleRepairTextObject = useCallback(
     (id: string) => {
       handleUpdateObjects([id], (o) => repairCorruptedTextObject(o as TextObject), true);
+      if (textEditSnapRef.current?.id === id) textEditSnapRef.current = null;
       setEditingTextId((prev) => (prev === id ? null : prev));
       setErrorToast('Cuadro de texto reparado correctamente.');
     },
@@ -1214,27 +1327,137 @@ export default function App() {
   const handleRepairTableObject = useCallback(
     (id: string) => {
       handleUpdateObjects([id], (o) => normalizarTabla(o), true);
+      if (tableCellEditSnapRef.current?.objectId === id) tableCellEditSnapRef.current = null;
       setEditingTableCell((prev) => (prev && prev.objectId === id ? null : prev));
       setErrorToast('Tabla reparada correctamente.');
     },
     [handleUpdateObjects]
   );
 
-  // OPT: 2.6 — Mantiene estables las referencias de callbacks que atraviesan StaticObjectsLayer hacia cada CanvasObjectItem
-  const handleSetEditingTableCell = useCallback(
-    (tableId: string | null, cell: TableCellCoord | null) => {
-      setEditingTableCell(
-        tableId && cell ? { objectId: tableId, r: cell.r, c: cell.c } : null
-      );
+  // V1.11.10-1: Al abrir/cerrar edición de texto o nota, confirma 1 solo paso en el historial general únicamente si hubo cambios
+  const handleSetEditingTextId = useCallback(
+    (nextId: string | null) => {
+      const prevSnap = textEditSnapRef.current;
+      if (prevSnap && prevSnap.id !== nextId) {
+        try {
+          activeRichTextEditorRef.current?.pushCheckpoint('discrete');
+        } catch {
+          // noop
+        }
+        textEditSnapRef.current = null;
+        const wasNew = prevSnap.isNew;
+        newlyCreatedObjectIdsRef.current.delete(prevSnap.id);
+        if (!wasNew) {
+          const curObj = activeBoardRef.current.objects.find((o) => o.id === prevSnap.id);
+          if (curObj && JSON.stringify(curObj) !== prevSnap.initialSerialized) {
+            pushHistory(prevSnap.objects, prevSnap.groups);
+          }
+        }
+      }
+      if (nextId && textEditSnapRef.current?.id !== nextId) {
+        const isNew = newlyCreatedObjectIdsRef.current.has(nextId);
+        const curBoard = activeBoardRef.current;
+        const curObj = curBoard.objects.find((o) => o.id === nextId);
+        textEditSnapRef.current = {
+          id: nextId,
+          isNew,
+          objects: curBoard.objects,
+          groups: ensureGroupsArray(curBoard.groups),
+          initialSerialized: curObj ? JSON.stringify(curObj) : '',
+        };
+      }
+      setEditingTextId(nextId);
     },
-    []
+    [pushHistory]
   );
 
-  const handleOpenEquationModal = useCallback((eq: EquationObject) => {
-    setEditingEquationId(null);
-    setEquationSelection(null);
-    setEquationModal({ open: true, editing: eq });
-  }, []);
+  // V1.11.10-1: Al abrir/cerrar edición de ecuación, confirma 1 solo paso en el historial general únicamente si hubo cambios
+  const handleSetEditingEquationId = useCallback(
+    (nextId: string | null) => {
+      const prevSnap = equationEditSnapRef.current;
+      if (prevSnap && prevSnap.id !== nextId) {
+        equationEditSnapRef.current = null;
+        const wasNew = prevSnap.isNew;
+        newlyCreatedObjectIdsRef.current.delete(prevSnap.id);
+        if (!wasNew) {
+          const curObj = activeBoardRef.current.objects.find((o) => o.id === prevSnap.id);
+          if (curObj && JSON.stringify(curObj) !== prevSnap.initialSerialized) {
+            pushHistory(prevSnap.objects, prevSnap.groups);
+          }
+        }
+      }
+      if (nextId && equationEditSnapRef.current?.id !== nextId) {
+        const isNew = newlyCreatedObjectIdsRef.current.has(nextId);
+        const curBoard = activeBoardRef.current;
+        const curObj = curBoard.objects.find((o) => o.id === nextId);
+        equationEditSnapRef.current = {
+          id: nextId,
+          isNew,
+          objects: curBoard.objects,
+          groups: ensureGroupsArray(curBoard.groups),
+          initialSerialized: curObj ? JSON.stringify(curObj) : '',
+        };
+      }
+      setEditingEquationId(nextId);
+    },
+    [pushHistory]
+  );
+
+  // OPT: 2.6 / V1.11.10-1: Confirma 1 paso de historial al cerrar o cambiar de celda si la tabla cambió
+  const handleSetEditingTableCell = useCallback(
+    (tableId: string | null, cell: TableCellCoord | null) => {
+      const next = tableId && cell ? { objectId: tableId, r: cell.r, c: cell.c } : null;
+      const prevSnap = tableCellEditSnapRef.current;
+      const sameCell = Boolean(
+        prevSnap &&
+          next &&
+          prevSnap.objectId === next.objectId &&
+          prevSnap.r === next.r &&
+          prevSnap.c === next.c
+      );
+      if (prevSnap && !sameCell) {
+        try {
+          activeRichTextEditorRef.current?.pushCheckpoint('discrete');
+        } catch {
+          // noop
+        }
+        tableCellEditSnapRef.current = null;
+        const wasNew = prevSnap.isNew;
+        newlyCreatedObjectIdsRef.current.delete(prevSnap.objectId);
+        if (!wasNew) {
+          const curObj = activeBoardRef.current.objects.find((o) => o.id === prevSnap.objectId);
+          if (curObj && JSON.stringify(curObj) !== prevSnap.initialSerialized) {
+            pushHistory(prevSnap.objects, prevSnap.groups);
+          }
+        }
+      }
+      if (next && !sameCell) {
+        const isNew = newlyCreatedObjectIdsRef.current.has(next.objectId);
+        const curBoard = activeBoardRef.current;
+        const curObj = curBoard.objects.find((o) => o.id === next.objectId);
+        tableCellEditSnapRef.current = {
+          objectId: next.objectId,
+          r: next.r,
+          c: next.c,
+          isNew,
+          objects: curBoard.objects,
+          groups: ensureGroupsArray(curBoard.groups),
+          initialSerialized: curObj ? JSON.stringify(curObj) : '',
+        };
+      }
+      setEditingTableCell(next);
+    },
+    [pushHistory]
+  );
+
+  const handleOpenEquationModal = useCallback(
+    (eq: EquationObject) => {
+      handleSetEditingEquationId(null);
+      setEquationSelection(null);
+      setEquationModal({ open: true, editing: eq });
+    },
+    [handleSetEditingEquationId]
+  );
 
   const handleRequestTextEquationEditor = useCallback(
     (objId: string, req: InlineEquationRequest) => {
@@ -1417,16 +1640,13 @@ export default function App() {
     }
   }, [selectedObjects, activeBoard.groups, handleDeleteObjects]);
 
-  // V1.11.8-1 / V1.11.8-9: Pegado centrado en el cursor/clic contextual con límites de hoja fija y una sola entrada de historial
+  // V1.11.8-1 / V1.11.8-9 / V1.11.10-12: Pegado centrado en el cursor/clic contextual (objetos internos o tablas/imágenes del portapapeles del sistema)
   const handlePaste = useCallback(
     (
       customSource?: { objects: CanvasObject[]; groups: GroupRecord[] },
       options?: { mode?: 'paste' | 'duplicate'; targetWorld?: Point2D | null }
     ) => {
-      try {
-        const src = customSource || getInternalClipboard();
-        if (!src || src.objects.length === 0) return;
-
+      const pasteInternalSnapshot = (src: { objects: CanvasObject[]; groups: GroupRecord[] }) => {
         const isDuplicate = options?.mode === 'duplicate';
         const srcBox = getObjectsWorldBoundingBox(src.objects);
         let deltaX = 24;
@@ -1522,6 +1742,109 @@ export default function App() {
           groups: [...ensureGroupsArray(b.groups), ...newGroups],
         }));
         setSelectedIds(clones.map((c) => c.id));
+      };
+
+      try {
+        if (customSource) {
+          if (customSource.objects.length === 0) return;
+          pasteInternalSnapshot(customSource);
+          return;
+        }
+
+        const meta = getInternalClipboardMeta();
+        const internalClip = getInternalClipboard();
+        const preferInternal = Boolean(
+          internalClip &&
+            internalClip.objects.length > 0 &&
+            meta.preferInternal &&
+            !meta.blurredSinceCopy
+        );
+
+        if (preferInternal && internalClip) {
+          pasteInternalSnapshot(internalClip);
+          return;
+        }
+
+        // V1.11.10-12: Cuando se pulsa "Pegar aquí" o Editar -> Pegar tras copiar desde Excel/sistema, lee Async Clipboard API
+        const rect = stageRef.current?.getBoundingClientRect();
+        const targetPt: Point2D =
+          options?.targetWorld ??
+          contextMenuWorldRef.current ??
+          lastCanvasCursorWorldRef.current ?? {
+            x: ((rect?.width ?? 900) / 2 - activeBoard.viewport.panX) / activeBoard.viewport.zoom,
+            y: ((rect?.height ?? 600) / 2 - activeBoard.viewport.panY) / activeBoard.viewport.zoom,
+          };
+
+        if (typeof navigator !== 'undefined' && navigator.clipboard) {
+          void (async () => {
+            let clipboardPermissionDenied = false;
+            try {
+              if (typeof navigator.clipboard.read === 'function') {
+                const clipItems = await navigator.clipboard.read();
+                let htmlText = '';
+                let plainText = '';
+                const imgFiles: File[] = [];
+                for (const item of clipItems) {
+                  if (!htmlText && item.types.includes('text/html')) {
+                    const blob = await item.getType('text/html');
+                    htmlText = await blob.text();
+                  }
+                  if (!plainText && item.types.includes('text/plain')) {
+                    const blob = await item.getType('text/plain');
+                    plainText = await blob.text();
+                  }
+                  const imgType = item.types.find((t) => t.startsWith('image/'));
+                  if (imgType) {
+                    const blob = await item.getType(imgType);
+                    const ext = imgType.split('/')[1] || 'png';
+                    imgFiles.push(new File([blob], `pegado.${ext}`, { type: imgType }));
+                  }
+                }
+                const tabularMatrix = parseClipboardTabularMatrix(plainText, htmlText, {
+                  requireTabForPlainText: true,
+                });
+                if (tabularMatrix && insertTableFromMatrixRef.current) {
+                  contextMenuWorldRef.current = null;
+                  markSystemClipboardPreferred();
+                  insertTableFromMatrixRef.current(tabularMatrix, targetPt);
+                  return;
+                }
+                if (imgFiles.length > 0 && processIncomingFilesRef.current) {
+                  contextMenuWorldRef.current = null;
+                  markSystemClipboardPreferred();
+                  await processIncomingFilesRef.current(imgFiles, targetPt.x, targetPt.y);
+                  return;
+                }
+              } else if (typeof navigator.clipboard.readText === 'function') {
+                const plainText = await navigator.clipboard.readText();
+                const tabularMatrix = parseClipboardTabularMatrix(plainText, undefined, {
+                  requireTabForPlainText: true,
+                });
+                if (tabularMatrix && insertTableFromMatrixRef.current) {
+                  contextMenuWorldRef.current = null;
+                  markSystemClipboardPreferred();
+                  insertTableFromMatrixRef.current(tabularMatrix, targetPt);
+                  return;
+                }
+              }
+            } catch {
+              clipboardPermissionDenied = true;
+            }
+
+            if (internalClip && internalClip.objects.length > 0) {
+              pasteInternalSnapshot(internalClip);
+            } else if (clipboardPermissionDenied) {
+              setNoticeToast(
+                'El navegador bloqueó el acceso directo al portapapeles; usa Ctrl+V para pegar desde Excel u otra aplicación.'
+              );
+            }
+          })();
+          return;
+        }
+
+        if (internalClip && internalClip.objects.length > 0) {
+          pasteInternalSnapshot(internalClip);
+        }
       } catch {
         setErrorToast('No se pudieron pegar los elementos seleccionados.');
       }
@@ -1713,46 +2036,52 @@ export default function App() {
     selectedIds,
   ]);
 
-  const syncToolbarToCadCommand = useCallback((cmd: CadCommandId) => {
-    setEditingTextId(null);
-    setEditingEquationId(null);
-    setEditingDimensionId(null);
-    setAreaExportMode(false);
-    if (cmd === 'line') {
-      // V1.11.9-11: Restablece las puntas por defecto de LIN al activar la herramienta desde el historial/CAD
-      setToolOptions((p) => {
-        const defCaps = getDefaultCapsForLineKind(p.lineKind);
-        return {
+  const syncToolbarToCadCommand = useCallback(
+    (cmd: CadCommandId) => {
+      handleSetEditingTextId(null);
+      handleSetEditingEquationId(null);
+      setEditingDimensionId(null);
+      handleSetEditingTableCell(null, null);
+      setPendingMarkerKind(null);
+      setAreaExportMode(false);
+      if (cmd === 'line') {
+        // V1.11.9-11: Restablece las puntas por defecto de LIN al activar la herramienta desde el historial/CAD
+        setToolOptions((p) => {
+          const defCaps = getDefaultCapsForLineKind(p.lineKind);
+          return {
+            ...p,
+            lineStartCap: defCaps.startCap,
+            lineEndCap: defCaps.endCap,
+          };
+        });
+        setActiveTool('line');
+      } else if (cmd === 'pline') {
+        // V1.11.9-11: Restablece las puntas por defecto de PL ('none') al iniciar polilínea
+        setToolOptions((p) => ({
           ...p,
-          lineStartCap: defCaps.startCap,
-          lineEndCap: defCaps.endCap,
-        };
-      });
-      setActiveTool('line');
-    } else if (cmd === 'pline') {
-      // V1.11.9-11: Restablece las puntas por defecto de PL ('none') al iniciar polilínea
-      setToolOptions((p) => ({
-        ...p,
-        shapeKind: 'polyline',
-        lineStartCap: 'none',
-        lineEndCap: 'none',
-      }));
-      setActiveTool('shape');
-    } else if (
-      cmd === 'rectangle' ||
-      cmd === 'circle' ||
-      cmd === 'arc' ||
-      cmd === 'polygon'
-    ) {
-      setToolOptions((p) => ({ ...p, shapeKind: cmd }));
-      setActiveTool('shape');
-    } else {
-      setActiveTool('select');
-    }
-  }, []);
+          shapeKind: 'polyline',
+          lineStartCap: 'none',
+          lineEndCap: 'none',
+        }));
+        setActiveTool('shape');
+      } else if (
+        cmd === 'rectangle' ||
+        cmd === 'circle' ||
+        cmd === 'arc' ||
+        cmd === 'polygon'
+      ) {
+        setToolOptions((p) => ({ ...p, shapeKind: cmd }));
+        setActiveTool('shape');
+      } else {
+        setActiveTool('select');
+      }
+    },
+    [handleSetEditingEquationId, handleSetEditingTableCell, handleSetEditingTextId]
+  );
 
   // V1.11.9-10 / V1.11.9-11: Selecciona tipo de línea sincronizando estilo y restableciendo sus puntas por defecto
   const handleSelectLineKind = useCallback((kind: LineKind) => {
+    setPendingMarkerKind(null);
     setCadSession(INITIAL_CAD_SESSION);
     setCadInputValue('');
     setToolOptions((p) => {
@@ -1771,26 +2100,30 @@ export default function App() {
   }, []);
 
   // V1.11.9-11: Aplica una variante rápida de línea con puntas desde barra lateral, menú Insertar o inspector
-  const handleSelectLineVariant = useCallback((variantId: LineQuickVariantId) => {
-    const variant = LINE_QUICK_VARIANTS.find((v) => v.id === variantId);
-    if (!variant) return;
-    setEditingTextId(null);
-    setEditingEquationId(null);
-    setEditingDimensionId(null);
-    setEditingTableCell(null);
-    setPendingTableSize(null);
-    setAreaExportMode(false);
-    setCadSession(INITIAL_CAD_SESSION);
-    setCadInputValue('');
-    setToolOptions((p) => ({
-      ...p,
-      lineKind: variant.lineKind,
-      shapeStrokeStyle: variant.strokeStyle,
-      lineStartCap: variant.startCap,
-      lineEndCap: variant.endCap,
-    }));
-    setActiveTool('line');
-  }, []);
+  const handleSelectLineVariant = useCallback(
+    (variantId: LineQuickVariantId) => {
+      const variant = LINE_QUICK_VARIANTS.find((v) => v.id === variantId);
+      if (!variant) return;
+      handleSetEditingTextId(null);
+      handleSetEditingEquationId(null);
+      setEditingDimensionId(null);
+      handleSetEditingTableCell(null, null);
+      setPendingTableSize(null);
+      setPendingMarkerKind(null);
+      setAreaExportMode(false);
+      setCadSession(INITIAL_CAD_SESSION);
+      setCadInputValue('');
+      setToolOptions((p) => ({
+        ...p,
+        lineKind: variant.lineKind,
+        shapeStrokeStyle: variant.strokeStyle,
+        lineStartCap: variant.startCap,
+        lineEndCap: variant.endCap,
+      }));
+      setActiveTool('line');
+    },
+    [handleSetEditingEquationId, handleSetEditingTableCell, handleSetEditingTextId]
+  );
 
   const buildCadCtx = useCallback(
     () => ({
@@ -2397,6 +2730,9 @@ export default function App() {
         });
 
         setSelectedIds([]);
+        equationEditSnapRef.current = null;
+        textEditSnapRef.current = null;
+        tableCellEditSnapRef.current = null;
         setEditingTextId(null);
         setEditingEquationId(null);
         setEditingDimensionId(null);
@@ -2474,6 +2810,9 @@ export default function App() {
         });
 
         setSelectedIds([]);
+        equationEditSnapRef.current = null;
+        textEditSnapRef.current = null;
+        tableCellEditSnapRef.current = null;
         setEditingTextId(null);
         setEditingEquationId(null);
         setEditingDimensionId(null);
@@ -2562,6 +2901,15 @@ export default function App() {
       });
 
       setSelectedIds((prev) => prev.filter((id) => !removedIds.has(id)));
+      if (equationEditSnapRef.current && removedIds.has(equationEditSnapRef.current.id)) {
+        equationEditSnapRef.current = null;
+      }
+      if (textEditSnapRef.current && removedIds.has(textEditSnapRef.current.id)) {
+        textEditSnapRef.current = null;
+      }
+      if (tableCellEditSnapRef.current && removedIds.has(tableCellEditSnapRef.current.objectId)) {
+        tableCellEditSnapRef.current = null;
+      }
       setEditingTextId((prev) => (prev && removedIds.has(prev) ? null : prev));
       setEditingEquationId((prev) => (prev && removedIds.has(prev) ? null : prev));
       setEditingDimensionId((prev) => (prev && removedIds.has(prev) ? null : prev));
@@ -2623,19 +2971,24 @@ export default function App() {
       color: toolOptions.textColor || '#0f172a',
       backgroundColor: 'transparent',
     };
+    handleSetEditingTextId(null);
+    handleSetEditingTableCell(null, null);
+    setPendingMarkerKind(null);
     handleAddObject(newEq);
     setSelectedIds([newEq.id]);
-    setEditingTextId(null);
     setAreaExportMode(false);
     setEquationCursor({ path: [], offset: 0 });
     setEquationSelection(null);
-    setEditingEquationId(newEq.id);
+    handleSetEditingEquationId(newEq.id);
     setActiveTool('select');
   }, [
     activeBoard.activeLayerId,
     activeBoard.objects,
     getViewportCenterWorld,
     handleAddObject,
+    handleSetEditingEquationId,
+    handleSetEditingTableCell,
+    handleSetEditingTextId,
     toolOptions.textColor,
   ]);
 
@@ -2680,15 +3033,21 @@ export default function App() {
         'left'
       ),
     };
+    handleSetEditingEquationId(null);
+    handleSetEditingTableCell(null, null);
+    setPendingMarkerKind(null);
     handleAddObject(obj);
     setSelectedIds([obj.id]);
-    setEditingTextId(obj.id);
+    handleSetEditingTextId(obj.id);
     setActiveTool('select');
   }, [
     activeBoard.activeLayerId,
     activeBoard.objects,
     getViewportCenterWorld,
     handleAddObject,
+    handleSetEditingEquationId,
+    handleSetEditingTableCell,
+    handleSetEditingTextId,
     settings.spellcheckDefaultLang,
     toolOptions.textColor,
     toolOptions.textFontSize,
@@ -2713,15 +3072,21 @@ export default function App() {
       textColor: '#1e293b',
       fontSize: 14,
     };
+    handleSetEditingEquationId(null);
+    handleSetEditingTableCell(null, null);
+    setPendingMarkerKind(null);
     handleAddObject(obj);
     setSelectedIds([obj.id]);
-    setEditingTextId(obj.id);
+    handleSetEditingTextId(obj.id);
     setActiveTool('select');
   }, [
     activeBoard.activeLayerId,
     activeBoard.objects,
     getViewportCenterWorld,
     handleAddObject,
+    handleSetEditingEquationId,
+    handleSetEditingTableCell,
+    handleSetEditingTextId,
     toolOptions.stickyColor,
   ]);
 
@@ -2730,6 +3095,7 @@ export default function App() {
     (rows: number, cols: number, mode: 'center' | 'click' = 'center', worldPos?: Point2D) => {
       const safeR = Math.max(1, Math.min(30, Math.round(rows || 3)));
       const safeC = Math.max(1, Math.min(15, Math.round(cols || 3)));
+      setPendingMarkerKind(null);
       if (mode === 'click' && !worldPos) {
         setPendingTableSize({ rows: safeR, cols: safeC });
         setCadSession(INITIAL_CAD_SESSION);
@@ -2746,7 +3112,9 @@ export default function App() {
         x: center.x,
         y: center.y,
         zIndex: maxZ,
-        fontSize: toolOptions.textFontSize,
+        // V1.11.10-5: Tablas nuevas inician por defecto en Times New Roman 12
+        fontFamily: 'times',
+        fontSize: 12,
         color: toolOptions.textColor,
         lang: getRememberedTextLang(settings.spellcheckDefaultLang),
       });
@@ -2758,13 +3126,13 @@ export default function App() {
             x: Math.round(center.x - tbl.width / 2),
             y: Math.round(center.y - tbl.height / 2),
           };
+      handleSetEditingTextId(null);
+      handleSetEditingEquationId(null);
+      setEditingDimensionId(null);
       handleAddObject(finalTbl);
       setPendingTableSize(null);
       setSelectedIds([finalTbl.id]);
-      setEditingTextId(null);
-      setEditingEquationId(null);
-      setEditingDimensionId(null);
-      setEditingTableCell({ objectId: finalTbl.id, r: 0, c: 0 });
+      handleSetEditingTableCell(finalTbl.id, { r: 0, c: 0 });
       setActiveTool('select');
     },
     [
@@ -2772,10 +3140,59 @@ export default function App() {
       activeBoard.objects,
       getViewportCenterWorld,
       handleAddObject,
+      handleSetEditingEquationId,
+      handleSetEditingTableCell,
+      handleSetEditingTextId,
       settings.spellcheckDefaultLang,
       toolOptions.textColor,
       toolOptions.textFontSize,
     ]
+  );
+
+  // V1.11.10-4: Selecciona un marcador rápido para insertarlo con 1 clic en el lienzo
+  const handleSelectPendingMarker = useCallback(
+    (kind: QuickMarkerKind) => {
+      handleSetEditingTextId(null);
+      handleSetEditingEquationId(null);
+      setEditingDimensionId(null);
+      handleSetEditingTableCell(null, null);
+      setPendingTableSize(null);
+      setAreaExportMode(false);
+      setCadSession(INITIAL_CAD_SESSION);
+      setCadInputValue('');
+      setActiveTool('select');
+      setPendingMarkerKind(kind);
+    },
+    [handleSetEditingEquationId, handleSetEditingTableCell, handleSetEditingTextId]
+  );
+
+  // V1.11.10-4: Coloca el marcador rápido con 1 clic en la coordenada indicada (encima de cualquier elemento)
+  const handlePlacePendingMarker = useCallback(
+    (worldPt: Point2D) => {
+      if (!pendingMarkerKind) return;
+      const board = activeBoardRef.current;
+      const maxZ = board.objects.reduce((m, o) => Math.max(m, o.zIndex), 0);
+      const bundle = createQuickMarkerBundle(pendingMarkerKind, worldPt, {
+        layerId: board.activeLayerId,
+        zIndex: maxZ + 1,
+        toolOptions,
+      });
+      pushHistory(board.objects, board.groups);
+      mutateActiveBoard((b) => ({
+        ...b,
+        objects: recomputeAssociativeDimensions(
+          [...b.objects, ...bundle.objects],
+          cadConfig
+        ),
+        groups: bundle.group
+          ? [...ensureGroupsArray(b.groups), bundle.group]
+          : b.groups,
+      }));
+      setSelectedIds(bundle.selectedIds);
+      setPendingMarkerKind(null);
+      setActiveTool('select');
+    },
+    [cadConfig, mutateActiveBoard, pendingMarkerKind, pushHistory, toolOptions]
   );
 
   const handleCreatePolylineFromSelection = useCallback(() => {
@@ -2913,6 +3330,7 @@ export default function App() {
   const insertEquationSnippet = useCallback(
     (snippet: string) => {
       if (!editingEquation) return;
+      equationEditorRef.current?.pushCheckpoint('discrete');
       const next = applySnippetAtCursor(editingEquation.latex, equationCursor, snippet);
       handleUpdateObjects(
         [editingEquation.id],
@@ -2921,7 +3339,7 @@ export default function App() {
       );
       setEquationCursor(next.cursor);
       requestAnimationFrame(() => {
-        equationInputRef.current?.focus();
+        equationInputRef.current?.focus({ preventScroll: true });
       });
     },
     [editingEquation, equationCursor, handleUpdateObjects]
@@ -2931,13 +3349,168 @@ export default function App() {
     if (!editingEquation) return;
     setEquationCursor(jumpToNextSlotCursor(editingEquation.latex, equationCursor, false));
     requestAnimationFrame(() => {
-      equationInputRef.current?.focus();
+      equationInputRef.current?.focus({ preventScroll: true });
     });
   }, [editingEquation, equationCursor]);
 
-  // Import external files (via drop, button, or clipboard image paste)
+  // V1.11.10-12: Inserta una tabla editable construida desde Excel / CSV / portapapeles en una sola acción de historial
+  const insertTableFromMatrix = useCallback(
+    (matrix: string[][], targetWorld?: Point2D | null) => {
+      const board = activeBoardRef.current;
+      const rect = stageRef.current?.getBoundingClientRect();
+      const fallbackCenter: Point2D = {
+        x: ((rect?.width ?? 900) / 2 - board.viewport.panX) / board.viewport.zoom,
+        y: ((rect?.height ?? 600) / 2 - board.viewport.panY) / board.viewport.zoom,
+      };
+      const center =
+        targetWorld ??
+        contextMenuWorldRef.current ??
+        lastCanvasCursorWorldRef.current ??
+        fallbackCenter;
+      contextMenuWorldRef.current = null;
+
+      const maxZ = board.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
+      const { table, truncatedRows, truncatedCols } = createTableObjectFromMatrix(matrix, {
+        x: center.x,
+        y: center.y,
+        layerId: board.activeLayerId,
+        zIndex: maxZ,
+        fontFamily: 'times',
+        fontSize: 12,
+        color: toolOptions.textColor,
+        lang: getRememberedTextLang(settings.spellcheckDefaultLang),
+      });
+
+      let x = Math.round(center.x - table.width / 2);
+      let y = Math.round(center.y - table.height / 2);
+
+      if (isFixedSizeBoard(board) && board.pageWidth && board.pageHeight) {
+        const sheets = normalizarHojas(board);
+        const sheetIdx = findClosestSheetIndexForWorldY(
+          center.y,
+          sheets.length,
+          board.pageHeight
+        );
+        const sheetTop = getSheetY(sheetIdx, board.pageHeight);
+        const sheetSettings = normalizarAjustesHoja(board);
+        let minX = 0;
+        let minY = sheetTop;
+        let maxX = board.pageWidth;
+        let maxY = sheetTop + board.pageHeight;
+
+        if (sheetSettings.showFrame && sheetSettings.clipToFrame) {
+          const frame = computePageFrameGeometry(
+            board.pageWidth,
+            board.pageHeight,
+            board.gridSize || 28,
+            sheetSettings.frameMarginMm,
+            board.backgroundPattern
+          );
+          minX = frame.x;
+          minY = sheetTop + frame.y;
+          maxX = frame.x + frame.width;
+          maxY = sheetTop + frame.y + frame.height;
+        }
+
+        x = maxX - minX >= table.width ? clamp(x, minX, maxX - table.width) : minX;
+        y = maxY - minY >= table.height ? clamp(y, minY, maxY - table.height) : minY;
+      }
+
+      const finalTable: TableObject = { ...table, x, y };
+      handleSetEditingTextId(null);
+      handleSetEditingEquationId(null);
+      setEditingDimensionId(null);
+      handleSetEditingTableCell(null, null);
+      setPendingTableSize(null);
+      setPendingMarkerKind(null);
+      handleAddObject(finalTable);
+      setSelectedIds([finalTable.id]);
+      setActiveTool('select');
+
+      if (truncatedRows > 0 || truncatedCols > 0) {
+        setNoticeToast(
+          `Tabla pegada/importada (máx. 30 filas × 15 columnas). Se omitieron ${truncatedRows} fila(s) y ${truncatedCols} columna(s) adicionales.`
+        );
+      }
+    },
+    [
+      handleAddObject,
+      handleSetEditingEquationId,
+      handleSetEditingTableCell,
+      handleSetEditingTextId,
+      settings.spellcheckDefaultLang,
+      toolOptions.textColor,
+    ]
+  );
+  insertTableFromMatrixRef.current = insertTableFromMatrix;
+
+  // V1.11.10-12: Convierte la hoja activa de un documento XLSX en tabla editable con una sola acción de historial
+  const handleConvertDocumentToTable = useCallback(
+    async (docId: string) => {
+      const board = activeBoardRef.current;
+      const doc = board.objects.find(
+        (o): o is DocumentObject =>
+          o.id === docId && o.type === 'document' && o.docKind === 'xlsx'
+      );
+      if (!doc || doc.locked || doc.isReferenceBackground) return;
+      try {
+        const { createTableObjectFromDocumentSheet } = await import('./utils/documentImporter');
+        const maxZ = board.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
+        const { table, truncatedRows, truncatedCols } = createTableObjectFromDocumentSheet(
+          doc,
+          board.activeLayerId,
+          Math.max(maxZ, doc.zIndex),
+          {
+            fontFamily: 'times',
+            fontSize: 12,
+            color: toolOptions.textColor,
+            lang: getRememberedTextLang(settings.spellcheckDefaultLang),
+          }
+        );
+        const curBoard = activeBoardRef.current;
+        if (!curBoard.objects.some((o) => o.id === docId)) return;
+        handleSetEditingTextId(null);
+        handleSetEditingEquationId(null);
+        setEditingDimensionId(null);
+        handleSetEditingTableCell(null, null);
+        pushHistory(curBoard.objects, curBoard.groups);
+        mutateActiveBoard((b) => ({
+          ...b,
+          objects: recomputeAssociativeDimensions(
+            b.objects.map((o) => (o.id === docId ? table : o)),
+            cadConfig
+          ),
+        }));
+        setSelectedIds([table.id]);
+        if (truncatedRows > 0 || truncatedCols > 0) {
+          setNoticeToast(
+            `Hoja convertida a tabla editable (máx. 30 × 15). Se omitieron ${truncatedRows} fila(s) y ${truncatedCols} columna(s) adicionales.`
+          );
+        }
+      } catch {
+        setErrorToast('No se pudo convertir la hoja de cálculo en una tabla editable.');
+      }
+    },
+    [
+      cadConfig,
+      handleSetEditingEquationId,
+      handleSetEditingTableCell,
+      handleSetEditingTextId,
+      mutateActiveBoard,
+      pushHistory,
+      settings.spellcheckDefaultLang,
+      toolOptions.textColor,
+    ]
+  );
+
+  // Import external files (via drop, button, table import, or clipboard image paste)
   const processIncomingFiles = useCallback(
-    async (files: FileList | File[], worldX?: number, worldY?: number) => {
+    async (
+      files: FileList | File[],
+      worldX?: number,
+      worldY?: number,
+      options?: { preferTable?: boolean }
+    ) => {
       // OPT: 1.1 — Carga diferida del importador de archivos solo al importar
       const { importExternalFile } = await import('./utils/documentImporter');
       const center =
@@ -2945,6 +3518,7 @@ export default function App() {
           ? { x: worldX, y: worldY }
           : getViewportCenterWorld();
       let z = activeBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
+      let truncWarning: { rows: number; cols: number } | null = null;
 
       const list = Array.from(files);
       for (let i = 0; i < list.length; i++) {
@@ -2954,7 +3528,17 @@ export default function App() {
             center.x + i * 32,
             center.y + i * 32,
             activeBoard.activeLayerId,
-            z++
+            z++,
+            {
+              preferTable: options?.preferTable,
+              fontFamily: 'times',
+              fontSize: 12,
+              color: toolOptions.textColor,
+              lang: getRememberedTextLang(settings.spellcheckDefaultLang),
+              onTableTruncated: (rows, cols) => {
+                truncWarning = { rows, cols };
+              },
+            }
           );
           handleAddObject(obj);
           setSelectedIds([obj.id]);
@@ -2964,9 +3548,23 @@ export default function App() {
           );
         }
       }
+      if (truncWarning) {
+        const w = truncWarning as { rows: number; cols: number };
+        setNoticeToast(
+          `Tabla importada (máx. 30 × 15). Se omitieron ${w.rows} fila(s) y ${w.cols} columna(s) adicionales.`
+        );
+      }
     },
-    [activeBoard.activeLayerId, activeBoard.objects, getViewportCenterWorld, handleAddObject]
+    [
+      activeBoard.activeLayerId,
+      activeBoard.objects,
+      getViewportCenterWorld,
+      handleAddObject,
+      settings.spellcheckDefaultLang,
+      toolOptions.textColor,
+    ]
   );
+  processIncomingFilesRef.current = processIncomingFiles;
 
   // V1.11.8-1: Sincronización de eventos externos del portapapeles (capturas PNG internas o cambio de ventana)
   useEffect(() => {
@@ -2984,7 +3582,7 @@ export default function App() {
     };
   }, []);
 
-  // Paste images/screenshots or internal whiteboard elements prioritizing the most recent copy source
+  // Paste Excel tables, images/screenshots, or internal whiteboard elements prioritizing the most recent copy source
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -2998,7 +3596,27 @@ export default function App() {
 
       const meta = getInternalClipboardMeta();
       const internalClip = getInternalClipboard();
-      const plainText = (e.clipboardData?.getData('text/plain') || '').trim();
+      const rawPlainText = e.clipboardData?.getData('text/plain') || '';
+      const plainText = rawPlainText.trim();
+      const htmlText = e.clipboardData?.getData('text/html') || '';
+      const shouldPreferInternal = Boolean(
+        internalClip &&
+          internalClip.objects.length > 0 &&
+          meta.preferInternal &&
+          !meta.blurredSinceCopy
+      );
+
+      // V1.11.10-12: Detectar tabla copiada desde Excel / hoja de cálculo antes de revisar imágenes (Excel suele adjuntar PNG + HTML/TSV)
+      const tabularMatrix = parseClipboardTabularMatrix(rawPlainText, htmlText, {
+        requireTabForPlainText: true,
+      });
+      if (!shouldPreferInternal && tabularMatrix) {
+        e.preventDefault();
+        markSystemClipboardPreferred();
+        const targetPt = lastCanvasCursorWorldRef.current;
+        insertTableFromMatrix(tabularMatrix, targetPt);
+        return;
+      }
 
       const items = e.clipboardData?.items;
       const imageFiles: File[] = [];
@@ -3045,14 +3663,14 @@ export default function App() {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [editingTableCell, handlePaste, processIncomingFiles]);
+  }, [editingTableCell, handlePaste, insertTableFromMatrix, processIncomingFiles]);
 
   // Cierra la edición de celda si la tabla deja de estar seleccionada
   useEffect(() => {
     if (editingTableCell && !selectedIds.includes(editingTableCell.objectId)) {
-      setEditingTableCell(null);
+      handleSetEditingTableCell(null, null);
     }
-  }, [editingTableCell, selectedIds]);
+  }, [editingTableCell, handleSetEditingTableCell, selectedIds]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -3128,13 +3746,73 @@ export default function App() {
       }
 
       const target = e.target as HTMLElement | null;
-      const isInput =
+      const isTextInput =
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
           target.isContentEditable);
-      if (isInput) return;
+      if (isTextInput) return;
+
+      const ctrl = e.ctrlKey || e.metaKey;
+      const hasActiveInlineEditor = Boolean(
+        editingTextId || editingEquationId || editingDimensionId || editingTableCell
+      );
+
+      // V1.11.10-1 / V1.11.10-3: Si hay un editor en línea abierto y el foco se movió fuera del campo (p. ej. cinta/select/body),
+      // redirige Ctrl+Z / Ctrl+Y al editor activo y bloquea los atajos globales del lienzo
+      if (hasActiveInlineEditor) {
+        const keyLower = e.key.toLowerCase();
+        if (ctrl && (keyLower === 'z' || keyLower === 'y')) {
+          e.preventDefault();
+          if (editingEquationId) {
+            if (keyLower === 'z' && !e.shiftKey) {
+              equationEditorRef.current?.undo();
+            } else {
+              equationEditorRef.current?.redo();
+            }
+            equationInputRef.current?.focus({ preventScroll: true });
+          } else if (editingTextId || editingTableCell) {
+            if (keyLower === 'z' && !e.shiftKey) {
+              activeRichTextEditorRef.current?.undo();
+            } else {
+              activeRichTextEditorRef.current?.redo();
+            }
+            activeRichTextEditorRef.current?.focus();
+          }
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          handleSetEditingEquationId(null);
+          handleSetEditingTextId(null);
+          setEditingDimensionId(null);
+          handleSetEditingTableCell(null, null);
+          return;
+        }
+        return;
+      }
+
+      if (target && target.tagName === 'SELECT') return;
+
+      // V1.11.10-4: Esc cancela el modo de inserción de marcador rápido
+      if (e.key === 'Escape' && pendingMarkerKind) {
+        e.preventDefault();
+        setPendingMarkerKind(null);
+        return;
+      }
+
+      // V1.11.10-5: Esc limpia selección de celdas de tabla cuando no hay edición de texto activa
+      if (
+        e.key === 'Escape' &&
+        !hasActiveInlineEditor &&
+        selectedObjects.length === 1 &&
+        selectedObjects[0].type === 'table' &&
+        (selectedTableCellsByTableId[selectedObjects[0].id]?.length ?? 0) > 0
+      ) {
+        e.preventDefault();
+        setClearTableCellSelVersion((v) => v + 1);
+        return;
+      }
 
       if (quickCmdOpen) {
         if (e.key === 'Escape') {
@@ -3144,7 +3822,6 @@ export default function App() {
         return;
       }
 
-      const ctrl = e.ctrlKey || e.metaKey;
       const anyBlockingModal =
         showSettingsModal ||
         showExportModal ||
@@ -3174,20 +3851,20 @@ export default function App() {
         if (e.key === 'Backspace') {
           e.preventDefault();
           setCadInputValue((v) => v.slice(0, -1));
-          cadInputRef.current?.focus();
+          cadInputRef.current?.focus({ preventScroll: true });
           return;
         }
         if (e.key.length === 1 && /^[0-9a-zA-Z@<.,;+\-*]$/.test(e.key)) {
           e.preventDefault();
           setCadInputValue((v) => v + e.key);
-          cadInputRef.current?.focus();
+          cadInputRef.current?.focus({ preventScroll: true });
           return;
         }
       }
 
       if (!ctrl && !e.altKey && (e.key === '/' || e.key === ':')) {
         e.preventDefault();
-        cadInputRef.current?.focus();
+        cadInputRef.current?.focus({ preventScroll: true });
         return;
       }
 
@@ -3360,46 +4037,57 @@ export default function App() {
       if (!ctrl && !e.altKey) {
         switch (e.key.toLowerCase()) {
           case 'v':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('select');
             break;
           case 'h':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('hand');
             break;
           case 'p':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('pen');
             break;
           case 'e':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('eraser');
             break;
           case 't':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('text');
             break;
           case 's':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('shape');
             break;
           case 'l':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('line');
             break;
           case 'c':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('cut');
             break;
           case 'n':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('sticky');
             break;
           case 'm':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             startLiveEquation();
             break;
           case 'g':
+            setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
             setGraphModal({ open: true, editing: null });
             break;
@@ -3434,6 +4122,10 @@ export default function App() {
     pushHistory,
     handleUpdateObjects,
     handleDeleteObjects,
+    handleSetEditingEquationId,
+    handleSetEditingTableCell,
+    handleSetEditingTextId,
+    pendingMarkerKind,
     startLiveEquation,
     quickCmdOpen,
     showSettingsModal,
@@ -3716,11 +4408,14 @@ export default function App() {
               .catch(() => setErrorToast('No se pudo preparar la descarga .pizarra.'));
           }}
           onImportExternalFile={() => fileImportInputRef.current?.click()}
+          onImportTableFile={() => tableImportInputRef.current?.click()}
           onOpenExport={() => setShowExportModal(true)}
           onStartAreaExport={() => {
-            setEditingTextId(null);
-            setEditingEquationId(null);
+            handleSetEditingTextId(null);
+            handleSetEditingEquationId(null);
             setEditingDimensionId(null);
+            handleSetEditingTableCell(null, null);
+            setPendingMarkerKind(null);
             setShowExportModal(false);
             setAreaExportMode(true);
           }}
@@ -3759,11 +4454,12 @@ export default function App() {
           onToggleAutoTransparentPanels={() => setAutoTransparentPanels((v) => !v)}
           onToggleCleanWorkMode={() => setCleanWorkMode((v) => !v)}
           onSelectTool={(t) => {
-            setEditingTextId(null);
-            setEditingEquationId(null);
+            handleSetEditingTextId(null);
+            handleSetEditingEquationId(null);
             setEditingDimensionId(null);
-            setEditingTableCell(null);
+            handleSetEditingTableCell(null, null);
             setPendingTableSize(null);
+            setPendingMarkerKind(null);
             setAreaExportMode(false);
             setCadSession(INITIAL_CAD_SESSION);
             setCadInputValue('');
@@ -3776,6 +4472,8 @@ export default function App() {
           onInsertSticky={handleInsertStickyObject}
           onInsertText={handleInsertTextObject}
           onSelectLineVariant={handleSelectLineVariant}
+          pendingMarkerKind={pendingMarkerKind}
+          onSelectPendingMarker={handleSelectPendingMarker}
         />
       )}
 
@@ -3792,11 +4490,16 @@ export default function App() {
             }));
             scheduleViewportPersist();
             setSelectedIds([]);
+            equationEditSnapRef.current = null;
+            textEditSnapRef.current = null;
+            tableCellEditSnapRef.current = null;
+            newlyCreatedObjectIdsRef.current.clear();
             setEditingTextId(null);
             setEditingEquationId(null);
             setEditingDimensionId(null);
             setEditingTableCell(null);
             setPendingTableSize(null);
+            setPendingMarkerKind(null);
             setAreaExportMode(false);
             setExportAreaRect(null);
             setCadSession(INITIAL_CAD_SESSION);
@@ -3931,29 +4634,43 @@ export default function App() {
               activeLineKind={toolOptions.lineKind}
               activeLineStartCap={toolOptions.lineStartCap}
               activeLineEndCap={toolOptions.lineEndCap}
+              pendingMarkerKind={pendingMarkerKind}
               collapsed={leftCollapsed}
               onToggleCollapse={() => setLeftCollapsed((v) => !v)}
               onSelectTool={(t) => {
-                setEditingTextId(null);
-                setEditingEquationId(null);
+                handleSetEditingTextId(null);
+                handleSetEditingEquationId(null);
                 setEditingDimensionId(null);
-                setEditingTableCell(null);
+                handleSetEditingTableCell(null, null);
                 setPendingTableSize(null);
+                setPendingMarkerKind(null);
                 setAreaExportMode(false);
                 setCadSession(INITIAL_CAD_SESSION);
                 setCadInputValue('');
                 setActiveTool(t);
               }}
               onSelectShapeKind={(kind) => {
+                setPendingMarkerKind(null);
                 setCadSession(INITIAL_CAD_SESSION);
                 setCadInputValue('');
                 setToolOptions((p) => ({ ...p, shapeKind: kind }));
               }}
               onSelectLineKind={handleSelectLineKind}
               onSelectLineVariant={handleSelectLineVariant}
+              onSelectPendingMarker={handleSelectPendingMarker}
               onOpenEquationModal={startLiveEquation}
-              onOpenGraphModal={() => setGraphModal({ open: true, editing: null })}
-              onImportFileClick={() => fileImportInputRef.current?.click()}
+              onOpenGraphModal={() => {
+                setPendingMarkerKind(null);
+                setGraphModal({ open: true, editing: null });
+              }}
+              onImportFileClick={() => {
+                setPendingMarkerKind(null);
+                fileImportInputRef.current?.click();
+              }}
+              onImportTableFileClick={() => {
+                setPendingMarkerKind(null);
+                tableImportInputRef.current?.click();
+              }}
               onInsertTable={(rows, cols, mode) => handleInsertTable(rows, cols, mode)}
             />
           </div>
@@ -3961,195 +4678,251 @@ export default function App() {
 
         {/* V1.11.9-fix: Restaurar flex-col en el área central para que CanvasStage ocupe el espacio disponible y CadCommandBar quede anclada abajo */}
         <div className="relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-          {/* V1.11.9-19: Capa superpuesta sin desplazamiento vertical del lienzo */}
-          {(editingEquation || (inlineRibbonEquation && activeInlineEquation) || editingText) && (
-            <div
-              ref={topRibbonOverlayRef}
-              data-export-ignore="true"
-              className="no-print absolute top-0 left-0 right-0 z-30 pointer-events-none"
-            >
-              <div className="pointer-events-auto">
-                {editingEquation ? (
-                  <EquationRibbonBar
-                    equation={editingEquation}
-                    placeholderCount={(editingEquation.latex.match(/\\square/g) || []).length}
-                    hasSubselection={Boolean(
-                      equationSelection && equationSelection.start !== equationSelection.end
-                    )}
-                    customSwatches={settings.customColorSwatches}
-                    onUpdateCustomSwatches={(next) =>
-                      setSettings((s) => ({ ...s, customColorSwatches: next }))
-                    }
-                    onStartColorPreview={() => {
-                      eqRibbonColorSnapRef.current = activeBoard.objects;
-                    }}
-                    onPreviewColor={(color) => {
-                      handleUpdateObjects(
-                        [editingEquation.id],
-                        (o) => ({ ...(o as EquationObject), color }),
-                        false
-                      );
-                    }}
-                    onCommitColor={(color) => {
-                      const snap = eqRibbonColorSnapRef.current;
-                      eqRibbonColorSnapRef.current = null;
-                      if (snap) {
-                        pushHistory(snap, activeBoard.groups);
+          {/* V1.11.9-19 & V1.11.10-7: Cinta superior contextual compartida para Ecuación, Cuadro de texto y Celda de tabla */}
+          {(() => {
+            const editingTableRaw = editingTableCell
+              ? activeBoard.objects.find(
+                  (o): o is TableObject =>
+                    o.id === editingTableCell.objectId && o.type === 'table'
+                ) || null
+              : null;
+            const editingTableMeta =
+              editingTableCell && editingTableRaw
+                ? (() => {
+                    const safeTbl = normalizarTabla(editingTableRaw);
+                    const cell = safeTbl.cells[editingTableCell.r]?.[editingTableCell.c];
+                    if (!cell) return null;
+                    const isHdr = safeTbl.hasHeaderRow && editingTableCell.r === 0;
+                    const defaults = getTableDefaultRunStyle(safeTbl, isHdr);
+                    const ribbonTextObj: TextObject = {
+                      id: `${safeTbl.id}_cell_${editingTableCell.r}_${editingTableCell.c}`,
+                      type: 'text',
+                      layerId: safeTbl.layerId,
+                      x: safeTbl.x,
+                      y: safeTbl.y,
+                      width: safeTbl.colWidths[editingTableCell.c] ?? 120,
+                      height: safeTbl.rowHeights[editingTableCell.r] ?? 36,
+                      widthMode: 'fixed',
+                      autoWidth: false,
+                      rotation: 0,
+                      opacity: safeTbl.opacity,
+                      locked: safeTbl.locked,
+                      zIndex: safeTbl.zIndex,
+                      content: cell.content,
+                      paragraphs: cell.paragraphs,
+                      fontFamily: defaults.fontFamily,
+                      fontSize: defaults.fontSize,
+                      color: defaults.color,
+                      backgroundColor: 'transparent',
+                      bold: defaults.bold,
+                      italic: defaults.italic,
+                      underline: defaults.underline,
+                      align: cell.align || 'left',
+                      listStyle: cell.listStyle ?? 'none',
+                      lang: safeTbl.lang,
+                    };
+                    return {
+                      table: safeTbl,
+                      r: editingTableCell.r,
+                      c: editingTableCell.c,
+                      defaults,
+                      ribbonTextObj,
+                    };
+                  })()
+                : null;
+
+            const showTopRibbon = Boolean(
+              editingEquation ||
+                (inlineRibbonEquation && activeInlineEquation) ||
+                editingText ||
+                editingTableMeta
+            );
+            if (!showTopRibbon) return null;
+
+            return (
+              <div
+                ref={topRibbonOverlayRef}
+                data-export-ignore="true"
+                className="no-print absolute top-0 left-0 right-0 z-30 pointer-events-none"
+              >
+                <div className="pointer-events-auto">
+                  {editingEquation ? (
+                    <EquationRibbonBar
+                      equation={editingEquation}
+                      placeholderCount={(editingEquation.latex.match(/\\square/g) || []).length}
+                      hasSubselection={Boolean(
+                        equationSelection && equationSelection.start !== equationSelection.end
+                      )}
+                      customSwatches={settings.customColorSwatches}
+                      onUpdateCustomSwatches={(next) =>
+                        setSettings((s) => ({ ...s, customColorSwatches: next }))
+                      }
+                      onStartColorPreview={() => {
+                        equationEditorRef.current?.pushCheckpoint('discrete');
+                        eqRibbonColorSnapRef.current = activeBoard.objects;
+                      }}
+                      onPreviewColor={(color) => {
                         handleUpdateObjects(
                           [editingEquation.id],
                           (o) => ({ ...(o as EquationObject), color }),
                           false
                         );
-                      } else {
+                      }}
+                      onCommitColor={(color) => {
+                        if (!eqRibbonColorSnapRef.current) {
+                          equationEditorRef.current?.pushCheckpoint('discrete');
+                        }
+                        eqRibbonColorSnapRef.current = null;
                         handleUpdateObjects(
                           [editingEquation.id],
                           (o) => ({ ...(o as EquationObject), color }),
-                          true
+                          false
                         );
-                      }
-                      requestAnimationFrame(() => {
-                        equationInputRef.current?.focus();
-                      });
-                    }}
-                    onCancelColorPreview={() => {
-                      const snap = eqRibbonColorSnapRef.current;
-                      eqRibbonColorSnapRef.current = null;
-                      if (!snap) return;
-                      const snapMap = new Map(snap.map((o) => [o.id, o]));
-                      handleUpdateObjects(
-                        snap.map((o) => o.id),
-                        (o) => snapMap.get(o.id) ?? o,
-                        false
-                      );
-                    }}
-                    onApplySelectionColor={(color) => {
-                      try {
-                        const res = applyStyleToLatexSelection(
-                          editingEquation.latex,
-                          equationCursor,
-                          equationSelection,
-                          { color }
+                        requestAnimationFrame(() => {
+                          equationInputRef.current?.focus({ preventScroll: true });
+                        });
+                      }}
+                      onCancelColorPreview={() => {
+                        const snap = eqRibbonColorSnapRef.current;
+                        eqRibbonColorSnapRef.current = null;
+                        if (!snap) return;
+                        const snapMap = new Map(snap.map((o) => [o.id, o]));
+                        handleUpdateObjects(
+                          snap.map((o) => o.id),
+                          (o) => snapMap.get(o.id) ?? o,
+                          false
                         );
+                      }}
+                      onApplySelectionColor={(color) => {
+                        try {
+                          equationEditorRef.current?.pushCheckpoint('discrete');
+                          const res = applyStyleToLatexSelection(
+                            editingEquation.latex,
+                            equationCursor,
+                            equationSelection,
+                            { color }
+                          );
+                          handleUpdateObjects(
+                            [editingEquation.id],
+                            (o) => ({ ...(o as EquationObject), latex: res.latex }),
+                            false
+                          );
+                          setEquationCursor(res.cursor);
+                          setEquationSelection(null);
+                          requestAnimationFrame(() => {
+                            equationInputRef.current?.focus({ preventScroll: true });
+                          });
+                        } catch {
+                          // noop
+                        }
+                      }}
+                      onApplySelectionRelativeSize={(sizeCmd) => {
+                        try {
+                          equationEditorRef.current?.pushCheckpoint('discrete');
+                          const res = applyStyleToLatexSelection(
+                            editingEquation.latex,
+                            equationCursor,
+                            equationSelection,
+                            { sizeCmd }
+                          );
+                          handleUpdateObjects(
+                            [editingEquation.id],
+                            (o) => ({ ...(o as EquationObject), latex: res.latex }),
+                            false
+                          );
+                          setEquationCursor(res.cursor);
+                          setEquationSelection(null);
+                          requestAnimationFrame(() => {
+                            equationInputRef.current?.focus({ preventScroll: true });
+                          });
+                        } catch {
+                          // noop
+                        }
+                      }}
+                      onInsertSnippet={insertEquationSnippet}
+                      onReplaceLatex={(latex) => {
+                        equationEditorRef.current?.pushCheckpoint('discrete');
                         handleUpdateObjects(
                           [editingEquation.id],
-                          (o) => ({ ...(o as EquationObject), latex: res.latex }),
-                          true
+                          (o) => ({ ...(o as EquationObject), latex }),
+                          false
                         );
-                        setEquationCursor(res.cursor);
+                        setEquationCursor(getInitialEditCursor(latex));
                         setEquationSelection(null);
                         requestAnimationFrame(() => {
-                          equationInputRef.current?.focus();
+                          equationInputRef.current?.focus({ preventScroll: true });
                         });
-                      } catch {
-                        // noop
-                      }
-                    }}
-                    onApplySelectionRelativeSize={(sizeCmd) => {
-                      try {
-                        const res = applyStyleToLatexSelection(
-                          editingEquation.latex,
-                          equationCursor,
-                          equationSelection,
-                          { sizeCmd }
-                        );
+                      }}
+                      onUpdateMeta={(patch) => {
+                        equationEditorRef.current?.pushCheckpoint('discrete');
                         handleUpdateObjects(
                           [editingEquation.id],
-                          (o) => ({ ...(o as EquationObject), latex: res.latex }),
-                          true
+                          (o) => ({ ...(o as EquationObject), ...patch }),
+                          false
                         );
-                        setEquationCursor(res.cursor);
-                        setEquationSelection(null);
                         requestAnimationFrame(() => {
-                          equationInputRef.current?.focus();
+                          equationInputRef.current?.focus({ preventScroll: true });
                         });
-                      } catch {
-                        // noop
+                      }}
+                      onJumpNextPlaceholder={jumpNextEquationPlaceholder}
+                      onOpenExpandedModal={() => {
+                        const eq = editingEquation;
+                        handleSetEditingEquationId(null);
+                        setEquationSelection(null);
+                        setEquationModal({ open: true, editing: eq });
+                      }}
+                      onFinish={() => {
+                        setEquationSelection(null);
+                        handleSetEditingEquationId(null);
+                      }}
+                    />
+                  ) : inlineRibbonEquation && activeInlineEquation ? (
+                    <EquationRibbonBar
+                      equation={inlineRibbonEquation}
+                      placeholderCount={(inlineRibbonEquation.latex.match(/\\square/g) || []).length}
+                      inlineMode
+                      displayMode={activeInlineEquation.session.displayMode}
+                      customSwatches={settings.customColorSwatches}
+                      onUpdateCustomSwatches={(next) =>
+                        setSettings((s) => ({ ...s, customColorSwatches: next }))
                       }
-                    }}
-                    onInsertSnippet={insertEquationSnippet}
-                    onReplaceLatex={(latex) => {
-                      handleUpdateObjects(
-                        [editingEquation.id],
-                        (o) => ({ ...(o as EquationObject), latex }),
-                        true
-                      );
-                      setEquationCursor(getInitialEditCursor(latex));
-                      setEquationSelection(null);
-                      requestAnimationFrame(() => {
-                        equationInputRef.current?.focus();
-                      });
-                    }}
-                    onUpdateMeta={(patch) => {
-                      handleUpdateObjects(
-                        [editingEquation.id],
-                        (o) => ({ ...(o as EquationObject), ...patch }),
-                        true
-                      );
-                      requestAnimationFrame(() => {
-                        equationInputRef.current?.focus();
-                      });
-                    }}
-                    onJumpNextPlaceholder={jumpNextEquationPlaceholder}
-                    onOpenExpandedModal={() => {
-                      const eq = editingEquation;
-                      setEditingEquationId(null);
-                      setEquationSelection(null);
-                      setEquationModal({ open: true, editing: eq });
-                    }}
-                    onFinish={() => {
-                      handleUpdateObjects([editingEquation.id], (o) => o, true);
-                      setEquationSelection(null);
-                      setEditingEquationId(null);
-                    }}
-                  />
-                ) : inlineRibbonEquation && activeInlineEquation ? (
-                  <EquationRibbonBar
-                    equation={inlineRibbonEquation}
-                    placeholderCount={(inlineRibbonEquation.latex.match(/\\square/g) || []).length}
-                    inlineMode
-                    displayMode={activeInlineEquation.session.displayMode}
-                    customSwatches={settings.customColorSwatches}
-                    onUpdateCustomSwatches={(next) =>
-                      setSettings((s) => ({ ...s, customColorSwatches: next }))
-                    }
-                    onToggleDisplayMode={(displayMode) => {
-                      activeRichTextEditorRef.current?.updateInlineEquationMeta({ displayMode });
-                    }}
-                    onInsertSnippet={(snippet) => {
-                      activeRichTextEditorRef.current?.insertInlineEquationSnippet(snippet);
-                    }}
-                    onReplaceLatex={(latex) => {
-                      activeRichTextEditorRef.current?.replaceInlineEquationLatex(latex);
-                    }}
-                    onUpdateMeta={(patch) => {
-                      activeRichTextEditorRef.current?.updateInlineEquationMeta({
-                        ...(patch.fontSize !== undefined ? { fontSize: patch.fontSize } : {}),
-                        ...(patch.color ? { color: patch.color } : {}),
-                      });
-                    }}
-                    onJumpNextPlaceholder={() => {
-                      activeRichTextEditorRef.current?.jumpNextInlineEquationPlaceholder();
-                    }}
-                    onOpenExpandedModal={() => {
-                      const { objId, session } = activeInlineEquation;
-                      setInlineTextEquationModal({
-                        objId,
-                        req: {
-                          initialLatex: session.latex,
-                          displayMode: session.displayMode,
-                          fontSize: session.fontSize,
-                          color: session.color,
-                          selectionRange: session.selectionRange,
-                          isEditingExisting: true,
-                        },
-                      });
-                    }}
-                    onFinish={() => {
-                      activeRichTextEditorRef.current?.finishInlineEquationEditing(true);
-                    }}
-                  />
-                ) : (
-                  editingText && (
+                      onToggleDisplayMode={(displayMode) => {
+                        activeRichTextEditorRef.current?.updateInlineEquationMeta({ displayMode });
+                      }}
+                      onInsertSnippet={(snippet) => {
+                        activeRichTextEditorRef.current?.insertInlineEquationSnippet(snippet);
+                      }}
+                      onReplaceLatex={(latex) => {
+                        activeRichTextEditorRef.current?.replaceInlineEquationLatex(latex);
+                      }}
+                      onUpdateMeta={(patch) => {
+                        activeRichTextEditorRef.current?.updateInlineEquationMeta({
+                          ...(patch.fontSize !== undefined ? { fontSize: patch.fontSize } : {}),
+                          ...(patch.color ? { color: patch.color } : {}),
+                        });
+                      }}
+                      onJumpNextPlaceholder={() => {
+                        activeRichTextEditorRef.current?.jumpNextInlineEquationPlaceholder();
+                      }}
+                      onOpenExpandedModal={() => {
+                        const { objId, session } = activeInlineEquation;
+                        setInlineTextEquationModal({
+                          objId,
+                          req: {
+                            initialLatex: session.latex,
+                            displayMode: session.displayMode,
+                            fontSize: session.fontSize,
+                            color: session.color,
+                            selectionRange: session.selectionRange,
+                            isEditingExisting: true,
+                          },
+                        });
+                      }}
+                      onFinish={() => {
+                        activeRichTextEditorRef.current?.finishInlineEquationEditing(true);
+                      }}
+                    />
+                  ) : editingText ? (
                     <TextRibbonBar
                       textObject={editingText}
                       summary={richTextSummary}
@@ -4171,7 +4944,7 @@ export default function App() {
                         handleUpdateObjects(
                           [editingText.id],
                           (o) => ({ ...(o as TextObject), listStyle: nextListStyle }),
-                          true
+                          false
                         );
                         requestAnimationFrame(() => activeRichTextEditorRef.current?.focus());
                       }}
@@ -4184,6 +4957,7 @@ export default function App() {
                         requestAnimationFrame(() => activeRichTextEditorRef.current?.focus());
                       }}
                       onStartColorPreview={() => {
+                        activeRichTextEditorRef.current?.pushCheckpoint('discrete');
                         textRibbonColorSnapRef.current = editingText.paragraphs ?? null;
                       }}
                       onPreviewColor={(hex) => {
@@ -4193,20 +4967,11 @@ export default function App() {
                         );
                       }}
                       onCommitColor={(hex) => {
-                        const snap = textRibbonColorSnapRef.current;
                         textRibbonColorSnapRef.current = null;
-                        if (snap) {
-                          handlePushTextParagraphsSnapshot(editingText.id, snap);
-                          activeRichTextEditorRef.current?.applyStyle(
-                            { color: hex },
-                            { restoreFocus: true, recordHistory: false }
-                          );
-                        } else {
-                          activeRichTextEditorRef.current?.applyStyle(
-                            { color: hex },
-                            { restoreFocus: true, recordHistory: true }
-                          );
-                        }
+                        activeRichTextEditorRef.current?.applyStyle(
+                          { color: hex },
+                          { restoreFocus: true, recordHistory: false }
+                        );
                       }}
                       onCancelColorPreview={() => {
                         const snap = textRibbonColorSnapRef.current;
@@ -4222,13 +4987,96 @@ export default function App() {
                       onInsertEquation={() => {
                         activeRichTextEditorRef.current?.openInlineEquation();
                       }}
-                      onFinish={() => setEditingTextId(null)}
+                      onFinish={() => handleSetEditingTextId(null)}
+                      onCancelFocus={() => activeRichTextEditorRef.current?.focus()}
                     />
-                  )
-                )}
+                  ) : editingTableMeta ? (
+                    <TextRibbonBar
+                      textObject={editingTableMeta.ribbonTextObj}
+                      summary={richTextSummary}
+                      lang={
+                        editingTableMeta.table.lang ??
+                        getRememberedTextLang(settings.spellcheckDefaultLang)
+                      }
+                      customSwatches={settings.customColorSwatches}
+                      onUpdateCustomSwatches={(next) =>
+                        setSettings((s) => ({ ...s, customColorSwatches: next }))
+                      }
+                      onApplyStyle={(patch, opts) =>
+                        activeRichTextEditorRef.current?.applyStyle(patch, opts)
+                      }
+                      onStepFontSize={(delta) =>
+                        activeRichTextEditorRef.current?.stepFontSize(delta, { restoreFocus: true })
+                      }
+                      onApplyAlign={(align) =>
+                        activeRichTextEditorRef.current?.applyAlign(align, { restoreFocus: true })
+                      }
+                      onChangeListStyle={(nextListStyle) => {
+                        activeRichTextEditorRef.current?.pushCheckpoint('discrete');
+                        const { table: tblMeta, r: rowI, c: colI, defaults: cellDefs } =
+                          editingTableMeta;
+                        handleUpdateObjects(
+                          [tblMeta.id],
+                          (o) => {
+                            const curTbl = normalizarTabla(o as TableObject);
+                            const curCell = curTbl.cells[rowI]?.[colI];
+                            if (!curCell) return curTbl;
+                            return updateTableCellParagraphs(
+                              curTbl,
+                              rowI,
+                              colI,
+                              curCell.paragraphs,
+                              cellDefs,
+                              nextListStyle
+                            );
+                          },
+                          false
+                        );
+                        requestAnimationFrame(() => activeRichTextEditorRef.current?.focus());
+                      }}
+                      onChangeLang={(nextLang) => {
+                        handleUpdateObjects(
+                          [editingTableMeta.table.id],
+                          (o) => ({ ...(o as TableObject), lang: nextLang }),
+                          false
+                        );
+                        requestAnimationFrame(() => activeRichTextEditorRef.current?.focus());
+                      }}
+                      onStartColorPreview={() => {
+                        activeRichTextEditorRef.current?.pushCheckpoint('discrete');
+                        tableRibbonColorSnapRef.current = editingTableMeta.table;
+                      }}
+                      onPreviewColor={(hex) => {
+                        activeRichTextEditorRef.current?.applyStyle(
+                          { color: hex },
+                          { restoreFocus: false, recordHistory: false }
+                        );
+                      }}
+                      onCommitColor={(hex) => {
+                        tableRibbonColorSnapRef.current = null;
+                        activeRichTextEditorRef.current?.applyStyle(
+                          { color: hex },
+                          { restoreFocus: true, recordHistory: false }
+                        );
+                      }}
+                      onCancelColorPreview={() => {
+                        const snap = tableRibbonColorSnapRef.current;
+                        tableRibbonColorSnapRef.current = null;
+                        if (snap) {
+                          handleUpdateObjects([snap.id], () => snap, false);
+                        }
+                      }}
+                      onInsertEquation={() => {
+                        activeRichTextEditorRef.current?.openInlineEquation();
+                      }}
+                      onFinish={() => handleSetEditingTableCell(null, null)}
+                      onCancelFocus={() => activeRichTextEditorRef.current?.focus()}
+                    />
+                  ) : null}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           <CanvasStage
             board={activeBoard}
@@ -4248,7 +5096,9 @@ export default function App() {
             editingTableId={editingTableCell?.objectId ?? null}
             editingTableCell={canvasEditingTableCell}
             pendingTableSize={pendingTableSize}
+            pendingMarkerKind={pendingMarkerKind}
             equationInputRef={equationInputRef}
+            equationEditorRef={equationEditorRef}
             equationCursor={equationCursor}
             equationSelection={equationSelection}
             areaExportMode={areaExportMode}
@@ -4257,8 +5107,8 @@ export default function App() {
             pressureSensitivity={settings.pressureSensitivity}
             stageRef={stageRef}
             onSelectIds={setSelectedIds}
-            onSetEditingTextId={setEditingTextId}
-            onSetEditingEquationId={setEditingEquationId}
+            onSetEditingTextId={handleSetEditingTextId}
+            onSetEditingEquationId={handleSetEditingEquationId}
             onSetEditingDimensionId={setEditingDimensionId}
             onSetEditingTableCell={handleSetEditingTableCell}
             onPlacePendingTable={(worldPt) => {
@@ -4266,6 +5116,8 @@ export default function App() {
               handleInsertTable(pendingTableSize.rows, pendingTableSize.cols, 'center', worldPt);
             }}
             onCancelPendingTable={() => setPendingTableSize(null)}
+            onPlacePendingMarker={handlePlacePendingMarker}
+            onCancelPendingMarker={() => setPendingMarkerKind(null)}
             onEquationCursorChange={setEquationCursor}
             onEquationSelectionChange={setEquationSelection}
             onPushTextParagraphsSnapshot={handlePushTextParagraphsSnapshot}
@@ -4388,7 +5240,13 @@ export default function App() {
             }}
             onCursorWorldChange={handleCursorWorldChange}
             onContextMenuWorldPos={handleContextMenuWorldPos}
-            canPaste={canPasteInternal}
+            canPaste={
+              canPasteInternal ||
+              (typeof navigator !== 'undefined' && Boolean(navigator.clipboard))
+            }
+            clearTableCellSelectionVersion={clearTableCellSelVersion}
+            onTableSelectedCellsChange={handleTableSelectedCellsChange}
+            onConvertDocumentToTable={handleConvertDocumentToTable}
           />
 
           {!cleanWorkMode && !bottomBarsCollapsed && (
@@ -4454,6 +5312,16 @@ export default function App() {
               onChangeTab={setInspectorTab}
               activeCadCommand={cadSession.activeCommand}
               onSelectLineVariant={handleSelectLineVariant}
+              editingTextId={editingTextId}
+              editingTableCell={editingTableCell}
+              selectedTableCells={
+                selectedObjects.length === 1 && selectedObjects[0].type === 'table'
+                  ? selectedTableCellsByTableId[selectedObjects[0].id] || []
+                  : undefined
+              }
+              activeRichTextEditorRef={activeRichTextEditorRef}
+              richTextSummary={richTextSummary}
+              onConvertDocumentToTable={handleConvertDocumentToTable}
               onToggleCollapse={() => setRightCollapsed((v) => !v)}
               onUpdateSettings={setSettings}
               onUpdateToolOptions={(patch) => setToolOptions((prev) => ({ ...prev, ...patch }))}
@@ -4542,9 +5410,10 @@ export default function App() {
               onSelectIds={setSelectedIds}
               onStartEditingText={(id) => {
                 setSelectedIds([id]);
-                setEditingEquationId(null);
+                handleSetEditingEquationId(null);
                 setEditingDimensionId(null);
-                setEditingTextId(id);
+                handleSetEditingTableCell(null, null);
+                handleSetEditingTextId(id);
                 setActiveTool('select');
               }}
               onDeleteSelected={() => handleDeleteObjects(selectedIds)}
@@ -4560,7 +5429,7 @@ export default function App() {
               onAlign={handleAlign}
               onDistribute={handleDistribute}
               onOpenEquationEditor={(eq) => {
-                setEditingEquationId(null);
+                handleSetEditingEquationId(null);
                 setEquationModal({ open: true, editing: eq });
               }}
               onStartEditingEquation={(id) => {
@@ -4568,12 +5437,13 @@ export default function App() {
                   (o): o is EquationObject => o.id === id && o.type === 'equation'
                 );
                 setSelectedIds([id]);
-                setEditingTextId(null);
+                handleSetEditingTextId(null);
                 setEditingDimensionId(null);
+                handleSetEditingTableCell(null, null);
                 if (eq) {
                   setEquationCursor(getInitialEditCursor(eq.latex));
                 }
-                setEditingEquationId(id);
+                handleSetEditingEquationId(id);
                 setActiveTool('select');
               }}
               onOpenGraphEditor={(gr) => setGraphModal({ open: true, editing: gr })}
@@ -4616,9 +5486,6 @@ export default function App() {
               onAssignToLayer={(layerId) => {
                 handleUpdateObjects(selectedIds, (o) => ({ ...o, layerId }), true);
               }}
-              editingTextId={editingTextId}
-              activeRichTextEditorRef={activeRichTextEditorRef}
-              richTextSummary={richTextSummary}
             />
           </div>
         )}
@@ -4663,11 +5530,26 @@ export default function App() {
         ref={fileImportInputRef}
         type="file"
         multiple
-        accept=".png,.jpg,.jpeg,.svg,.webp,.pdf,.docx,.xlsx,.xls,.csv,.txt,.md"
+        accept=".png,.jpg,.jpeg,.svg,.webp,.pdf,.docx,.xlsx,.xls,.csv,.tsv,.txt,.md"
         className="hidden"
         onChange={async (e) => {
           if (e.target.files && e.target.files.length > 0) {
             await processIncomingFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={tableImportInputRef}
+        type="file"
+        multiple
+        accept=".csv,.tsv,.xlsx,.xls"
+        className="hidden"
+        onChange={async (e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            await processIncomingFiles(e.target.files, undefined, undefined, {
+              preferTable: true,
+            });
           }
           e.target.value = '';
         }}
@@ -4768,7 +5650,11 @@ export default function App() {
                 latex: data.latex,
                 ...(data.displayMode ? { displayMode: true } : {}),
               };
-              if (editingTextId === targetModal.objId && activeRichTextEditorRef.current) {
+              if (
+                (editingTextId === targetModal.objId ||
+                  editingTableCell?.objectId === targetModal.objId) &&
+                activeRichTextEditorRef.current
+              ) {
                 activeRichTextEditorRef.current.insertOrUpdateMath(mathPayload, {
                   selectionRange: targetModal.req.selectionRange,
                   fontSize: data.fontSize,
@@ -4779,27 +5665,29 @@ export default function App() {
                 handleUpdateObjects(
                   [targetModal.objId],
                   (o) => {
-                    if (o.type !== 'text') return o;
-                    const t = o as TextObject;
-                    const defaults = getDefaultRunStyle(t);
-                    const paras = ensureTextParagraphs(t);
-                    const caretStyle = getCaretRunStyle(
-                      paras,
-                      targetModal.req.selectionRange.start,
-                      defaults
-                    );
-                    const activeStyle = resolveRunStyle(
-                      { ...caretStyle, fontSize: data.fontSize, color: data.color },
-                      defaults
-                    );
-                    const { paragraphs: next } = replaceRangeWithMathRun(
-                      paras,
-                      targetModal.req.selectionRange,
-                      mathPayload,
-                      activeStyle,
-                      defaults
-                    );
-                    return syncTextObjectFromParagraphs(t, next);
+                    if (o.type === 'text') {
+                      const t = o as TextObject;
+                      const defaults = getDefaultRunStyle(t);
+                      const paras = ensureTextParagraphs(t);
+                      const caretStyle = getCaretRunStyle(
+                        paras,
+                        targetModal.req.selectionRange.start,
+                        defaults
+                      );
+                      const activeStyle = resolveRunStyle(
+                        { ...caretStyle, fontSize: data.fontSize, color: data.color },
+                        defaults
+                      );
+                      const { paragraphs: next } = replaceRangeWithMathRun(
+                        paras,
+                        targetModal.req.selectionRange,
+                        mathPayload,
+                        activeStyle,
+                        defaults
+                      );
+                      return syncTextObjectFromParagraphs(t, next);
+                    }
+                    return o;
                   },
                   true
                 );
@@ -4855,7 +5743,15 @@ export default function App() {
               setUndoStack([]);
               setRedoStack([]);
               setSelectedIds([]);
+              equationEditSnapRef.current = null;
+              textEditSnapRef.current = null;
+              tableCellEditSnapRef.current = null;
+              newlyCreatedObjectIdsRef.current.clear();
               setEditingTextId(null);
+              setEditingEquationId(null);
+              setEditingDimensionId(null);
+              setEditingTableCell(null);
+              setPendingMarkerKind(null);
               setActiveSheetIndex(0);
               dirtyRef.current = false;
               viewportDirtyRef.current = false;
@@ -4890,8 +5786,11 @@ export default function App() {
             areaRect={exportAreaRect}
             onStartAreaSelection={() => {
               setShowExportModal(false);
-              setEditingTextId(null);
-              setEditingEquationId(null);
+              handleSetEditingTextId(null);
+              handleSetEditingEquationId(null);
+              setEditingDimensionId(null);
+              handleSetEditingTableCell(null, null);
+              setPendingMarkerKind(null);
               setAreaExportMode(true);
             }}
             onClearAreaRect={() => setExportAreaRect(null)}
@@ -5070,9 +5969,15 @@ export default function App() {
                 setUndoStack([]);
                 setRedoStack([]);
                 setSelectedIds([]);
+                equationEditSnapRef.current = null;
+                textEditSnapRef.current = null;
+                tableCellEditSnapRef.current = null;
+                newlyCreatedObjectIdsRef.current.clear();
                 setEditingTextId(null);
                 setEditingEquationId(null);
                 setEditingDimensionId(null);
+                setEditingTableCell(null);
+                setPendingMarkerKind(null);
                 setAreaExportMode(false);
                 setExportAreaRect(null);
                 setActiveSheetIndex(0);
@@ -5091,9 +5996,15 @@ export default function App() {
                   updatedAt: Date.now(),
                 }));
                 setSelectedIds([]);
+                equationEditSnapRef.current = null;
+                textEditSnapRef.current = null;
+                tableCellEditSnapRef.current = null;
+                newlyCreatedObjectIdsRef.current.clear();
                 setEditingTextId(null);
                 setEditingEquationId(null);
                 setEditingDimensionId(null);
+                setEditingTableCell(null);
+                setPendingMarkerKind(null);
                 setAreaExportMode(false);
                 setExportAreaRect(null);
                 setUndoStack([]);

@@ -56,6 +56,11 @@ import {
   stepFontSizeInRange,
   stepFontSizeValue,
 } from '../utils/richText';
+// V1.11.10-1: Historial interno de editores para Deshacer/Rehacer local sin afectar el historial global del lienzo
+import {
+  EditorHistoryStack,
+  type EditorHistoryBurstKind,
+} from '../utils/editorHistory';
 import {
   renderKatexToStringLazy,
   renderLatexFallbackHtml,
@@ -184,6 +189,12 @@ export interface RichTextEditorHandle {
   getSelectionSummary: () => SelectionStyleSummary;
   getSelectionRange: () => TextSelectionRange;
   focus: () => void;
+  // V1.11.10-1: Controladores de historial interno dentro del editor de texto/celda/ecuación embebida
+  undo: () => boolean;
+  redo: () => boolean;
+  pushCheckpoint: (kind?: EditorHistoryBurstKind) => void;
+  canUndo: () => boolean;
+  canRedo: () => boolean;
 }
 
 export interface RichTextViewerProps {
@@ -253,9 +264,21 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
     [katexReady]
   );
 
+  const isAllEmpty =
+    normalized.length <= 1 &&
+    !normalized.some((p) =>
+      (p?.runs || []).some((r) => isMathRun(r) || (r.text || '').length > 0)
+    );
+  const isSingleBlockMathOnly =
+    normalized.length === 1 &&
+    Array.isArray(normalized[0]?.runs) &&
+    normalized[0].runs.length === 1 &&
+    isMathRun(normalized[0].runs[0]) &&
+    Boolean(normalized[0].runs[0].math?.displayMode);
+
   return (
     <div
-      className={`w-full min-h-full ${compactCell ? '' : 'rounded'} ${className}`}
+      className={`w-full ${compactCell ? 'min-h-0' : 'min-h-full rounded'} ${className}`}
       style={{
         backgroundColor: backgroundColor === 'transparent' ? 'transparent' : backgroundColor,
       }}
@@ -270,16 +293,18 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
                 compactCell ? 'px-1.5 py-1' : 'p-1.5'
               } leading-snug`
         } overflow-visible select-none whitespace-pre-wrap break-words ${
-          autoWidth ? 'min-w-[64px]' : 'w-full'
+          autoWidth ? (isAllEmpty ? 'min-w-[64px]' : 'min-w-[24px]') : 'w-full'
         }`}
-        style={
-          autoWidth
+        style={{
+          fontFamily: getTextFontCss(defaults.fontFamily),
+          fontSize: scaledPx(defaults.fontSize),
+          ...(autoWidth
             ? {
                 width: 'fit-content',
                 maxWidth: `${maxAutoWidth}px`,
               }
-            : undefined
-        }
+            : {}),
+        }}
       >
         {normalized.map((p, pIdx) => {
           const storedAlign = normalizeTextAlign(p?.align, defaultAlign);
@@ -304,6 +329,7 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
             >
               {prefix && (
                 <span
+                  data-rt-prefix="1"
                   style={{
                     fontFamily: getTextFontCss(firstStyle.fontFamily),
                     fontSize: scaledPx(firstStyle.fontSize),
@@ -315,6 +341,7 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
               )}
               {isEmpty ? (
                 <span
+                  data-rt-empty="1"
                   style={{
                     fontFamily: getTextFontCss(firstStyle.fontFamily),
                     fontSize: scaledPx(firstStyle.fontSize),
@@ -333,7 +360,7 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
                         data-rt-math="1"
                         className={`katex-canvas-node ${
                           isBlockMath
-                            ? 'flex justify-center w-full my-1'
+                            ? `flex justify-center w-full ${isSingleBlockMathOnly ? 'my-0' : 'my-0.5'}`
                             : 'inline-flex align-middle mx-0.5'
                         }`}
                         style={{
@@ -350,6 +377,7 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
                   return (
                     <span
                       key={rIdx}
+                      data-rt-r={rIdx}
                       style={{
                         fontFamily: getTextFontCss(st.fontFamily),
                         fontSize: scaledPx(st.fontSize),
@@ -771,6 +799,13 @@ function measureOffsetBeforePoint(
     }
     return { found: true, count: acc };
   }
+  // V1.11.10-6: Si un nodo de texto no es el destino, sumar toda su longitud antes de seguir con el siguiente span
+  if (root.nodeType === 3) {
+    return {
+      found: false,
+      count: measureDomNodeLength(root),
+    };
+  }
   if (root.nodeType === 1) {
     const el = root as HTMLElement;
     if (el.getAttribute('data-rt-br') === '1') {
@@ -966,6 +1001,12 @@ function syncEditableDom(
   activeInlineMath?: ActiveInlineEquationSession | null
 ): void {
   const mapColor = (c: string) => (resolveColor ? resolveColor(c) : c);
+  const isSingleBlockMathOnly =
+    paragraphs.length === 1 &&
+    Array.isArray(paragraphs[0]?.runs) &&
+    paragraphs[0].runs.length === 1 &&
+    isMathRun(paragraphs[0].runs[0]) &&
+    Boolean(paragraphs[0].runs[0].math?.displayMode);
   const frag = document.createDocumentFragment();
   let flatOffset = 0;
 
@@ -1039,7 +1080,9 @@ function syncEditableDom(
         span.className = `katex-canvas-node rt-math-chip cursor-pointer select-none ${
           isActiveInline ? 'rt-math-chip-active ' : ''
         }${
-          isBlockMath ? 'flex justify-center w-full my-1' : 'inline-flex align-middle mx-0.5'
+          isBlockMath
+            ? `flex justify-center w-full ${isSingleBlockMathOnly ? 'my-0' : 'my-0.5'}`
+            : 'inline-flex align-middle mx-0.5'
         }`;
         span.innerHTML = renderInlineMathSpanHtml(
           run.math.latex,
@@ -1198,14 +1241,79 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
     const lastMeasuredRef = useRef<{ width?: number; height: number } | null>(null);
 
+    // V1.11.10-1: Pila de historial interno para editor de texto / celda / ecuación embebida
+    interface RichTextInternalSnapshot {
+      paragraphs: RichTextParagraph[];
+      selection: TextSelectionRange;
+      inlineMath: ActiveInlineEquationSession | null;
+    }
+    const internalHistoryRef = useRef(
+      new EditorHistoryStack<RichTextInternalSnapshot>({ maxEntries: 120, burstMs: 700 })
+    );
+    const lastRecordedBurstKindRef = useRef<EditorHistoryBurstKind | null>(null);
+
+    const cloneRichParagraphs = useCallback((paras: RichTextParagraph[]): RichTextParagraph[] => {
+      return paras.map((p) => ({
+        ...p,
+        runs: (p.runs || []).map((r) => ({
+          ...r,
+          ...(r.math ? { math: { ...r.math } } : {}),
+        })),
+      }));
+    }, []);
+
+    const cloneInlineMathSession = useCallback(
+      (session: ActiveInlineEquationSession | null): ActiveInlineEquationSession | null => {
+        if (!session) return null;
+        return {
+          ...session,
+          selectionRange: { ...session.selectionRange },
+          cursor: {
+            path: session.cursor.path.map((s) => ({ ...s })),
+            offset: session.cursor.offset,
+          },
+          selection: session.selection
+            ? {
+                path: session.selection.path.map((s) => ({ ...s })),
+                start: session.selection.start,
+                end: session.selection.end,
+              }
+            : null,
+        };
+      },
+      []
+    );
+
+    const pushInternalCheckpoint = useCallback(
+      (
+        kind: EditorHistoryBurstKind = 'discrete',
+        overrideParagraphs?: RichTextParagraph[],
+        overrideSelection?: TextSelectionRange
+      ) => {
+        const snap: RichTextInternalSnapshot = {
+          paragraphs: cloneRichParagraphs(overrideParagraphs ?? paragraphsRef.current),
+          selection: { ...(overrideSelection ?? lastSelectionRef.current) },
+          inlineMath: cloneInlineMathSession(activeInlineMathRef.current),
+        };
+        internalHistoryRef.current.recordBeforeChange(snap, kind);
+        lastRecordedBurstKindRef.current = kind;
+      },
+      [cloneInlineMathSession, cloneRichParagraphs]
+    );
+
     // OPT: 1.6 — Reporta ancho (en modo automático) y alto evitando emitir mediciones duplicadas
     const notifyMeasuredSize = useCallback(
       (el: HTMLElement | null) => {
         if (!el) return;
         try {
-          const measuredHeight = Math.max(32, Math.ceil(el.scrollHeight + 4));
+          // V1.11.10-2: Evita inflar la altura en +4 px al abrir el editor de texto y ajusta ancho mínimo para ecuaciones/texto corto
+          const measuredHeight = Math.max(28, Math.ceil(el.scrollHeight));
+          const hasDomContent =
+            Boolean(el.querySelector('[data-rt-math="1"]')) ||
+            (el.textContent || '').replace(/\u200B/g, '').trim().length > 0;
+          const minAutoW = hasDomContent ? 24 : 64;
           const measuredWidth = autoWidth
-            ? Math.max(64, Math.min(maxAutoWidth, Math.ceil(el.offsetWidth)))
+            ? Math.max(minAutoW, Math.min(maxAutoWidth, Math.ceil(el.offsetWidth)))
             : undefined;
           const prev = lastMeasuredRef.current;
           if (prev && prev.height === measuredHeight && prev.width === measuredWidth) {
@@ -1475,9 +1583,9 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         if (domSig !== curSig) {
           paragraphsRef.current = domParagraphs;
           lastDomSignatureRef.current = domSig;
-          const recordHistory = !typingBurstRef.current;
           typingBurstRef.current = true;
-          onChangeParagraphsRef.current(domParagraphs, recordHistory);
+          // V1.11.10-1: Sincroniza el texto al estado sin registrar pasos intermedios en el historial global
+          onChangeParagraphsRef.current(domParagraphs, false);
         }
 
         refreshSummary(domParagraphs);
@@ -1612,7 +1720,18 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         );
         if (isTarget && activeInlineMath) {
           span.setAttribute('data-rt-active-math', '1');
-          span.classList.add('rt-math-chip-active');
+          span.setAttribute('data-display', activeInlineMath.displayMode ? '1' : '0');
+          span.setAttribute('data-latex', activeInlineMath.latex);
+          const isSingleBlock =
+            paragraphsRef.current.length === 1 &&
+            Array.isArray(paragraphsRef.current[0]?.runs) &&
+            paragraphsRef.current[0].runs.length === 1 &&
+            Boolean(activeInlineMath.displayMode);
+          span.className = `katex-canvas-node rt-math-chip rt-math-chip-active cursor-pointer select-none ${
+            activeInlineMath.displayMode
+              ? `flex justify-center w-full ${isSingleBlock ? 'my-0' : 'my-0.5'}`
+              : 'inline-flex align-middle mx-0.5'
+          }`;
           span.title = 'Escriba directamente para editar (Esc para terminar)';
           span.innerHTML = renderInlineMathSpanHtml(
             activeInlineMath.latex,
@@ -1685,6 +1804,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         if (composingRef.current) return;
         const el = editableRef.current;
         if (!el) return;
+        // V1.11.10-6: Ignorar cambios de selección del DOM mientras el foco esté en barras o inputs externos
+        if (document.activeElement !== el && !el.contains(document.activeElement)) return;
         const sel = readDomSelectionRange(el, paragraphsRef.current);
         if (!sel) return;
 
@@ -1706,7 +1827,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     const captureCurrentSelection = useCallback(
       (overrideParagraphs?: RichTextParagraph[]): TextSelectionRange => {
         const el = editableRef.current;
-        if (el) {
+        if (el && (document.activeElement === el || el.contains(document.activeElement))) {
           const domSel = readDomSelectionRange(
             el,
             overrideParagraphs ?? paragraphsRef.current
@@ -1757,6 +1878,9 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           return;
         }
 
+        if (recordHistory) {
+          pushInternalCheckpoint('discrete', latestParagraphs, sel);
+        }
         typingBurstRef.current = false;
         pendingStyleRef.current = null;
         lastKnownActiveStyleRef.current = resolveRunStyle(
@@ -1772,9 +1896,9 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         pendingExternalSyncRef.current = true;
         desiredSelectionRef.current = { start: sel.start, end: sel.end };
         restoreFocusAfterSyncRef.current = restoreFocus;
-        onChangeParagraphsRef.current(next, recordHistory);
+        onChangeParagraphsRef.current(next, false);
       },
-      [captureCurrentSelection, flushDomInput, refreshSummary]
+      [captureCurrentSelection, flushDomInput, pushInternalCheckpoint, refreshSummary]
     );
 
     const stepFontSize = useCallback(
@@ -1810,6 +1934,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           return;
         }
 
+        pushInternalCheckpoint('discrete', latestParagraphs, sel);
         typingBurstRef.current = false;
         pendingStyleRef.current = null;
         const next = stepFontSizeInRange(
@@ -1821,9 +1946,9 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         pendingExternalSyncRef.current = true;
         desiredSelectionRef.current = { start: sel.start, end: sel.end };
         restoreFocusAfterSyncRef.current = restoreFocus;
-        onChangeParagraphsRef.current(next, true);
+        onChangeParagraphsRef.current(next, false);
       },
-      [captureCurrentSelection, flushDomInput, refreshSummary]
+      [captureCurrentSelection, flushDomInput, pushInternalCheckpoint, refreshSummary]
     );
 
     const applyAlign = useCallback(
@@ -1831,6 +1956,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         const latestParagraphs = flushDomInput(false);
         const sel = captureCurrentSelection(latestParagraphs);
         const restoreFocus = options?.restoreFocus ?? true;
+        pushInternalCheckpoint('discrete', latestParagraphs, sel);
         typingBurstRef.current = false;
         const next = applyParagraphAlignToRange(
           latestParagraphs,
@@ -1841,9 +1967,9 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         pendingExternalSyncRef.current = true;
         desiredSelectionRef.current = { start: sel.start, end: sel.end };
         restoreFocusAfterSyncRef.current = restoreFocus;
-        onChangeParagraphsRef.current(next, true);
+        onChangeParagraphsRef.current(next, false);
       },
-      [captureCurrentSelection, flushDomInput]
+      [captureCurrentSelection, flushDomInput, pushInternalCheckpoint]
     );
 
     const insertOrUpdateMath = useCallback(
@@ -1872,6 +1998,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         const safeMath = sanitizeRunMath(math);
         if (!safeMath) return;
 
+        pushInternalCheckpoint('discrete', latestParagraphs, sel);
         typingBurstRef.current = false;
         pendingStyleRef.current = null;
         const { paragraphs: next, caretOffset } = replaceRangeWithMathRun(
@@ -1897,7 +2024,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           pendingExternalSyncRef.current = true;
           desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
           restoreFocusAfterSyncRef.current = false;
-          onChangeParagraphsRef.current(next, true);
+          onChangeParagraphsRef.current(next, false);
           if (restoreFocus) {
             requestAnimationFrame(() => {
               inlineEqInputRef.current?.focus({ preventScroll: true });
@@ -1908,15 +2035,15 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         pendingExternalSyncRef.current = true;
         desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
         restoreFocusAfterSyncRef.current = restoreFocus;
-        onChangeParagraphsRef.current(next, true);
+        onChangeParagraphsRef.current(next, false);
       },
-      [captureCurrentSelection, flushDomInput]
+      [captureCurrentSelection, flushDomInput, pushInternalCheckpoint]
     );
 
     const applyInlineEquationUpdate = useCallback(
       (
         nextSession: ActiveInlineEquationSession,
-        recordHistory = false,
+        _recordHistory = false,
         syncParagraph = true
       ) => {
         activeInlineMathRef.current = nextSession;
@@ -1950,7 +2077,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         );
         paragraphsRef.current = next;
         lastSelectionRef.current = nextSession.selectionRange;
-        onChangeParagraphsRef.current(next, recordHistory);
+        onChangeParagraphsRef.current(next, false);
       },
       []
     );
@@ -1967,7 +2094,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         activeInlineMathRef.current = null;
         setActiveInlineMath(null);
         onActiveInlineEquationChangeRef.current?.(null);
-        onChangeParagraphsRef.current(paragraphsRef.current, true);
+        internalHistoryRef.current.breakBurst();
+        onChangeParagraphsRef.current(paragraphsRef.current, false);
         if (restoreTextCaret) {
           lastSelectionRef.current = { start: endPos, end: endPos };
           requestAnimationFrame(() => {
@@ -1986,23 +2114,25 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       (snippet: string) => {
         const cur = activeInlineMathRef.current;
         if (!cur) return;
+        pushInternalCheckpoint('discrete');
         const next = applySnippetAtCursor(cur.latex, cur.cursor, snippet, cur.selection);
         applyInlineEquationUpdate(
           { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
-          true,
+          false,
           true
         );
         requestAnimationFrame(() => {
           inlineEqInputRef.current?.focus({ preventScroll: true });
         });
       },
-      [applyInlineEquationUpdate]
+      [applyInlineEquationUpdate, pushInternalCheckpoint]
     );
 
     const replaceInlineEquationLatex = useCallback(
       (latex: string) => {
         const cur = activeInlineMathRef.current;
         if (!cur) return;
+        pushInternalCheckpoint('discrete');
         applyInlineEquationUpdate(
           {
             ...cur,
@@ -2010,20 +2140,24 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             cursor: getInitialEditCursor(latex || '\\square'),
             selection: null,
           },
-          true,
+          false,
           true
         );
         requestAnimationFrame(() => {
           inlineEqInputRef.current?.focus({ preventScroll: true });
         });
       },
-      [applyInlineEquationUpdate]
+      [applyInlineEquationUpdate, pushInternalCheckpoint]
     );
 
     const updateInlineEquationMeta = useCallback(
       (patch: { fontSize?: number; color?: string; displayMode?: boolean }) => {
         const cur = activeInlineMathRef.current;
         if (!cur) return;
+        pushInternalCheckpoint('discrete');
+        if (patch.displayMode !== undefined) {
+          pendingExternalSyncRef.current = true;
+        }
         applyInlineEquationUpdate(
           {
             ...cur,
@@ -2033,25 +2167,93 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             ...(patch.color ? { color: patch.color } : {}),
             ...(patch.displayMode !== undefined ? { displayMode: patch.displayMode } : {}),
           },
-          true,
+          false,
           true
         );
         requestAnimationFrame(() => {
           inlineEqInputRef.current?.focus({ preventScroll: true });
         });
       },
-      [applyInlineEquationUpdate]
+      [applyInlineEquationUpdate, pushInternalCheckpoint]
     );
 
     const jumpNextInlineEquationPlaceholder = useCallback(() => {
       const cur = activeInlineMathRef.current;
       if (!cur) return;
+      internalHistoryRef.current.breakBurst();
       const nextCursor = jumpToNextSlotCursor(cur.latex, cur.cursor, false);
       applyInlineEquationUpdate({ ...cur, cursor: nextCursor, selection: null }, false, false);
       requestAnimationFrame(() => {
         inlineEqInputRef.current?.focus({ preventScroll: true });
       });
     }, [applyInlineEquationUpdate]);
+
+    // V1.11.10-1: Deshacer y Rehacer internos para texto y ecuaciones embebidas sin modificar la pila global
+    const applyInternalSnapshot = useCallback(
+      (snap: RichTextInternalSnapshot) => {
+        const nextParas = cloneRichParagraphs(snap.paragraphs);
+        const nextInline = cloneInlineMathSession(snap.inlineMath);
+        pendingStyleRef.current = null;
+        typingBurstRef.current = false;
+        dirtyFromInputRef.current = false;
+        if (inputDebounceRef.current !== null) {
+          window.clearTimeout(inputDebounceRef.current);
+          inputDebounceRef.current = null;
+        }
+        paragraphsRef.current = nextParas;
+        lastSelectionRef.current = { ...snap.selection };
+        activeInlineMathRef.current = nextInline;
+        setActiveInlineMath(nextInline);
+        onActiveInlineEquationChangeRef.current?.(nextInline);
+        pendingExternalSyncRef.current = true;
+        desiredSelectionRef.current = { ...snap.selection };
+        restoreFocusAfterSyncRef.current = !nextInline;
+        onChangeParagraphsRef.current(nextParas, false);
+        refreshSummary(nextParas);
+        if (nextInline) {
+          requestAnimationFrame(() => {
+            inlineEqInputRef.current?.focus({ preventScroll: true });
+          });
+        }
+      },
+      [cloneInlineMathSession, cloneRichParagraphs, refreshSummary]
+    );
+
+    const performInternalUndo = useCallback((): boolean => {
+      const latestParagraphs = dirtyFromInputRef.current
+        ? flushDomInput(false)
+        : paragraphsRef.current;
+      const latestSel = activeInlineMathRef.current
+        ? lastSelectionRef.current
+        : captureCurrentSelection(latestParagraphs);
+      const currentSnap: RichTextInternalSnapshot = {
+        paragraphs: cloneRichParagraphs(latestParagraphs),
+        selection: { ...latestSel },
+        inlineMath: cloneInlineMathSession(activeInlineMathRef.current),
+      };
+      const prev = internalHistoryRef.current.undo(currentSnap);
+      if (!prev) return false;
+      applyInternalSnapshot(prev);
+      return true;
+    }, [applyInternalSnapshot, captureCurrentSelection, cloneInlineMathSession, cloneRichParagraphs, flushDomInput]);
+
+    const performInternalRedo = useCallback((): boolean => {
+      const latestParagraphs = dirtyFromInputRef.current
+        ? flushDomInput(false)
+        : paragraphsRef.current;
+      const latestSel = activeInlineMathRef.current
+        ? lastSelectionRef.current
+        : captureCurrentSelection(latestParagraphs);
+      const currentSnap: RichTextInternalSnapshot = {
+        paragraphs: cloneRichParagraphs(latestParagraphs),
+        selection: { ...latestSel },
+        inlineMath: cloneInlineMathSession(activeInlineMathRef.current),
+      };
+      const next = internalHistoryRef.current.redo(currentSnap);
+      if (!next) return false;
+      applyInternalSnapshot(next);
+      return true;
+    }, [applyInternalSnapshot, captureCurrentSelection, cloneInlineMathSession, cloneRichParagraphs, flushDomInput]);
 
     useImperativeHandle(
       ref,
@@ -2085,16 +2287,34 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             lastSelectionRef.current.end
           );
         },
+        undo: performInternalUndo,
+        redo: performInternalRedo,
+        pushCheckpoint: (kind: EditorHistoryBurstKind = 'discrete') => {
+          const latestParagraphs = dirtyFromInputRef.current
+            ? flushDomInput(false)
+            : paragraphsRef.current;
+          const latestSel = activeInlineMathRef.current
+            ? lastSelectionRef.current
+            : captureCurrentSelection(latestParagraphs);
+          pushInternalCheckpoint(kind, latestParagraphs, latestSel);
+        },
+        canUndo: () => internalHistoryRef.current.canUndo(),
+        canRedo: () => internalHistoryRef.current.canRedo(),
       }),
       [
         applyAlign,
         applyStyle,
+        captureCurrentSelection,
         computeSummary,
         finishInlineEquationEditing,
+        flushDomInput,
         focusInlineEquationInput,
         insertInlineEquationSnippet,
         insertOrUpdateMath,
         jumpNextInlineEquationPlaceholder,
+        performInternalRedo,
+        performInternalUndo,
+        pushInternalCheckpoint,
         replaceInlineEquationLatex,
         stepFontSize,
         updateInlineEquationMeta,
@@ -2102,36 +2322,62 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     );
 
     const handleBeforeInput = (e: React.FormEvent<HTMLDivElement>) => {
-      if (composingRef.current || !pendingStyleRef.current) return;
+      if (composingRef.current) return;
       const native = e.nativeEvent as InputEvent;
-      if (
-        (native.inputType === 'insertText' || native.inputType === 'insertReplacementText') &&
-        typeof native.data === 'string' &&
-        native.data.length > 0
-      ) {
-        e.preventDefault();
-        const latestParagraphs = flushDomInput(false);
-        const sel = captureCurrentSelection(latestParagraphs);
-        const caretBase = getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
-        const activeStyle = resolveRunStyle(
-          { ...caretBase, ...(pendingStyleRef.current || {}) },
-          defaultsRef.current
-        );
-        pendingStyleRef.current = null;
+      const inputType = native.inputType || '';
+      const isDeleteInput = inputType.startsWith('delete');
+      const isDiscreteInput =
+        inputType === 'insertFromPaste' ||
+        inputType === 'insertFromDrop' ||
+        inputType === 'insertFromYank' ||
+        inputType.startsWith('format');
+      const burstKind: EditorHistoryBurstKind = isDiscreteInput
+        ? 'discrete'
+        : isDeleteInput
+        ? 'delete'
+        : 'type';
 
-        const { paragraphs: next, caretOffset } = insertTextAtRange(
-          latestParagraphs,
-          sel,
-          native.data,
-          activeStyle,
-          defaultsRef.current
-        );
-        pendingExternalSyncRef.current = true;
-        desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
-        restoreFocusAfterSyncRef.current = true;
-        const recordHistory = !typingBurstRef.current;
-        typingBurstRef.current = true;
-        onChangeParagraphsRef.current(next, recordHistory);
+      if (pendingStyleRef.current) {
+        if (
+          (inputType === 'insertText' || inputType === 'insertReplacementText') &&
+          typeof native.data === 'string' &&
+          native.data.length > 0
+        ) {
+          e.preventDefault();
+          const latestParagraphs = flushDomInput(false);
+          const sel = captureCurrentSelection(latestParagraphs);
+          pushInternalCheckpoint('type', latestParagraphs, sel);
+          const caretBase = getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
+          const activeStyle = resolveRunStyle(
+            { ...caretBase, ...(pendingStyleRef.current || {}) },
+            defaultsRef.current
+          );
+          pendingStyleRef.current = null;
+
+          const { paragraphs: next, caretOffset } = insertTextAtRange(
+            latestParagraphs,
+            sel,
+            native.data,
+            activeStyle,
+            defaultsRef.current
+          );
+          pendingExternalSyncRef.current = true;
+          desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
+          restoreFocusAfterSyncRef.current = true;
+          typingBurstRef.current = true;
+          onChangeParagraphsRef.current(next, false);
+          return;
+        }
+      }
+
+      // V1.11.10-1: Captura estado previo en la pila interna antes de mutaciones nativas de contentEditable
+      if (inputType !== 'historyUndo' && inputType !== 'historyRedo') {
+        const shouldSyncBefore =
+          dirtyFromInputRef.current &&
+          (burstKind === 'discrete' || lastRecordedBurstKindRef.current !== burstKind);
+        const baseParas = shouldSyncBefore ? flushDomInput(false) : paragraphsRef.current;
+        const baseSel = captureCurrentSelection(baseParas);
+        pushInternalCheckpoint(burstKind, baseParas, baseSel);
       }
     };
 
@@ -2182,20 +2428,26 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       }
       if (ctrl && keyLower === 'z') {
         e.preventDefault();
-        flushDomInput(false);
-        typingBurstRef.current = false;
-        pendingExternalSyncRef.current = true;
-        if (e.shiftKey) onRedo?.();
-        else onUndo?.();
+        // V1.11.10-1: Deshacer/Rehacer interno en editor de texto y celda sin afectar la pizarra
+        if (e.shiftKey) performInternalRedo();
+        else performInternalUndo();
         return;
       }
       if (ctrl && keyLower === 'y') {
         e.preventDefault();
-        flushDomInput(false);
-        typingBurstRef.current = false;
-        pendingExternalSyncRef.current = true;
-        onRedo?.();
+        performInternalRedo();
         return;
+      }
+
+      if (
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'Home' ||
+        e.key === 'End'
+      ) {
+        internalHistoryRef.current.breakBurst();
       }
 
       if (e.key === 'Escape') {
@@ -2233,6 +2485,33 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           lastKnownActiveStyleRef.current = preserved;
           pendingStyleRef.current = { ...preserved };
         }
+      }
+
+      // V1.11.10-7: Shift+Enter inserta un salto de párrafo limpio (preserva estilo y viñetas/numeración en celdas y cuadros)
+      if (e.key === 'Enter' && e.shiftKey) {
+        e.preventDefault();
+        const latestParagraphs = flushDomInput(false);
+        const sel = captureCurrentSelection(latestParagraphs);
+        pushInternalCheckpoint('discrete', latestParagraphs, sel);
+        const caretBase = getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
+        const activeStyle = resolveRunStyle(
+          { ...caretBase, ...(pendingStyleRef.current || {}) },
+          defaultsRef.current
+        );
+        const { paragraphs: next, caretOffset } = insertTextAtRange(
+          latestParagraphs,
+          sel,
+          '\n',
+          activeStyle,
+          defaultsRef.current
+        );
+        pendingStyleRef.current = { ...activeStyle };
+        typingBurstRef.current = false;
+        pendingExternalSyncRef.current = true;
+        desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
+        restoreFocusAfterSyncRef.current = true;
+        onChangeParagraphsRef.current(next, false);
+        return;
       }
 
       // Delega navegación entre celdas (Tab, Shift+Tab, Enter, flechas) cuando está dentro de una tabla
@@ -2289,15 +2568,19 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         defaultsRef.current
       );
 
+      pushInternalCheckpoint('discrete', latestParagraphs, sel);
       typingBurstRef.current = false;
       pendingStyleRef.current = null;
       pendingExternalSyncRef.current = true;
       desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
       restoreFocusAfterSyncRef.current = true;
-      onChangeParagraphsRef.current(next, true);
+      onChangeParagraphsRef.current(next, false);
     };
 
     const handleCompositionStart = () => {
+      const latestParagraphs = flushDomInput(false);
+      const sel = captureCurrentSelection(latestParagraphs);
+      pushInternalCheckpoint('type', latestParagraphs, sel);
       composingRef.current = true;
     };
 
@@ -2406,14 +2689,15 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           defaultsRef.current
         );
 
+        pushInternalCheckpoint('discrete', latestParagraphs);
         typingBurstRef.current = false;
         pendingStyleRef.current = null;
         pendingExternalSyncRef.current = true;
         desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
         restoreFocusAfterSyncRef.current = true;
-        onChangeParagraphsRef.current(next, true);
+        onChangeParagraphsRef.current(next, false);
       },
-      [flushDomInput, spellMenu]
+      [flushDomInput, pushInternalCheckpoint, spellMenu]
     );
 
     const handleIgnoreWord = useCallback(
@@ -2498,6 +2782,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         defaultsRef.current
       );
 
+      pushInternalCheckpoint('discrete', latestParagraphs, sel);
       typingBurstRef.current = false;
       pendingStyleRef.current = null;
       const initialLatex = '\\square';
@@ -2529,7 +2814,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       lastSelectionRef.current = mathRange;
       pendingExternalSyncRef.current = true;
       restoreFocusAfterSyncRef.current = false;
-      onChangeParagraphsRef.current(next, true);
+      onChangeParagraphsRef.current(next, false);
 
       inlineEqInputRef.current?.focus({ preventScroll: true });
       requestAnimationFrame(() => {
@@ -2585,6 +2870,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     };
 
     const handleEditableMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+      internalHistoryRef.current.breakBurst();
       const target = e.target as HTMLElement | null;
       const mathSpan = target?.closest?.('[data-rt-math="1"]') as HTMLElement | null;
       if (mathSpan && editableRef.current?.contains(mathSpan)) {
@@ -2745,6 +3031,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     const commitInlineMathTextChunk = (raw: string) => {
       const cur = activeInlineMathRef.current;
       if (!raw || !cur) return;
+      pushInternalCheckpoint('type');
       // V1.11.9-2 / V1.11.9-6: Respeta subselección y bloques entre paréntesis balanceados
       const next = applyTextInputAtCursor(cur.latex, cur.cursor, raw, cur.selection);
       applyInlineEquationUpdate(
@@ -2763,21 +3050,21 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       const keyLower = e.key.toLowerCase();
       if (ctrl && keyLower === 'z') {
         e.preventDefault();
-        finishInlineEquationEditing(false);
-        if (e.shiftKey) onRedo?.();
-        else onUndo?.();
+        // V1.11.10-1: Deshacer/Rehacer interno en ecuación embebida sin cerrar ni tocar el historial global
+        if (e.shiftKey) performInternalRedo();
+        else performInternalUndo();
         return;
       }
       if (ctrl && keyLower === 'y') {
         e.preventDefault();
-        finishInlineEquationEditing(false);
-        onRedo?.();
+        performInternalRedo();
         return;
       }
 
       // V1.11.9-6: Selección completa, copia, corte y reemplazo AST en ecuación embebida
       if (ctrl && keyLower === 'a') {
         e.preventDefault();
+        internalHistoryRef.current.breakBurst();
         const ast = parseLatexToAst(cur.latex);
         const seq = getSeqAtPath(ast, cur.cursor.path);
         const path = seq ? cur.cursor.path : [];
@@ -2807,20 +3094,21 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (ctrl && keyLower === 'x') {
         e.preventDefault();
+        pushInternalCheckpoint('discrete');
         if (cur.selection && cur.selection.start !== cur.selection.end) {
           const slice = getLatexSelectionSlice(cur.latex, cur.selection);
           copyLatexTextToClipboard(slice);
           const next = deleteLatexSelection(cur.latex, cur.cursor, cur.selection);
           applyInlineEquationUpdate(
             { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
-            true,
+            false,
             true
           );
         } else {
           copyLatexTextToClipboard(cur.latex);
           applyInlineEquationUpdate(
             { ...cur, latex: '\\square', cursor: { path: [], offset: 0 }, selection: null },
-            true,
+            false,
             true
           );
         }
@@ -2835,6 +3123,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === ' ' || e.code === 'Space') {
         e.preventDefault();
+        pushInternalCheckpoint('type');
         const base =
           cur.selection && cur.selection.start !== cur.selection.end
             ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
@@ -2854,6 +3143,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'Tab') {
         e.preventDefault();
+        internalHistoryRef.current.breakBurst();
         const nextCursor = jumpToNextSlotCursor(cur.latex, cur.cursor, e.shiftKey);
         applyInlineEquationUpdate({ ...cur, cursor: nextCursor, selection: null }, false, false);
         return;
@@ -2861,6 +3151,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'Enter') {
         e.preventDefault();
+        internalHistoryRef.current.breakBurst();
         if (cur.latex.includes('\\square') && !ctrl) {
           const nextCursor = jumpToNextSlotCursor(cur.latex, cur.cursor, false);
           applyInlineEquationUpdate({ ...cur, cursor: nextCursor, selection: null }, false, false);
@@ -2872,6 +3163,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
+        internalHistoryRef.current.breakBurst();
         if (e.shiftKey) {
           const nextOffset = Math.max(0, cur.cursor.offset - 1);
           const anchorOffset =
@@ -2908,6 +3200,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'ArrowRight') {
         e.preventDefault();
+        internalHistoryRef.current.breakBurst();
         if (e.shiftKey) {
           const ast = parseLatexToAst(cur.latex);
           const seq = getSeqAtPath(ast, cur.cursor.path);
@@ -2947,6 +3240,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'ArrowUp') {
         e.preventDefault();
+        internalHistoryRef.current.breakBurst();
         applyInlineEquationUpdate(
           { ...cur, cursor: stepCursorVertical(cur.latex, cur.cursor, 'up'), selection: null },
           false,
@@ -2957,6 +3251,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        internalHistoryRef.current.breakBurst();
         applyInlineEquationUpdate(
           { ...cur, cursor: stepCursorVertical(cur.latex, cur.cursor, 'down'), selection: null },
           false,
@@ -2967,6 +3262,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'Home') {
         e.preventDefault();
+        internalHistoryRef.current.breakBurst();
         applyInlineEquationUpdate(
           {
             ...cur,
@@ -2984,6 +3280,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'End') {
         e.preventDefault();
+        internalHistoryRef.current.breakBurst();
         const ast = parseLatexToAst(cur.latex);
         const seq = getSeqAtPath(ast, cur.cursor.path);
         applyInlineEquationUpdate(
@@ -3003,13 +3300,14 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'Backspace') {
         e.preventDefault();
-        const next =
-          cur.selection && cur.selection.start !== cur.selection.end
-            ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
-            : applyBackspaceAtCursor(cur.latex, cur.cursor);
+        const hasRange = Boolean(cur.selection && cur.selection.start !== cur.selection.end);
+        pushInternalCheckpoint(hasRange ? 'discrete' : 'delete');
+        const next = hasRange && cur.selection
+          ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
+          : applyBackspaceAtCursor(cur.latex, cur.cursor);
         applyInlineEquationUpdate(
           { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
-          true,
+          false,
           true
         );
         return;
@@ -3017,13 +3315,14 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
       if (e.key === 'Delete') {
         e.preventDefault();
-        const next =
-          cur.selection && cur.selection.start !== cur.selection.end
-            ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
-            : applyDeleteAtCursor(cur.latex, cur.cursor);
+        const hasRange = Boolean(cur.selection && cur.selection.start !== cur.selection.end);
+        pushInternalCheckpoint(hasRange ? 'discrete' : 'delete');
+        const next = hasRange && cur.selection
+          ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
+          : applyDeleteAtCursor(cur.latex, cur.cursor);
         applyInlineEquationUpdate(
           { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
-          true,
+          false,
           true
         );
       }
@@ -3032,7 +3331,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     return (
       <div
         ref={wrapperRef}
-        className={`relative w-full min-h-full ${className}`}
+        className={`relative w-full ${compactCell ? 'min-h-0' : 'min-h-full'} ${className}`}
       >
         {showToolbar && (
           <div
@@ -3086,6 +3385,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => stepFontSize(-2, { restoreFocus: true })}
               className="px-1.5 py-0.5 text-xs rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
               title="Reducir tamaño"
@@ -3109,6 +3409,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             />
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => stepFontSize(2, { restoreFocus: true })}
               className="px-1.5 py-0.5 text-xs rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
               title="Aumentar tamaño"
@@ -3215,7 +3516,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
                 <button
                   type="button"
                   onClick={() => {
-                    flushDomInput(false);
+                    const latestParagraphs = flushDomInput(false);
+                    pushInternalCheckpoint('discrete', latestParagraphs);
                     pendingExternalSyncRef.current = true;
                     onChangeListStyle(listStyle === 'bullet' ? 'none' : 'bullet');
                   }}
@@ -3231,7 +3533,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
                 <button
                   type="button"
                   onClick={() => {
-                    flushDomInput(false);
+                    const latestParagraphs = flushDomInput(false);
+                    pushInternalCheckpoint('discrete', latestParagraphs);
                     pendingExternalSyncRef.current = true;
                     onChangeListStyle(listStyle === 'numbered' ? 'none' : 'numbered');
                   }}
@@ -3265,15 +3568,11 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
               onCommitColor={(hex) => {
                 const snap = colorPreviewSnapshotRef.current;
                 colorPreviewSnapshotRef.current = null;
-                if (snap && onPushParagraphsSnapshot) {
-                  try {
-                    onPushParagraphsSnapshot(snap);
-                  } catch {
-                    // ignorar
-                  }
-                  applyStyle({ color: hex }, { restoreFocus: false, recordHistory: false });
+                if (snap) {
+                  pushInternalCheckpoint('discrete', snap);
+                  applyStyle({ color: hex }, { restoreFocus: true, recordHistory: false });
                 } else {
-                  applyStyle({ color: hex }, { restoreFocus: false, recordHistory: true });
+                  applyStyle({ color: hex }, { restoreFocus: true, recordHistory: true });
                 }
               }}
               onCancelPreview={() => {
@@ -3399,10 +3698,11 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             const pasted =
               e.clipboardData?.getData('text/plain') || getInternalLatexClipboard();
             if (!pasted) return;
+            pushInternalCheckpoint('discrete');
             const next = pasteLatexIntoEquation(cur.latex, cur.cursor, cur.selection, pasted);
             applyInlineEquationUpdate(
               { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
-              true,
+              false,
               true
             );
           }}
@@ -3435,14 +3735,21 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             refreshSummary();
           }}
           onBlur={() => {
-            captureCurrentSelection();
+            // V1.11.10-6: No sobrescribir lastSelectionRef en blur para preservar selección parcial al usar la cinta
             flushDomInput(false);
           }}
-          className={`rt-editable-surface canvas-no-scrollbar box-border min-h-full outline-none select-text cursor-text leading-snug whitespace-pre-wrap break-words bg-transparent ${
+          className={`rt-editable-surface canvas-no-scrollbar box-border outline-none select-text cursor-text leading-snug whitespace-pre-wrap break-words bg-transparent ${
             compactCell
-              ? 'w-full border-2 border-blue-500 px-1.5 py-1'
-              : `border-2 border-blue-600 shadow-[0_0_0_1px_rgba(37,99,235,0.2)] rounded p-1.5 ${
-                  autoWidth ? 'min-w-[64px]' : 'w-full'
+              ? 'w-full min-h-0 border-2 border-blue-500 px-1.5 py-1'
+              : `min-h-full border-2 border-blue-600 shadow-[0_0_0_1px_rgba(37,99,235,0.2)] rounded p-1.5 ${
+                  autoWidth
+                    ? normalizedParagraphs.length <= 1 &&
+                      !normalizedParagraphs.some((p) =>
+                        (p.runs || []).some((r) => isMathRun(r) || (r.text || '').length > 0)
+                      )
+                      ? 'min-w-[64px]'
+                      : 'min-w-[24px]'
+                    : 'w-full'
                 }`
           }`}
           style={{

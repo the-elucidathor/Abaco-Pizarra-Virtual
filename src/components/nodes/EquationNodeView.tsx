@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 // OPT: 1.1 — Carga diferida de KaTeX bajo demanda
 import {
   renderKatexToStringLazy,
@@ -8,6 +8,10 @@ import {
 import { Check, ChevronDown, GripVertical, Maximize2 } from 'lucide-react';
 import type { EquationObject } from '../../types/whiteboard';
 import { BUILTIN_EQUATIONS } from '../../utils/equationCatalog';
+import {
+  EditorHistoryStack,
+  type EditorHistoryBurstKind,
+} from '../../utils/editorHistory';
 import {
   type CursorStep,
   type MathCursor,
@@ -38,6 +42,41 @@ const MIN_EQ_HEIGHT = 18;
 const MAX_EQ_WIDTH = 680;
 const MAX_EQ_HEIGHT = 420;
 
+// V1.11.10-1: Controlador expuesto para Deshacer/Rehacer interno e hitos desde cinta/atajos globales
+export interface EquationNodeEditorHandle {
+  undo: () => boolean;
+  redo: () => boolean;
+  pushCheckpoint: (kind?: EditorHistoryBurstKind) => void;
+  canUndo: () => boolean;
+  canRedo: () => boolean;
+  focus: () => void;
+}
+
+interface EquationInternalSnapshot {
+  latex: string;
+  cursor: MathCursor;
+  selection: MathSelectionRange | null;
+  fontSize: number;
+  backgroundColor: string;
+  color: string;
+}
+
+function cloneCursor(c: MathCursor): MathCursor {
+  return {
+    path: c.path.map((s) => ({ nodeIdx: s.nodeIdx, slot: s.slot })),
+    offset: c.offset,
+  };
+}
+
+function cloneSelection(s: MathSelectionRange | null): MathSelectionRange | null {
+  if (!s) return null;
+  return {
+    path: s.path.map((st) => ({ nodeIdx: st.nodeIdx, slot: st.slot })),
+    start: s.start,
+    end: s.end,
+  };
+}
+
 interface EquationNodeViewProps {
   obj: EquationObject;
   isEditing?: boolean;
@@ -50,7 +89,8 @@ interface EquationNodeViewProps {
   onCursorChange?: (cursor: MathCursor) => void;
   onSelectionChange?: (selection: MathSelectionRange | null) => void;
   onChangeLatex?: (latex: string, recordHistory?: boolean) => void;
-  onUpdateMeta?: (patch: Partial<EquationObject>) => void;
+  // V1.11.10-1: Permite actualizar metadatos sin registrar historial de pizarra mientras el editor sigue abierto
+  onUpdateMeta?: (patch: Partial<EquationObject>, recordHistory?: boolean) => void;
   onAutoResize?: (width: number, height: number) => void;
   onFinishEditing?: () => void;
   onOpenFullModal?: () => void;
@@ -67,7 +107,7 @@ function pathsEqual(a: CursorStep[], b: CursorStep[]): boolean {
 }
 
 // OPT: 2.6 — Evita re-renderizar ecuaciones KaTeX cuando no cambian sus props
-export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
+export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHandle, EquationNodeViewProps>(({
   obj,
   isEditing = false,
   isDragging = false,
@@ -82,7 +122,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
   onFinishEditing,
   onOpenFullModal,
   onGripPointerDown,
-}) => {
+}, ref) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const katexReady = useKatexReady();
   const katexWrapRef = useRef<HTMLDivElement>(null);
@@ -90,6 +130,105 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
   const isComposingRef = useRef(false);
   const dragSelectingRef = useRef(false);
   const dragAnchorRef = useRef<MathCursor | null>(null);
+
+  // V1.11.10-1: Historial interno propio de la sesión de edición de ecuación
+  const internalHistoryRef = useRef(new EditorHistoryStack<EquationInternalSnapshot>({ maxEntries: 120, burstMs: 700 }));
+  const prevEditingSessionRef = useRef<{ isEditing: boolean; id: string }>({ isEditing: false, id: obj.id });
+
+  const captureSnapshot = useCallback((): EquationInternalSnapshot => ({
+    latex: obj.latex,
+    cursor: cloneCursor(cursor),
+    selection: cloneSelection(selection),
+    fontSize: obj.fontSize,
+    backgroundColor: obj.backgroundColor,
+    color: obj.color,
+  }), [obj.latex, obj.fontSize, obj.backgroundColor, obj.color, cursor, selection]);
+
+  const latestSnapshotRef = useRef<EquationInternalSnapshot>(captureSnapshot());
+  latestSnapshotRef.current = captureSnapshot();
+
+  const applySnapshot = useCallback((snap: EquationInternalSnapshot) => {
+    const cur = latestSnapshotRef.current;
+    if (snap.latex !== cur.latex) {
+      onChangeLatex?.(snap.latex, false);
+    }
+    const metaPatch: Partial<EquationObject> = {};
+    if (snap.fontSize !== cur.fontSize) metaPatch.fontSize = snap.fontSize;
+    if (snap.backgroundColor !== cur.backgroundColor) metaPatch.backgroundColor = snap.backgroundColor;
+    if (snap.color !== cur.color) metaPatch.color = snap.color;
+    if (Object.keys(metaPatch).length > 0) {
+      onUpdateMeta?.(metaPatch, false);
+    }
+    onSelectionChange?.(cloneSelection(snap.selection));
+    onCursorChange?.(cloneCursor(snap.cursor));
+  }, [onChangeLatex, onUpdateMeta, onSelectionChange, onCursorChange]);
+
+  const pushInternalCheckpoint = useCallback((kind: EditorHistoryBurstKind = 'discrete') => {
+    internalHistoryRef.current.recordBeforeChange(
+      {
+        latex: latestSnapshotRef.current.latex,
+        cursor: cloneCursor(latestSnapshotRef.current.cursor),
+        selection: cloneSelection(latestSnapshotRef.current.selection),
+        fontSize: latestSnapshotRef.current.fontSize,
+        backgroundColor: latestSnapshotRef.current.backgroundColor,
+        color: latestSnapshotRef.current.color,
+      },
+      kind
+    );
+  }, []);
+
+  const performUndo = useCallback((): boolean => {
+    const prev = internalHistoryRef.current.undo({
+      latex: latestSnapshotRef.current.latex,
+      cursor: cloneCursor(latestSnapshotRef.current.cursor),
+      selection: cloneSelection(latestSnapshotRef.current.selection),
+      fontSize: latestSnapshotRef.current.fontSize,
+      backgroundColor: latestSnapshotRef.current.backgroundColor,
+      color: latestSnapshotRef.current.color,
+    });
+    if (!prev) return false;
+    applySnapshot(prev);
+    return true;
+  }, [applySnapshot]);
+
+  const performRedo = useCallback((): boolean => {
+    const next = internalHistoryRef.current.redo({
+      latex: latestSnapshotRef.current.latex,
+      cursor: cloneCursor(latestSnapshotRef.current.cursor),
+      selection: cloneSelection(latestSnapshotRef.current.selection),
+      fontSize: latestSnapshotRef.current.fontSize,
+      backgroundColor: latestSnapshotRef.current.backgroundColor,
+      color: latestSnapshotRef.current.color,
+    });
+    if (!next) return false;
+    applySnapshot(next);
+    return true;
+  }, [applySnapshot]);
+
+  useImperativeHandle(ref, () => ({
+    undo: performUndo,
+    redo: performRedo,
+    pushCheckpoint: pushInternalCheckpoint,
+    canUndo: () => internalHistoryRef.current.canUndo(),
+    canRedo: () => internalHistoryRef.current.canRedo(),
+    focus: () => {
+      try {
+        inputRef?.current?.focus({ preventScroll: true });
+      } catch {
+        // noop
+      }
+    },
+  }), [performUndo, performRedo, pushInternalCheckpoint, inputRef]);
+
+  useEffect(() => {
+    const prev = prevEditingSessionRef.current;
+    if (isEditing && (!prev.isEditing || prev.id !== obj.id)) {
+      internalHistoryRef.current.reset();
+    } else if (!isEditing && prev.isEditing) {
+      internalHistoryRef.current.reset();
+    }
+    prevEditingSessionRef.current = { isEditing, id: obj.id };
+  }, [isEditing, obj.id]);
 
   useEffect(() => {
     if (!isEditing) {
@@ -245,7 +384,13 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
   const handleSurfaceMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    inputRef?.current?.focus();
+    // V1.11.10-3: Evita desplazamientos de foco al pulsar la superficie de la ecuación
+    try {
+      inputRef?.current?.focus({ preventScroll: true });
+    } catch {
+      // noop
+    }
+    internalHistoryRef.current.breakBurst();
     const pt = resolveAtomPoint(e.clientX, e.clientY);
     if (!pt) return;
 
@@ -268,6 +413,8 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
   const commitTextChunk = (raw: string) => {
     if (!raw || !onChangeLatex || !onCursorChange) return;
+    // V1.11.10-1: Registra punto de deshacer interno antes de modificar el AST
+    pushInternalCheckpoint('type');
     // V1.11.9-1: Respeta la subselección activa (p. ej. reemplazo o conversión a fracción con '/')
     const next = applyTextInputAtCursor(obj.latex, cursor, raw, selection);
     onSelectionChange?.(null);
@@ -288,9 +435,27 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
     const ctrlOrMeta = e.ctrlKey || e.metaKey;
     const lowerKey = e.key.toLowerCase();
 
+    // V1.11.10-1: Deshacer y Rehacer internos dentro del editor de ecuaciones sin afectar el lienzo
+    if (ctrlOrMeta && !e.altKey && lowerKey === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) {
+        performRedo();
+      } else {
+        performUndo();
+      }
+      return;
+    }
+
+    if (ctrlOrMeta && !e.altKey && lowerKey === 'y') {
+      e.preventDefault();
+      performRedo();
+      return;
+    }
+
     // V1.11.8-7d: Ctrl/Cmd+A selecciona toda la secuencia activa para aplicar estilo o color parcial
     if (ctrlOrMeta && lowerKey === 'a') {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       const ast = parseLatexToAst(obj.latex);
       const seq = getSeqAtPath(ast, cursor.path);
       if (seq && seq.length > 0) {
@@ -314,11 +479,13 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
     if (ctrlOrMeta && lowerKey === 'x') {
       if (selection && selection.start !== selection.end && onChangeLatex && onCursorChange) {
         e.preventDefault();
+        // V1.11.10-1: Guarda estado previo interno sin registrar en historial global
+        pushInternalCheckpoint('discrete');
         const sliceTex = getLatexSelectionSlice(obj.latex, selection);
         if (sliceTex) copyLatexTextToClipboard(sliceTex);
         const del = deleteLatexSelection(obj.latex, cursor, selection);
         onSelectionChange?.(null);
-        onChangeLatex(del.latex, true);
+        onChangeLatex(del.latex, false);
         onCursorChange(del.cursor);
       }
       return;
@@ -328,6 +495,8 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
     if (e.key === ' ' || e.code === 'Space') {
       e.preventDefault();
       if (!onChangeLatex || !onCursorChange) return;
+      // V1.11.10-1: Agrupa espacio dentro de la ráfaga de escritura
+      pushInternalCheckpoint('type');
       onSelectionChange?.(null);
       const next = insertMathSpaceAtCursor(
         obj.latex,
@@ -342,6 +511,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
     if (e.key === 'Tab') {
       e.preventDefault();
       if (!onCursorChange) return;
+      internalHistoryRef.current.breakBurst();
       onSelectionChange?.(null);
       onCursorChange(jumpToNextSlotCursor(obj.latex, cursor, e.shiftKey));
       return;
@@ -349,6 +519,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
     if (e.key === 'Enter') {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       onSelectionChange?.(null);
       if (obj.latex.includes('\\square') && !e.ctrlKey && !e.metaKey) {
         onCursorChange?.(jumpToNextSlotCursor(obj.latex, cursor, false));
@@ -361,6 +532,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
     // V1.11.8-7d: Shift+Izquierda / Shift+Derecha extiende subselección en el nivel actual
     if (e.key === 'ArrowLeft' && e.shiftKey) {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       const nextOffset = Math.max(0, cursor.offset - 1);
       const anchorOffset =
         selection && pathsEqual(selection.path, cursor.path)
@@ -383,6 +555,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
     if (e.key === 'ArrowRight' && e.shiftKey) {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       const ast = parseLatexToAst(obj.latex);
       const seq = getSeqAtPath(ast, cursor.path);
       const maxLen = seq ? seq.length : 0;
@@ -408,6 +581,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       onSelectionChange?.(null);
       onCursorChange?.(stepCursorLeft(obj.latex, cursor));
       return;
@@ -415,6 +589,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
     if (e.key === 'ArrowRight') {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       onSelectionChange?.(null);
       onCursorChange?.(stepCursorRight(obj.latex, cursor));
       return;
@@ -422,6 +597,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
     if (e.key === 'ArrowUp') {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       onSelectionChange?.(null);
       onCursorChange?.(stepCursorVertical(obj.latex, cursor, 'up'));
       return;
@@ -429,6 +605,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       onSelectionChange?.(null);
       onCursorChange?.(stepCursorVertical(obj.latex, cursor, 'down'));
       return;
@@ -436,6 +613,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
     if (e.key === 'Home') {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       onSelectionChange?.(null);
       onCursorChange?.({
         path: cursor.offset === 0 ? [] : cursor.path,
@@ -446,6 +624,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
 
     if (e.key === 'End') {
       e.preventDefault();
+      internalHistoryRef.current.breakBurst();
       onSelectionChange?.(null);
       const ast = parseLatexToAst(obj.latex);
       const seq = getSeqAtPath(ast, cursor.path);
@@ -460,12 +639,15 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
       e.preventDefault();
       if (!onChangeLatex || !onCursorChange) return;
       if (selection && selection.start !== selection.end) {
+        // V1.11.10-1: Checkpoint discreto al borrar una subselección
+        pushInternalCheckpoint('discrete');
         const del = deleteLatexSelection(obj.latex, cursor, selection);
         onSelectionChange?.(null);
         onChangeLatex(del.latex, false);
         onCursorChange(del.cursor);
         return;
       }
+      pushInternalCheckpoint('delete');
       onSelectionChange?.(null);
       const next = applyBackspaceAtCursor(obj.latex, cursor);
       onChangeLatex(next.latex, false);
@@ -477,12 +659,14 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
       e.preventDefault();
       if (!onChangeLatex || !onCursorChange) return;
       if (selection && selection.start !== selection.end) {
+        pushInternalCheckpoint('discrete');
         const del = deleteLatexSelection(obj.latex, cursor, selection);
         onSelectionChange?.(null);
         onChangeLatex(del.latex, false);
         onCursorChange(del.cursor);
         return;
       }
+      pushInternalCheckpoint('delete');
       onSelectionChange?.(null);
       const next = applyDeleteAtCursor(obj.latex, cursor);
       onChangeLatex(next.latex, false);
@@ -493,7 +677,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
   if (!isEditing) {
     return (
       <div
-        className={`w-full h-full flex items-center justify-center px-1 py-0.5 rounded-md overflow-visible select-none katex-canvas-node transition-opacity duration-75 ${
+        className={`w-full h-full flex items-center justify-center px-1 py-0.5 rounded-md overflow-visible select-none katex-canvas-node ${
           obj.backgroundColor === 'transparent'
             ? 'border border-transparent'
             : 'border border-slate-200/80 dark:border-slate-700/80 shadow-xs'
@@ -508,9 +692,10 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
           opacity: isDragging ? 0.65 : undefined,
         }}
       >
+        {/* V1.11.10-11: Contenedor interno sin max-w-full para mantener escalado nítido con zoom alto */}
         <div
           data-tight-content="eq"
-          className="max-w-full overflow-visible canvas-no-scrollbar"
+          className="eq-zoom-crisp-inner shrink-0 whitespace-nowrap overflow-visible canvas-no-scrollbar"
           dangerouslySetInnerHTML={{ __html: html }}
         />
       </div>
@@ -520,7 +705,7 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
   // V1.11.8-7b & 7e / V1.11.9-4: Edición transparente ceñida al contenido real
   return (
     <div
-      className={`relative w-full h-full flex items-center justify-center px-1 py-0.5 rounded-md overflow-visible select-none katex-canvas-node border border-blue-600 shadow-[0_0_0_1px_rgba(37,99,235,0.22)] transition-opacity duration-75 ${
+      className={`relative w-full h-full flex items-center justify-center px-1 py-0.5 rounded-md overflow-visible select-none katex-canvas-node border border-blue-600 shadow-[0_0_0_1px_rgba(37,99,235,0.22)] ${
         isDragging ? 'opacity-65' : ''
       }`}
       style={{
@@ -563,9 +748,11 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
           if (text && onChangeLatex && onCursorChange) {
             e.preventDefault();
             e.stopPropagation();
+            // V1.11.10-1: Registra punto interno antes de pegar sin tocar el historial del lienzo
+            pushInternalCheckpoint('discrete');
             const pasted = pasteLatexIntoEquation(obj.latex, cursor, selection, text);
             onSelectionChange?.(null);
-            onChangeLatex(pasted.latex, true);
+            onChangeLatex(pasted.latex, false);
             onCursorChange(pasted.cursor);
           }
         }}
@@ -623,7 +810,9 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
-                  onUpdateMeta?.({ backgroundColor: 'transparent' });
+                  // V1.11.10-1: Cambio de fondo dentro del editor queda en pila interna
+                  pushInternalCheckpoint('discrete');
+                  onUpdateMeta?.({ backgroundColor: 'transparent' }, false);
                   setMenuOpen(false);
                 }}
                 className={`flex-1 py-1 rounded border text-[11px] ${
@@ -638,7 +827,8 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
-                  onUpdateMeta?.({ backgroundColor: '#ffffff' });
+                  pushInternalCheckpoint('discrete');
+                  onUpdateMeta?.({ backgroundColor: '#ffffff' }, false);
                   setMenuOpen(false);
                 }}
                 className={`flex-1 py-1 rounded border text-[11px] ${
@@ -665,8 +855,10 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
+                    // V1.11.10-1: Plantilla rápida dentro de la pila interna del editor
+                    pushInternalCheckpoint('discrete');
                     onSelectionChange?.(null);
-                    onChangeLatex?.(eq.latex, true);
+                    onChangeLatex?.(eq.latex, false);
                     onCursorChange?.(getInitialEditCursor(eq.latex));
                     setMenuOpen(false);
                   }}
@@ -706,4 +898,5 @@ export const EquationNodeView: React.FC<EquationNodeViewProps> = React.memo(({
       </div>
     </div>
   );
-});
+}));
+

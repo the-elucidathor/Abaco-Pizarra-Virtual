@@ -23,13 +23,14 @@ import type {
   ToolOptions,
 } from '../types/whiteboard';
 import { clamp, snapValue, uid } from '../utils/id';
-import { EquationNodeView } from './nodes/EquationNodeView';
+import { EquationNodeView, type EquationNodeEditorHandle } from './nodes/EquationNodeView';
 import { GraphNodeView } from './nodes/GraphNodeView';
 import { DocumentNodeView } from './nodes/DocumentNodeView';
 import { TableErrorBoundary, TableNodeView } from './nodes/TableNodeView';
 import {
+  estimateTableRowMinHeights,
   normalizarTabla,
-  scaleTableToDimensions,
+  scaleTableFromInitial,
   type TableCellCoord,
 } from '../utils/tableUtils';
 import { is3DSolidShape, renderShapeSvgElement } from '../utils/shapeRenderer';
@@ -159,6 +160,9 @@ import { safeRunOpt } from '../utils/optFlags';
 import { isPerfMonitorEnabled, recordPerfAction, setPerfCounts } from '../utils/perfMonitor';
 import { filterVisibleObjectsInViewport } from '../utils/viewportCulling';
 import { captureBoardHistorySnapshot } from '../utils/historySnapshot';
+// V1.11.10-2 / V1.11.10-4: Caché de límites ajustados de texto y marcadores rápidos
+import { getCachedTextTightLocalBox } from '../utils/textTightBoundsCache';
+import { type QuickMarkerKind, getQuickMarkerLabel } from '../utils/quickMarkers';
 
 // Comprueba si un elemento editable (cuadro de texto, nota o celda) tiene contenido realmente desplazable
 function isEditableWithScrollableContent(el: Element): boolean {
@@ -229,7 +233,11 @@ interface CanvasStageProps {
   editingTableId?: string | null;
   editingTableCell?: TableCellCoord | null;
   pendingTableSize?: { rows: number; cols: number } | null;
+  // V1.11.10-4: Marcador rápido pendiente de colocación con un clic
+  pendingMarkerKind?: QuickMarkerKind | null;
   equationInputRef: React.RefObject<HTMLInputElement | null>;
+  // V1.11.10-1: Controlador imperativo del editor de ecuación activo
+  equationEditorRef?: React.RefObject<EquationNodeEditorHandle | null>;
   equationCursor: MathCursor;
   // V1.11.8-7d: Rango de subselección en editor de ecuaciones
   equationSelection?: MathSelectionRange | null;
@@ -245,6 +253,8 @@ interface CanvasStageProps {
   onSetEditingTableCell?: (tableId: string | null, cell: TableCellCoord | null) => void;
   onPlacePendingTable?: (worldPt: Point2D) => void;
   onCancelPendingTable?: () => void;
+  onPlacePendingMarker?: (worldPt: Point2D) => void;
+  onCancelPendingMarker?: () => void;
   onEquationCursorChange: (cursor: MathCursor) => void;
   onEquationSelectionChange?: (selection: MathSelectionRange | null) => void;
   onOpenEquationModal: (obj: EquationObject) => void;
@@ -314,6 +324,10 @@ interface CanvasStageProps {
   onCursorWorldChange?: (worldPos: Point2D | null) => void;
   onContextMenuWorldPos?: (worldPos: Point2D | null) => void;
   canPaste?: boolean;
+  clearTableCellSelectionVersion?: number;
+  onTableSelectedCellsChange?: (tableId: string, cells: TableCellCoord[]) => void;
+  // V1.11.10-12: Convierte la hoja activa de un documento XLSX en una tabla editable
+  onConvertDocumentToTable?: (docId: string) => void;
 }
 
 type HandleDir = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -365,6 +379,9 @@ interface InteractionState {
       isShape?: boolean;
       flipX?: boolean;
       flipY?: boolean;
+      tableColWidths?: number[];
+      tableRowHeights?: number[];
+      tableMinRowHeights?: number[];
     }
   >;
   groupBox?: WorldBoxRect;
@@ -421,7 +438,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   editingTableId,
   editingTableCell,
   pendingTableSize,
+  pendingMarkerKind = null,
   equationInputRef,
+  equationEditorRef,
   equationCursor,
   equationSelection = null,
   areaExportMode,
@@ -436,6 +455,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onSetEditingTableCell,
   onPlacePendingTable,
   onCancelPendingTable,
+  onPlacePendingMarker,
+  onCancelPendingMarker,
   onEquationCursorChange,
   onEquationSelectionChange,
   onOpenEquationModal,
@@ -494,6 +515,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onCursorWorldChange,
   onContextMenuWorldPos,
   canPaste = false,
+  clearTableCellSelectionVersion = 0,
+  onTableSelectedCellsChange,
+  onConvertDocumentToTable,
 }) => {
   const [interaction, setInteraction] = useState<InteractionState>({
     mode: 'none',
@@ -514,6 +538,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   } | null>(null);
 
   const [stageSize, setStageSize] = useState({ width: 1200, height: 800 });
+  // V1.11.10-2: Revisión para refrescar marcos de selección cuando cambia la medición ceñida en caché de un TextObject
+  const [, setTextTightVersion] = useState(0);
+  const handleTextTightBoundsMeasured = useCallback(() => {
+    setTextTightVersion((v) => v + 1);
+  }, []);
+  const hasInlineEditorOpen = Boolean(
+    editingTextId || editingEquationId || editingDimensionId || (editingTableId && editingTableCell)
+  );
   const stageSizeRef = useRef({ width: 1200, height: 800 });
   const editingTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const hasMovedRef = useRef(false);
@@ -588,6 +620,50 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       maxY: number;
     }[];
   } | null>(null);
+
+  // V1.11.10-11: Variable CSS imperativa de sobremuestreo KaTeX (--abaco-eq-ss) al estabilizarse el zoom (cero re-renders en rueda/zoom)
+  const worldLayerRef = useRef<HTMLDivElement | null>(null);
+  const eqCrispZoomTimerRef = useRef<number | null>(null);
+  const lastAppliedEqSsRef = useRef<string>('1');
+
+  useEffect(() => {
+    const el = worldLayerRef.current;
+    if (!el) return;
+    if (exportOrPrintActive || printActive) {
+      if (eqCrispZoomTimerRef.current !== null) {
+        window.clearTimeout(eqCrispZoomTimerRef.current);
+        eqCrispZoomTimerRef.current = null;
+      }
+      if (lastAppliedEqSsRef.current !== '1') {
+        lastAppliedEqSsRef.current = '1';
+        el.style.setProperty('--abaco-eq-ss', '1');
+      }
+      return;
+    }
+
+    const z = board.viewport.zoom;
+    const nextTier = z > 2.5 ? '4' : z > 1.35 ? '2' : '1';
+    if (eqCrispZoomTimerRef.current !== null) {
+      window.clearTimeout(eqCrispZoomTimerRef.current);
+    }
+    eqCrispZoomTimerRef.current = window.setTimeout(() => {
+      eqCrispZoomTimerRef.current = null;
+      const targetEl = worldLayerRef.current;
+      if (!targetEl) return;
+      if (lastAppliedEqSsRef.current !== nextTier) {
+        lastAppliedEqSsRef.current = nextTier;
+        targetEl.style.setProperty('--abaco-eq-ss', nextTier);
+      }
+    }, 140);
+  }, [board.viewport.zoom, exportOrPrintActive, printActive]);
+
+  useEffect(() => {
+    return () => {
+      if (eqCrispZoomTimerRef.current !== null) {
+        window.clearTimeout(eqCrispZoomTimerRef.current);
+      }
+    };
+  }, []);
 
   const clearDragAlignmentGuides = useCallback(() => {
     dragGuideSessionRef.current = null;
@@ -760,27 +836,37 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     cadConfig.trackingMode,
   ]);
 
-  // V1.11.9-17: Limpia interacciones activas al abrir modales, perder foco de ventana, ocultarse la pestaña o pulsar Escape
+  // V1.11.9-17 / V1.11.10-3: Limpia interacciones activas y spacePressed al abrir modales/editores, perder foco, ocultarse la pestaña o pulsar Escape
   useEffect(() => {
+    if (hasOpenModal || hasInlineEditorOpen) {
+      setSpacePressed(false);
+    }
     if (hasOpenModal) {
       forceResetInteraction();
     }
-  }, [hasOpenModal, forceResetInteraction]);
+  }, [hasOpenModal, hasInlineEditorOpen, forceResetInteraction]);
 
   useEffect(() => {
     const onBlur = () => {
+      setSpacePressed(false);
       if (interactionModeRef.current !== 'none') {
         forceResetInteraction();
       }
     };
     const onVisibilityChange = () => {
-      if (document.hidden && interactionModeRef.current !== 'none') {
-        forceResetInteraction();
+      if (document.hidden) {
+        setSpacePressed(false);
+        if (interactionModeRef.current !== 'none') {
+          forceResetInteraction();
+        }
       }
     };
     const onWindowEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && interactionModeRef.current !== 'none') {
-        forceResetInteraction();
+      if (e.key === 'Escape') {
+        setSpacePressed(false);
+        if (interactionModeRef.current !== 'none') {
+          forceResetInteraction();
+        }
       }
     };
     window.addEventListener('blur', onBlur);
@@ -865,7 +951,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const raf = requestAnimationFrame(() => {
       const el = editingTextareaRef.current;
       if (el) {
-        el.focus();
+        el.focus({ preventScroll: true });
         if (
           el.value === 'Escribe aquí...' ||
           el.value === 'Nueva nota...' ||
@@ -884,7 +970,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   useEffect(() => {
     if (!editingEquationId) return;
     const raf = requestAnimationFrame(() => {
-      equationInputRef.current?.focus();
+      equationInputRef.current?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
   }, [editingEquationId, equationInputRef]);
@@ -954,6 +1040,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         return;
       }
 
+      // V1.11.10-4: Escape cancela el marcador rápido pendiente
+      if (e.key === 'Escape' && pendingMarkerKind) {
+        e.preventDefault();
+        onCancelPendingMarker?.();
+        return;
+      }
+
       const ctrlOrMeta = e.ctrlKey || e.metaKey;
       if (ctrlOrMeta && (e.key === '0' || e.key === '+' || e.key === '=' || e.key === '-')) {
         cancelWheelAnimation();
@@ -965,7 +1058,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.isContentEditable);
-      if (isInput) return;
+      // V1.11.10-3: Ignora atajos de lienzo cuando hay un editor inline o modal abierto aunque el foco se haya desplazado
+      if (isInput || hasInlineEditorOpen || hasOpenModal) return;
 
       if (e.code === 'Space' && !e.repeat) {
         e.preventDefault();
@@ -1000,6 +1094,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     onCancelAreaExport,
     pendingTableSize,
     onCancelPendingTable,
+    pendingMarkerKind,
+    onCancelPendingMarker,
+    hasInlineEditorOpen,
+    hasOpenModal,
   ]);
 
   const screenToWorld = (clientX: number, clientY: number): Point2D => {
@@ -1437,7 +1535,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       onSetEditingTextId(null);
     }
     if (editingEquationId) {
-      onUpdateObjects([editingEquationId], (o) => o, true);
+      // V1.11.10-1: El cierre único de ecuación confirma 1 solo paso en App si hubo cambios reales
+      onEquationSelectionChange?.(null);
       onSetEditingEquationId(null);
     }
 
@@ -1473,6 +1572,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const sx = snapValue(world.x, gSize, board.snapToGrid, snapOffsetX);
       const sy = snapValue(world.y, gSize, board.snapToGrid, getSnapOffsetYForWorld(world.y));
       onPlacePendingTable({ x: sx, y: sy });
+      return;
+    }
+
+    // V1.11.10-4: Colocación en 1 clic de marcador rápido en cualquier zona (incluso encima de tablas/imágenes)
+    if (pendingMarkerKind && onPlacePendingMarker) {
+      e.preventDefault();
+      const sx = snapValue(world.x, gSize, board.snapToGrid, snapOffsetX);
+      const sy = snapValue(world.y, gSize, board.snapToGrid, getSnapOffsetYForWorld(world.y));
+      onPlacePendingMarker({ x: sx, y: sy });
       return;
     }
 
@@ -2243,7 +2351,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         '[data-rt-content-measure="true"]'
       ) as HTMLElement | null;
       if (measureEl) {
-        enforcedMinTextHeight = Math.max(36, Math.ceil(measureEl.offsetHeight + 4));
+        // V1.11.10-2: Evita inflar +4 px la altura mínima al redimensionar texto
+        enforcedMinTextHeight = Math.max(28, Math.ceil(measureEl.offsetHeight));
       }
 
       onUpdateObjects(
@@ -2282,7 +2391,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             };
           }
           if (updatedBase.type === 'text') {
-            const clampedW = Math.max(64, nextW);
+            // V1.11.10-2: Permite ajustar ancho hasta 24 px para etiquetas o ecuaciones compactas
+            const clampedW = Math.max(24, nextW);
             const clampedH = Math.max(enforcedMinTextHeight, nextH);
             const adjustedY =
               dir.includes('n') && clampedH > nextH
@@ -2305,8 +2415,16 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             };
           }
           if (updatedBase.type === 'table') {
-            // V1.11.8-16: Permite compactar tablas libremente manteniendo anclaje en el borde opuesto
-            const scaled = scaleTableToDimensions(updatedBase as TableObject, nextW, nextH);
+            // V1.11.10-9: Escalado desde dimensiones iniciales para evitar deriva al encoger y regresar
+            const curTable = updatedBase as TableObject;
+            const scaled = scaleTableFromInitial(
+              init.tableColWidths || curTable.colWidths,
+              init.tableRowHeights || curTable.rowHeights,
+              curTable,
+              nextW,
+              nextH,
+              init.tableMinRowHeights
+            );
             const anchoredX = dir.includes('w') ? init.x + (init.width - scaled.width) : scaled.x;
             const anchoredY = dir.includes('n') ? init.y + (init.height - scaled.height) : scaled.y;
             return {
@@ -3234,7 +3352,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           '[data-rt-content-measure="true"]'
         ) as HTMLElement | null;
         if (measureEl) {
-          const finalMinH = Math.max(36, Math.ceil(measureEl.offsetHeight + 4));
+          // V1.11.10-2: Evita inflar +4 px la altura mínima al finalizar redimensionamiento de texto
+          const finalMinH = Math.max(28, Math.ceil(measureEl.offsetHeight));
           onUpdateObjects(
             [targetId],
             (o) =>
@@ -3322,7 +3441,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     obj: CanvasObject,
     forceDragEvenIfEditing = false
   ) => {
-    if (areaExportMode) return;
+    if (areaExportMode || pendingTableSize || pendingMarkerKind) return;
     if (cadSession.activeCommand || cadSession.pickingOrigin || arrayPickMode) return;
     if (activeTool !== 'select' || spacePressed) return;
 
@@ -3340,7 +3459,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
-    // V1.11.9-4: Verifica hitbox geométrico y límites DOM reales de texto/ecuación (+3 px pantalla) para traspasar zonas vacías
+    // V1.11.9-4: Verifica hitbox geométrico y límites DOM reales de texto/ecuación (+3.5 px pantalla) para traspasar zonas vacías
     let targetObj = obj;
     if (!forceDragEvenIfEditing && (e.button === 0 || e.button === 2)) {
       const tightHit = findTopTightHitDomAware(
@@ -3359,7 +3478,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       onSetEditingTextId(null);
     }
     if (editingEquationId && editingEquationId !== targetObj.id) {
-      onUpdateObjects([editingEquationId], (o) => o, true);
+      // V1.11.10-1: El cierre único de ecuación confirma 1 solo paso en App si hubo cambios reales
       onEquationSelectionChange?.(null);
       onSetEditingEquationId(null);
     }
@@ -3625,7 +3744,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     ) as HTMLElement | null;
     resizeTextMinHeightRef.current =
       obj.type === 'text' && measureEl
-        ? Math.max(36, Math.ceil(measureEl.offsetHeight + 4))
+        ? Math.max(28, Math.ceil(measureEl.offsetHeight))
         : 20;
 
     const measuredWidth =
@@ -3636,6 +3755,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       obj.type === 'text'
         ? Math.max(obj.height, hostEl?.offsetHeight ?? obj.height)
         : obj.height;
+
+    const normalizedTbl = obj.type === 'table' ? normalizarTabla(obj) : null;
 
     setInteraction({
       mode: 'resize',
@@ -3659,6 +3780,30 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           isShape: obj.type === 'shape',
           flipX: obj.type === 'shape' ? Boolean(obj.flipX) : undefined,
           flipY: obj.type === 'shape' ? Boolean(obj.flipY) : undefined,
+          tableColWidths: normalizedTbl ? [...normalizedTbl.colWidths] : undefined,
+          tableRowHeights: normalizedTbl ? [...normalizedTbl.rowHeights] : undefined,
+          tableMinRowHeights: normalizedTbl
+            ? (() => {
+                // V1.11.10-9: Considera altura real renderizada (p. ej. fórmulas/multilínea) una sola vez al iniciar arrastre
+                const est = estimateTableRowMinHeights(normalizedTbl);
+                const host =
+                  typeof document !== 'undefined'
+                    ? document.querySelector(`[data-canvas-obj-id="${obj.id}"]`)
+                    : null;
+                if (!host) return est;
+                return est.map((minH, rIdx) => {
+                  let measured = minH;
+                  host
+                    .querySelectorAll(`[data-table-cell^="${rIdx}:"] [data-table-cell-measure="1"]`)
+                    .forEach((cellNode) => {
+                      if (cellNode instanceof HTMLElement) {
+                        measured = Math.max(measured, Math.ceil(cellNode.scrollHeight));
+                      }
+                    });
+                  return measured;
+                });
+              })()
+            : undefined,
         },
       },
     });
@@ -4255,7 +4400,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     onUpdateObjects([objectId], (o) => repairCorruptedTextObject(o as TextObject), true);
   };
 
-  // V1.11.9-4: Descarta clics en áreas transparentes sin contenido visual de texto o ecuación (~3 px de margen en pantalla)
+  // V1.11.9-4 / V1.11.10-2: Descarta clics en áreas transparentes sin contenido visual de texto o ecuación (~3.5 px por línea real)
   const isClientPointInsideDomContent = (
     obj: CanvasObject,
     clientX: number,
@@ -4268,7 +4413,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         `[data-canvas-obj-id="${obj.id}"]`
       ) as HTMLElement | null;
       if (!host) return true;
-      const margin = 3;
+      const margin = 3.5;
       const hitRect = (r: DOMRect) =>
         r.width > 0.5 &&
         r.height > 0.5 &&
@@ -4286,17 +4431,37 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }
 
       const contentSpans = Array.from(
-        host.querySelectorAll<HTMLElement>('[data-rt-r], [data-rt-math="1"]')
+        host.querySelectorAll<HTMLElement>('[data-rt-r], [data-rt-math="1"], [data-rt-prefix="1"]')
       );
       let checkedNonEmpty = false;
       for (const sp of contentSpans) {
-        if ((sp.textContent || '').length === 0 && !sp.hasAttribute('data-rt-math')) {
+        const isMath = sp.hasAttribute('data-rt-math');
+        if ((sp.textContent || '').length === 0 && !isMath) {
           continue;
         }
         checkedNonEmpty = true;
-        if (hitRect(sp.getBoundingClientRect())) return true;
+        const target = isMath
+          ? (sp.querySelector<HTMLElement>('.katex-html') ||
+              sp.querySelector<HTMLElement>('.katex') ||
+              sp.querySelector<HTMLElement>('code') ||
+              sp)
+          : sp;
+        const rects = target.getClientRects();
+        for (let i = 0; i < rects.length; i++) {
+          if (hitRect(rects[i])) return true;
+        }
+        if (isMath && rects.length === 0 && hitRect(target.getBoundingClientRect())) {
+          return true;
+        }
       }
       if (!checkedNonEmpty) {
+        const emptyEl = host.querySelector<HTMLElement>('[data-rt-empty="1"]');
+        if (emptyEl) {
+          const rects = emptyEl.getClientRects();
+          for (let i = 0; i < rects.length; i++) {
+            if (hitRect(rects[i])) return true;
+          }
+        }
         const fallbackEl = host.querySelector('[data-rt-content-measure="true"]') as HTMLElement | null;
         return fallbackEl ? hitRect(fallbackEl.getBoundingClientRect()) : true;
       }
@@ -4381,6 +4546,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         cadSession.pickingOrigin ||
         arrayPickMode ||
         pendingTableSize ||
+        pendingMarkerKind ||
         areaExportMode ||
         activeTool !== 'select'
     );
@@ -4596,6 +4762,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     areaExportMode ||
     arrayPickMode ||
     pendingTableSize ||
+    pendingMarkerKind ||
     cadSession.activeCommand ||
     cadSession.pickingOrigin
       ? 'crosshair'
@@ -4999,6 +5166,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
       {/* World Transform Layer */}
       <div
+        ref={worldLayerRef}
         data-world-layer="true"
         className="absolute top-0 left-0 origin-top-left"
         style={{
@@ -5408,7 +5576,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                   draggingIdSet={draggingIdSet}
                   layerMap={layerMap}
                   disablePointerEvents={
-                    activeTool === 'pen' || activeTool === 'eraser' || activeTool === 'cut'
+                    activeTool === 'pen' ||
+                    activeTool === 'eraser' ||
+                    activeTool === 'cut' ||
+                    Boolean(pendingTableSize) ||
+                    Boolean(pendingMarkerKind)
                   }
                   editingTextId={editingTextId}
                   editingEquationId={editingEquationId}
@@ -5429,7 +5601,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                   defaultSpellcheckLang={defaultSpellcheckLang}
                   editingTextareaRef={editingTextareaRef}
                   equationInputRef={equationInputRef}
+                  equationEditorRef={equationEditorRef}
                   activeRichTextEditorRef={activeRichTextEditorRef}
+                  onTextTightBoundsMeasured={handleTextTightBoundsMeasured}
                   onObjectPointerDown={stableObjectPointerDown}
                   onObjectDoubleClick={stableObjectDoubleClick}
                   onObjectContextMenu={stableObjectContextMenu}
@@ -5450,6 +5624,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                   onRepairTextBox={stableRepairTextBox}
                   onRepairTableObject={onRepairTableObject}
                   onCommitTableWithSnapshot={stableCommitTableWithSnapshot}
+                  clearTableCellSelectionVersion={clearTableCellSelectionVersion}
+                  onTableSelectedCellsChange={onTableSelectedCellsChange}
+                  onConvertDocumentToTable={onConvertDocumentToTable}
                   onDimOverrideDraftChange={setDimOverrideDraft}
                   onUndo={onUndo}
                   onRedo={onRedo}
@@ -5488,7 +5665,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                       draggingIdSet={draggingIdSet}
                       layerMap={layerMap}
                       disablePointerEvents={
-                        activeTool === 'pen' || activeTool === 'eraser' || activeTool === 'cut'
+                        activeTool === 'pen' ||
+                        activeTool === 'eraser' ||
+                        activeTool === 'cut' ||
+                        Boolean(pendingTableSize) ||
+                        Boolean(pendingMarkerKind)
                       }
                       editingTextId={exportOrPrintActive || printActive ? null : editingTextId}
                       editingEquationId={exportOrPrintActive || printActive ? null : editingEquationId}
@@ -5509,7 +5690,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                       defaultSpellcheckLang={defaultSpellcheckLang}
                       editingTextareaRef={editingTextareaRef}
                       equationInputRef={equationInputRef}
+                      equationEditorRef={equationEditorRef}
                       activeRichTextEditorRef={activeRichTextEditorRef}
+                      onTextTightBoundsMeasured={handleTextTightBoundsMeasured}
                       onObjectPointerDown={stableObjectPointerDown}
                       onObjectDoubleClick={stableObjectDoubleClick}
                       onObjectContextMenu={stableObjectContextMenu}
@@ -5530,6 +5713,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                       onRepairTextBox={stableRepairTextBox}
                       onRepairTableObject={onRepairTableObject}
                       onCommitTableWithSnapshot={stableCommitTableWithSnapshot}
+                      clearTableCellSelectionVersion={clearTableCellSelectionVersion}
+                      onTableSelectedCellsChange={onTableSelectedCellsChange}
+                      onConvertDocumentToTable={onConvertDocumentToTable}
                       onDimOverrideDraftChange={setDimOverrideDraft}
                       onUndo={onUndo}
                       onRedo={onRedo}
@@ -5630,7 +5816,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           draggingIdSet={draggingIdSet}
           layerMap={layerMap}
           disablePointerEvents={
-            activeTool === 'pen' || activeTool === 'eraser' || activeTool === 'cut'
+            activeTool === 'pen' ||
+            activeTool === 'eraser' ||
+            activeTool === 'cut' ||
+            Boolean(pendingTableSize) ||
+            Boolean(pendingMarkerKind)
           }
           editingTextId={exportOrPrintActive || printActive ? null : editingTextId}
           editingEquationId={exportOrPrintActive || printActive ? null : editingEquationId}
@@ -5651,7 +5841,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           defaultSpellcheckLang={defaultSpellcheckLang}
           editingTextareaRef={editingTextareaRef}
           equationInputRef={equationInputRef}
+          equationEditorRef={equationEditorRef}
           activeRichTextEditorRef={activeRichTextEditorRef}
+          onTextTightBoundsMeasured={handleTextTightBoundsMeasured}
           onObjectPointerDown={stableObjectPointerDown}
           onObjectDoubleClick={stableObjectDoubleClick}
           onObjectContextMenu={stableObjectContextMenu}
@@ -5672,6 +5864,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           onRepairTextBox={stableRepairTextBox}
           onRepairTableObject={onRepairTableObject}
           onCommitTableWithSnapshot={stableCommitTableWithSnapshot}
+          clearTableCellSelectionVersion={clearTableCellSelectionVersion}
+          onTableSelectedCellsChange={onTableSelectedCellsChange}
+          onConvertDocumentToTable={onConvertDocumentToTable}
           onDimOverrideDraftChange={setDimOverrideDraft}
           onUndo={onUndo}
           onRedo={onRedo}
@@ -5746,6 +5941,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               cadSession.pickingOrigin ||
               arrayPickMode ||
               pendingTableSize ||
+              pendingMarkerKind ||
               areaExportMode ||
               activeTool !== 'select'
           );
@@ -5765,49 +5961,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           const showDimensionOffsetHandle =
             handlesEnabled && editingDimensionId !== obj.id && obj.type === 'dimension';
 
-          // Detección de líneas o cajas muy delgadas (< 14 px en pantalla) para no amontonar cuadros de redimensionamiento
-          const isThinLine =
-            obj.type === 'line' &&
-            (Math.abs(obj.endPoint.x - obj.startPoint.x) * zoomNow < 14 ||
-              Math.abs(obj.endPoint.y - obj.startPoint.y) * zoomNow < 14 ||
-              obj.width * zoomNow <= 17 ||
-              obj.height * zoomNow <= 17);
-          const isThinWidth = obj.width * zoomNow < 14;
-          const isThinHeight = obj.height * zoomNow < 14;
-
-          if (
-            !showSelectionOutline &&
-            !showSolidMirrorBar &&
-            !showShapeVertices &&
-            !showLineHandles &&
-            !showDimensionOffsetHandle
-          ) {
-            return null;
-          }
-
-          const resizePositions: [HandleDir, string, number, number][] = [
-            ['nw', 'cursor-nwse-resize', 0, 0],
-            ['n', 'cursor-ns-resize', obj.width / 2, 0],
-            ['ne', 'cursor-nesw-resize', obj.width, 0],
-            ['e', 'cursor-ew-resize', obj.width, obj.height / 2],
-            ['se', 'cursor-nwse-resize', obj.width, obj.height],
-            ['s', 'cursor-ns-resize', obj.width / 2, obj.height],
-            ['sw', 'cursor-nesw-resize', 0, obj.height],
-            ['w', 'cursor-ew-resize', 0, obj.height / 2],
-          ];
-          const visibleResizeDirs = isThinLine
-            ? []
-            : resizePositions.filter(([dir]) => {
-                if (isThinWidth && isThinHeight) return dir === 'se';
-                if (isThinHeight && (dir === 'e' || dir === 'w')) return false;
-                if (isThinWidth && (dir === 'n' || dir === 's')) return false;
-                return true;
-              });
-          const resizeWorldPts = visibleResizeDirs.map(([, , lx, ly]) =>
-            localToWorld({ x: lx, y: ly }, obj)
-          );
-
-          // V1.11.9-20: Caja local centrada alrededor del trazo para líneas (inclusive heredadas con ancho asimétrico)
+          // V1.11.9-20 / V1.11.10-2: Caja local ajustada para líneas y cuadros de texto transparentes
           let selLocalX = 0;
           let selLocalY = 0;
           let selLocalW = obj.width;
@@ -5834,7 +5988,62 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             selLocalY = lMinY;
             selLocalW = Math.max(4, lMaxX - lMinX);
             selLocalH = Math.max(4, lMaxY - lMinY);
+          } else if (
+            obj.type === 'text' &&
+            (!obj.backgroundColor || obj.backgroundColor === 'transparent') &&
+            editingTextId !== obj.id
+          ) {
+            const tight = getCachedTextTightLocalBox(obj);
+            if (tight) {
+              const pad = 3.5 * invZ;
+              selLocalX = tight.x - pad;
+              selLocalY = tight.y - pad;
+              selLocalW = Math.max(12 * invZ, tight.width + pad * 2);
+              selLocalH = Math.max(12 * invZ, tight.height + pad * 2);
+            }
           }
+
+          // Detección de líneas o cajas muy delgadas (< 14 px en pantalla) para no amontonar cuadros de redimensionamiento
+          const isThinLine =
+            obj.type === 'line' &&
+            (Math.abs(obj.endPoint.x - obj.startPoint.x) * zoomNow < 14 ||
+              Math.abs(obj.endPoint.y - obj.startPoint.y) * zoomNow < 14 ||
+              obj.width * zoomNow <= 17 ||
+              obj.height * zoomNow <= 17);
+          const isThinWidth = selLocalW * zoomNow < 14;
+          const isThinHeight = selLocalH * zoomNow < 14;
+
+          if (
+            !showSelectionOutline &&
+            !showSolidMirrorBar &&
+            !showShapeVertices &&
+            !showLineHandles &&
+            !showDimensionOffsetHandle
+          ) {
+            return null;
+          }
+
+          const resizePositions: [HandleDir, string, number, number][] = [
+            ['nw', 'cursor-nwse-resize', 0, 0],
+            ['n', 'cursor-ns-resize', selLocalW / 2, 0],
+            ['ne', 'cursor-nesw-resize', selLocalW, 0],
+            ['e', 'cursor-ew-resize', selLocalW, selLocalH / 2],
+            ['se', 'cursor-nwse-resize', selLocalW, selLocalH],
+            ['s', 'cursor-ns-resize', selLocalW / 2, selLocalH],
+            ['sw', 'cursor-nesw-resize', 0, selLocalH],
+            ['w', 'cursor-ew-resize', 0, selLocalH / 2],
+          ];
+          const visibleResizeDirs = isThinLine
+            ? []
+            : resizePositions.filter(([dir]) => {
+                if (isThinWidth && isThinHeight) return dir === 'se';
+                if (isThinHeight && (dir === 'e' || dir === 'w')) return false;
+                if (isThinWidth && (dir === 'n' || dir === 's')) return false;
+                return true;
+              });
+          const resizeWorldPts = visibleResizeDirs.map(([, , lx, ly]) =>
+            localToWorld({ x: selLocalX + lx, y: selLocalY + ly }, obj)
+          );
 
           return (
             <div
@@ -5876,6 +6085,36 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 >
                   {handlesEnabled && obj.type !== 'dimension' && (
                     <>
+                      {/* V1.11.10-10: Bordes del marco de tabla arrastrables para mover toda la tabla sin estorbar celdas */}
+                      {obj.type === 'table' && selectedVisibleObjects.length === 1 && !locked && (
+                        <>
+                          <div
+                            title="Mover tabla"
+                            onPointerDown={(e) => handleObjectPointerDown(e, obj, true)}
+                            style={{ left: 8 * invZ, right: 8 * invZ, top: -3 * invZ, height: 6 * invZ }}
+                            className="pointer-events-auto absolute cursor-move"
+                          />
+                          <div
+                            title="Mover tabla"
+                            onPointerDown={(e) => handleObjectPointerDown(e, obj, true)}
+                            style={{ left: 8 * invZ, right: 8 * invZ, bottom: -3 * invZ, height: 6 * invZ }}
+                            className="pointer-events-auto absolute cursor-move"
+                          />
+                          <div
+                            title="Mover tabla"
+                            onPointerDown={(e) => handleObjectPointerDown(e, obj, true)}
+                            style={{ top: 8 * invZ, bottom: 8 * invZ, left: -3 * invZ, width: 6 * invZ }}
+                            className="pointer-events-auto absolute cursor-move"
+                          />
+                          <div
+                            title="Mover tabla"
+                            onPointerDown={(e) => handleObjectPointerDown(e, obj, true)}
+                            style={{ top: 8 * invZ, bottom: 8 * invZ, right: -3 * invZ, width: 6 * invZ }}
+                            className="pointer-events-auto absolute cursor-move"
+                          />
+                        </>
+                      )}
+
                       {/* Manejador de rotación centrado respecto al contorno visible (tamaño constante 10 px con zona de clic de 16 px) */}
                       <div
                         style={{
@@ -6216,6 +6455,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 cadSession.pickingOrigin ||
                 arrayPickMode ||
                 pendingTableSize ||
+                pendingMarkerKind ||
                 areaExportMode ||
                 activeTool !== 'select'
             );
@@ -6605,6 +6845,26 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         </div>
       )}
 
+      {/* Aviso de colocación interactiva de marcador rápido por clic en el lienzo (V1.11.10-4) */}
+      {pendingMarkerKind && (
+        <div
+          data-export-ignore="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="no-print absolute top-3 left-1/2 -translate-x-1/2 bg-slate-900/95 text-white text-xs px-3.5 py-1.5 rounded-lg shadow-lg flex items-center gap-3 z-30 border border-slate-700"
+        >
+          <span>
+            Haz clic en la pizarra para colocar: {getQuickMarkerLabel(pendingMarkerKind)} · Esc para cancelar
+          </span>
+          <button
+            type="button"
+            onClick={() => onCancelPendingMarker?.()}
+            className="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-[11px]"
+          >
+            Cancelar
+          </button>
+        </div>
+      )}
+
       {/* Right-Click Contextual Menu for Selected Elements + Empty-Canvas Quick Menu */}
       <CanvasContextMenu
         selectedObjects={selectedVisibleObjects}
@@ -6621,6 +6881,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           ) ||
           areaExportMode ||
           Boolean(pendingTableSize) ||
+          Boolean(pendingMarkerKind) ||
           Boolean(arrayPickMode) ||
           Boolean(cadSession.activeCommand || cadSession.pickingOrigin) ||
           (selectedVisibleObjects.length > 0 && activeTool !== 'select')

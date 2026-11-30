@@ -1,7 +1,7 @@
 // OPT: 1.1 — Carga diferida de html-to-image y jspdf únicamente al exportar PNG/PDF
 import type { CanvasObject, WhiteboardProject } from '../types/whiteboard';
 import { pxToMm } from './boardSizes';
-import { ensureKatexLoaded } from './katexLoader';
+import { ensureKatexLoaded, isKatexLoaded } from './katexLoader';
 import type {
   PdfExportContext,
   PdfRasterCaptureHelper,
@@ -12,8 +12,19 @@ import { APP_VERSION } from '../version';
 
 export type { PdfExportContext };
 
-async function loadHtmlToImage() {
-  return import('html-to-image');
+// V1.11.10-perf: Cachea promesas de módulos dinámicos para evitar re-resoluciones en exportaciones repetidas
+let cachedHtmlToImageModPromise: Promise<typeof import('html-to-image')> | null = null;
+let cachedJsPdfPromise: Promise<typeof import('jspdf').jsPDF> | null = null;
+let cachedPdfVectorExporterPromise: Promise<typeof import('./pdfVectorExporter')> | null = null;
+
+function loadHtmlToImage() {
+  if (!cachedHtmlToImageModPromise) {
+    cachedHtmlToImageModPromise = import('html-to-image').catch((err) => {
+      cachedHtmlToImageModPromise = null;
+      throw err;
+    });
+  }
+  return cachedHtmlToImageModPromise;
 }
 
 async function loadToPng() {
@@ -21,13 +32,62 @@ async function loadToPng() {
   return mod.toPng;
 }
 
-async function loadJsPDF() {
-  const mod = await import('jspdf');
-  return mod.jsPDF;
+function loadJsPDF() {
+  if (!cachedJsPdfPromise) {
+    cachedJsPdfPromise = import('jspdf')
+      .then((mod) => mod.jsPDF)
+      .catch((err) => {
+        cachedJsPdfPromise = null;
+        throw err;
+      });
+  }
+  return cachedJsPdfPromise;
 }
 
-async function loadPdfVectorExporter() {
-  return import('./pdfVectorExporter');
+function loadPdfVectorExporter() {
+  if (!cachedPdfVectorExporterPromise) {
+    cachedPdfVectorExporterPromise = import('./pdfVectorExporter').catch((err) => {
+      cachedPdfVectorExporterPromise = null;
+      throw err;
+    });
+  }
+  return cachedPdfVectorExporterPromise;
+}
+
+// V1.11.10-perf: Caché transversal de fuentes embebidas CSS para no re-descargar/codificar WOFF2 en cada exportación
+let cachedFontEmbedCssKey = '';
+let cachedFontEmbedCssPromise: Promise<string | undefined> | null = null;
+
+function getFontCssCacheSignature(): string {
+  if (typeof document === 'undefined') return 'no-dom';
+  const fontsCount = document.fonts ? document.fonts.size : 0;
+  const sheetsCount = document.styleSheets ? document.styleSheets.length : 0;
+  return `${fontsCount}:${sheetsCount}:${isKatexLoaded() ? 1 : 0}`;
+}
+
+async function getSharedFontEmbedCSS(stageElement: HTMLElement): Promise<string | undefined> {
+  const sig = getFontCssCacheSignature();
+  if (cachedFontEmbedCssPromise && cachedFontEmbedCssKey === sig) {
+    return cachedFontEmbedCssPromise;
+  }
+  cachedFontEmbedCssKey = sig;
+  cachedFontEmbedCssPromise = loadHtmlToImage()
+    .then((mod) =>
+      typeof mod.getFontEmbedCSS === 'function' ? mod.getFontEmbedCSS(stageElement) : undefined
+    )
+    .catch(() => {
+      if (cachedFontEmbedCssKey === sig) {
+        cachedFontEmbedCssPromise = null;
+      }
+      return undefined;
+    });
+  return cachedFontEmbedCssPromise;
+}
+
+// V1.11.10-perf: Cede brevemente el hilo principal entre lotes u hojas para mantener fluida la interfaz
+function yieldToMainThread(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  return new Promise((resolve) => window.setTimeout(resolve, 0));
 }
 
 export type ExportBackgroundMode = 'board' | 'transparent' | 'white';
@@ -135,27 +195,59 @@ function suspendSpellHighlightsForExport(): () => void {
   }
 }
 
-// OPT: 2.3 & V1.11.9-16: Asegura montaje completo, carga de KaTeX y fuentes listas antes de capturar PNG/PDF
-async function beginCanvasExportCapture(): Promise<() => void> {
+// OPT: 2.3 & V1.11.10-perf: Prepara sesión única de captura (KaTeX, fuentes, --abaco-eq-ss 1x) sin esperas redundantes
+async function beginCanvasExportCapture(stageElement?: HTMLElement): Promise<() => void> {
   if (typeof window === 'undefined') return () => {};
+  let worldLayer: HTMLElement | null = null;
+  let prevEqSs = '';
+  let waitedAsyncAsset = false;
+
   try {
-    await ensureKatexLoaded();
+    if (!isKatexLoaded()) {
+      waitedAsyncAsset = true;
+      await ensureKatexLoaded();
+    }
+
+    if (stageElement) {
+      worldLayer = stageElement.matches('[data-world-layer="true"]')
+        ? stageElement
+        : (stageElement.querySelector('[data-world-layer="true"]') as HTMLElement | null);
+      if (worldLayer) {
+        prevEqSs = worldLayer.style.getPropertyValue('--abaco-eq-ss');
+        if (prevEqSs && prevEqSs !== '1') {
+          // V1.11.10-perf: Normaliza --abaco-eq-ss a 1 una sola vez por exportación (evita reflows por objeto)
+          worldLayer.style.setProperty('--abaco-eq-ss', '1');
+        }
+      }
+    }
+
     window.dispatchEvent(new CustomEvent('abaco:export-state', { detail: { exporting: true } }));
+
     const fontSet = typeof document !== 'undefined' ? document.fonts : undefined;
-    if (fontSet && 'ready' in fontSet) {
+    if (fontSet && 'ready' in fontSet && fontSet.status !== 'loaded') {
+      waitedAsyncAsset = true;
       await Promise.race([
         fontSet.ready.then(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+        new Promise<void>((resolve) => setTimeout(resolve, 800)),
       ]);
     }
+
     await new Promise<void>((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      if (waitedAsyncAsset) {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      } else {
+        requestAnimationFrame(() => resolve());
+      }
     });
   } catch {
     // Ignorar en entornos sin DOM completo
   }
+
   return () => {
     try {
+      if (worldLayer && prevEqSs && prevEqSs !== '1') {
+        worldLayer.style.setProperty('--abaco-eq-ss', prevEqSs);
+      }
       window.dispatchEvent(new CustomEvent('abaco:export-state', { detail: { exporting: false } }));
     } catch {
       // Ignorar
@@ -169,7 +261,7 @@ async function captureStagePng(
   backgroundMode: ExportBackgroundMode,
   options: ExportCaptureOptions = {}
 ): Promise<string> {
-  const endExportCapture = await beginCanvasExportCapture();
+  const endExportCapture = await beginCanvasExportCapture(element);
   const prevBg = element.style.getPropertyValue('background-color');
   const prevBgPriority = element.style.getPropertyPriority('background-color');
   const hideBg = backgroundMode === 'transparent';
@@ -193,15 +285,18 @@ async function captureStagePng(
 
   const restoreHighlights = suspendSpellHighlightsForExport();
   try {
-    const toPng = await loadToPng();
+    const [toPng, fontEmbedCSS] = await Promise.all([
+      loadToPng(),
+      getSharedFontEmbedCSS(element),
+    ]);
     return await toPng(element, {
       pixelRatio,
       backgroundColor: backgroundMode === 'transparent' ? undefined : computedBg,
+      ...(fontEmbedCSS !== undefined ? { fontEmbedCSS } : {}),
       style:
         backgroundMode === 'transparent'
           ? { backgroundColor: 'transparent', background: 'transparent' }
           : { backgroundColor: computedBg },
-      cacheBust: true,
       filter: (node) => {
         if (node instanceof Element) {
           if (node.getAttribute('data-export-ignore') === 'true') {
@@ -231,15 +326,20 @@ async function captureStagePng(
   }
 }
 
-async function captureFixedPagePng(
+// V1.11.10-perf: Prepara una sola vez el lienzo para capturar una o múltiples hojas fijas en PNG
+async function withPreparedFixedPageStage<T>(
   stageElement: HTMLElement,
-  pageWidth: number,
-  pageHeight: number,
-  pixelRatio: number,
   backgroundMode: ExportBackgroundMode,
-  sheetY = 0
-): Promise<string> {
-  const endExportCapture = await beginCanvasExportCapture();
+  runner: (ctx: {
+    worldLayer: HTMLElement;
+    worldSheetRoot: HTMLElement | null;
+    sheetBg: string;
+    hideBg: boolean;
+    toPng: Awaited<ReturnType<typeof loadToPng>>;
+    fontEmbedCSS: string | undefined;
+  }) => Promise<T>
+): Promise<T> {
+  const endExportCapture = await beginCanvasExportCapture(stageElement);
   const worldLayer =
     (stageElement.querySelector('[data-world-layer="true"]') as HTMLElement | null) ||
     stageElement;
@@ -264,41 +364,17 @@ async function captureFixedPagePng(
 
   const restoreHighlights = suspendSpellHighlightsForExport();
   try {
-    if (worldSheetRoot && sheetY !== 0) {
-      worldSheetRoot.style.transform = `translateY(${-sheetY}px)`;
-    }
-    const toPng = await loadToPng();
-    return await toPng(worldLayer, {
-      width: pageWidth,
-      height: pageHeight,
-      pixelRatio,
-      backgroundColor: backgroundMode === 'transparent' ? undefined : sheetBg,
-      style: {
-        transform: 'none',
-        transformOrigin: 'top left',
-        left: '0px',
-        top: '0px',
-        width: `${pageWidth}px`,
-        height: `${pageHeight}px`,
-        overflow: 'hidden',
-        backgroundColor: backgroundMode === 'transparent' ? 'transparent' : sheetBg,
-        background: backgroundMode === 'transparent' ? 'transparent' : sheetBg,
-      },
-      cacheBust: true,
-      filter: (node) => {
-        if (node instanceof Element) {
-          if (node.getAttribute('data-export-ignore') === 'true') {
-            return false;
-          }
-          if (hideBg && node.getAttribute('data-board-background') === 'true') {
-            return false;
-          }
-          if (hideBg && node.getAttribute('data-board-frame') === 'true') {
-            return false;
-          }
-        }
-        return true;
-      },
+    const [toPng, fontEmbedCSS] = await Promise.all([
+      loadToPng(),
+      getSharedFontEmbedCSS(stageElement),
+    ]);
+    return await runner({
+      worldLayer,
+      worldSheetRoot,
+      sheetBg,
+      hideBg,
+      toPng,
+      fontEmbedCSS,
     });
   } finally {
     if (worldSheetRoot) {
@@ -310,6 +386,71 @@ async function captureFixedPagePng(
     restoreHiddenNodes(hiddenBgNodes);
     endExportCapture();
   }
+}
+
+async function capturePreparedFixedPagePng(
+  ctx: {
+    worldLayer: HTMLElement;
+    worldSheetRoot: HTMLElement | null;
+    sheetBg: string;
+    hideBg: boolean;
+    toPng: Awaited<ReturnType<typeof loadToPng>>;
+    fontEmbedCSS: string | undefined;
+  },
+  pageWidth: number,
+  pageHeight: number,
+  pixelRatio: number,
+  backgroundMode: ExportBackgroundMode,
+  sheetY = 0
+): Promise<string> {
+  if (ctx.worldSheetRoot) {
+    ctx.worldSheetRoot.style.transform = sheetY !== 0 ? `translateY(${-sheetY}px)` : '';
+  }
+  return ctx.toPng(ctx.worldLayer, {
+    width: pageWidth,
+    height: pageHeight,
+    pixelRatio,
+    backgroundColor: backgroundMode === 'transparent' ? undefined : ctx.sheetBg,
+    ...(ctx.fontEmbedCSS !== undefined ? { fontEmbedCSS: ctx.fontEmbedCSS } : {}),
+    style: {
+      transform: 'none',
+      transformOrigin: 'top left',
+      left: '0px',
+      top: '0px',
+      width: `${pageWidth}px`,
+      height: `${pageHeight}px`,
+      overflow: 'hidden',
+      backgroundColor: backgroundMode === 'transparent' ? 'transparent' : ctx.sheetBg,
+      background: backgroundMode === 'transparent' ? 'transparent' : ctx.sheetBg,
+    },
+    filter: (node) => {
+      if (node instanceof Element) {
+        if (node.getAttribute('data-export-ignore') === 'true') {
+          return false;
+        }
+        if (ctx.hideBg && node.getAttribute('data-board-background') === 'true') {
+          return false;
+        }
+        if (ctx.hideBg && node.getAttribute('data-board-frame') === 'true') {
+          return false;
+        }
+      }
+      return true;
+    },
+  });
+}
+
+async function captureFixedPagePng(
+  stageElement: HTMLElement,
+  pageWidth: number,
+  pageHeight: number,
+  pixelRatio: number,
+  backgroundMode: ExportBackgroundMode,
+  sheetY = 0
+): Promise<string> {
+  return withPreparedFixedPageStage(stageElement, backgroundMode, (ctx) =>
+    capturePreparedFixedPagePng(ctx, pageWidth, pageHeight, pixelRatio, backgroundMode, sheetY)
+  );
 }
 
 async function cropCapturedPng(
@@ -444,24 +585,27 @@ export async function exportFixedSheetsToPng(
     const sheetPixelH = Math.round(pageHeight * effectiveRatio);
     const gapPixelH = Math.round(gapPx * effectiveRatio);
 
-    for (let i = 0; i < targets.length; i += 1) {
-      const sheetDataUrl = await captureFixedPagePng(
-        stageElement,
-        pageWidth,
-        pageHeight,
-        effectiveRatio,
-        backgroundMode,
-        targets[i]
-      );
-      const img = new Image();
-      await new Promise<void>((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = (err) => reject(err);
-        img.src = sheetDataUrl;
-      });
-      const destY = i * (sheetPixelH + gapPixelH);
-      ctx.drawImage(img, 0, destY, canvas.width, sheetPixelH);
-    }
+    await withPreparedFixedPageStage(stageElement, backgroundMode, async (prepCtx) => {
+      for (let i = 0; i < targets.length; i += 1) {
+        if (i > 0) await yieldToMainThread();
+        const sheetDataUrl = await capturePreparedFixedPagePng(
+          prepCtx,
+          pageWidth,
+          pageHeight,
+          effectiveRatio,
+          backgroundMode,
+          targets[i]
+        );
+        const img = new Image();
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = (err) => reject(err);
+          img.src = sheetDataUrl;
+        });
+        const destY = i * (sheetPixelH + gapPixelH);
+        ctx.drawImage(img, 0, destY, canvas.width, sheetPixelH);
+      }
+    });
 
     const combinedUrl = canvas.toDataURL('image/png');
     downloadDataUrl(combinedUrl, filename);
@@ -487,39 +631,113 @@ export async function exportCroppedRegionToPng(
   return dataUrl;
 }
 
-// V1.11.9-16: Captura raster selectiva únicamente para objetos complejos (ecuaciones, gráficas, tablas, fuentes decorativas)
+// V1.11.10-11 & V1.11.10-perf: Sobremuestreo adaptativo según tipo y tamaño tipográfico para nitidez alta sin pixelado ni exceso de píxeles
+export function computePdfFallbackPixelRatio(
+  objType: CanvasObject['type'],
+  widthPx: number,
+  heightPx: number,
+  requestedScale: number,
+  fontSize?: number
+): number {
+  const safeScale = Math.max(1, Number.isFinite(requestedScale) ? requestedScale : 2);
+  const maxSide = Math.max(1, widthPx, heightPx);
+  let targetRatio: number;
+  let maxDim: number;
+
+  if (objType === 'equation') {
+    const baseTarget = Math.min(8, Math.max(6, safeScale * 3));
+    // V1.11.10-perf: Ecuaciones grandes (>18px) mantienen >=140px de altura de glifo sin sobre-muestrear de más
+    targetRatio =
+      typeof fontSize === 'number' && fontSize > 18
+        ? Math.max(3.5, Math.min(baseTarget, baseTarget * (20 / fontSize)))
+        : baseTarget;
+    maxDim = 4096;
+  } else if (objType === 'text' || objType === 'dimension') {
+    targetRatio = Math.min(6, Math.max(4, safeScale * 2));
+    maxDim = 3600;
+  } else if (objType === 'table') {
+    targetRatio = Math.min(5, Math.max(3.5, safeScale * 1.75));
+    maxDim = 3600;
+  } else {
+    targetRatio = Math.min(4, Math.max(2.5, safeScale * 1.5));
+    maxDim = 3200;
+  }
+
+  return Math.max(1, Math.min(targetRatio, maxDim / maxSide));
+}
+
+// V1.11.9-16 & V1.11.10-perf: Captura raster selectiva con índice DOM O(1), deduplicación de fórmulas idénticas y fuentes compartidas
 function createPdfRasterCaptureHelper(
   stageElement: HTMLElement,
   pixelRatio: number
 ): PdfRasterCaptureHelper {
   const cache = new Map<string, PdfRasterCaptureResult>();
-  let fontCssPromise: Promise<string | undefined> | null = null;
-  const getCachedFontEmbedCSS = async (): Promise<string | undefined> => {
-    if (!fontCssPromise) {
-      fontCssPromise = loadHtmlToImage()
-        .then((mod) =>
-          typeof mod.getFontEmbedCSS === 'function' ? mod.getFontEmbedCSS(stageElement) : undefined
-        )
-        .catch(() => undefined);
+  const formulaCache = new Map<string, PdfRasterCaptureResult>();
+  const inFlight = new Map<string, Promise<PdfRasterCaptureResult | null>>();
+  const formulaInFlight = new Map<string, Promise<PdfRasterCaptureResult | null>>();
+  let domIndex: Map<string, HTMLElement> | null = null;
+  let warmResourcesPromise: Promise<[typeof import('html-to-image'), string | undefined]> | null =
+    null;
+
+  const getWarmResources = () => {
+    if (!warmResourcesPromise) {
+      warmResourcesPromise = Promise.all([
+        loadHtmlToImage(),
+        getSharedFontEmbedCSS(stageElement),
+      ]);
     }
-    return fontCssPromise;
+    return warmResourcesPromise;
+  };
+
+  const getDomElement = (id: string): HTMLElement | null => {
+    if (!domIndex) {
+      domIndex = new Map<string, HTMLElement>();
+      stageElement
+        .querySelectorAll<HTMLElement>('[data-canvas-obj-id], [data-object-id]')
+        .forEach((node) => {
+          const cid =
+            node.getAttribute('data-canvas-obj-id') || node.getAttribute('data-object-id');
+          if (cid && !domIndex!.has(cid)) {
+            domIndex!.set(cid, node);
+          }
+        });
+    }
+    const found = domIndex.get(id);
+    if (found && found.isConnected) return found;
+    const escapedId = CSS.escape(id);
+    const direct = (stageElement.querySelector(`[data-canvas-obj-id="${escapedId}"]`) ||
+      stageElement.querySelector(`[data-object-id="${escapedId}"]`)) as HTMLElement | null;
+    if (direct) domIndex.set(id, direct);
+    return direct;
   };
 
   return {
-    captureObjectFallback: async (
+    getDomElement,
+    prewarmResources: async () => {
+      await getWarmResources();
+    },
+    captureObjectFallback: (
       obj: CanvasObject,
       options?: PdfRasterCaptureOptions
     ): Promise<PdfRasterCaptureResult | null> => {
       const colorOverride = options?.colorOverride;
       const cacheKey = colorOverride ? `${obj.id}::${colorOverride}` : obj.id;
       const cached = cache.get(cacheKey);
-      if (cached) return cached;
+      if (cached) return Promise.resolve(cached);
 
-      // V1.11.9-16: Busca data-canvas-obj-id (atributo real de CanvasStageLayers) con respaldo data-object-id
-      const escapedId = CSS.escape(obj.id);
-      const el = (stageElement.querySelector(`[data-canvas-obj-id="${escapedId}"]`) ||
-        stageElement.querySelector(`[data-object-id="${escapedId}"]`)) as HTMLElement | null;
-      if (!el) return null;
+      const pending = inFlight.get(cacheKey);
+      if (pending) return pending;
+
+      const el = getDomElement(obj.id);
+      if (!el) return Promise.resolve(null);
+
+      // Si no se normalizó aún a 1 en sesión, solo ajusta si difiere
+      const worldLayer = el.closest('[data-world-layer="true"]') as HTMLElement | null;
+      const prevEqSs = worldLayer ? worldLayer.style.getPropertyValue('--abaco-eq-ss') : '';
+      const didTouchEqSs = Boolean(worldLayer && prevEqSs && prevEqSs !== '1');
+      if (didTouchEqSs && worldLayer) {
+        worldLayer.style.setProperty('--abaco-eq-ss', '1');
+      }
 
       const baseW = Math.max(10, el.offsetWidth || obj.width);
       const baseH = Math.max(10, el.offsetHeight || obj.height);
@@ -538,12 +756,11 @@ function createPdfRasterCaptureHelper(
         if (elRect.width > 1 && elRect.height > 1) {
           const sx = elRect.width / baseW;
           const sy = elRect.height / baseH;
-          const baseNodes = Array.from(
-            el.querySelectorAll<HTMLElement>('.katex-html > .base')
-          );
+          const baseNodes = el.querySelectorAll<HTMLElement>('.katex-html > .base');
           const fallbackEl = (el.querySelector('.katex-html') ||
             el.querySelector('[data-tight-content="eq"]')) as HTMLElement | null;
-          const targets = baseNodes.length > 0 ? baseNodes : fallbackEl ? [fallbackEl] : [];
+          const targets =
+            baseNodes.length > 0 ? Array.from(baseNodes) : fallbackEl ? [fallbackEl] : [];
           let minL = elRect.left;
           let maxR = elRect.right;
           let minT = elRect.top;
@@ -580,69 +797,119 @@ function createPdfRasterCaptureHelper(
       const heightPx = baseH + padT + padB;
       const hasPad = padL > 0 || padR > 0 || padT > 0 || padB > 0;
 
-      const katexNode =
-        obj.type === 'equation'
-          ? (el.querySelector('.katex-canvas-node') as HTMLElement | null)
-          : null;
-      const prevNodeColor = katexNode ? katexNode.style.color : '';
-      if (colorOverride && katexNode) {
-        katexNode.style.color = colorOverride;
+      // V1.11.10-perf: Deduplicación de ecuaciones idénticas (mismo LaTeX, estilo, caja y recorte)
+      let eqContentKey: string | null = null;
+      if (obj.type === 'equation') {
+        const effColor = colorOverride || obj.color;
+        eqContentKey = `eq:${obj.fontSize}:${effColor}:${obj.backgroundColor}:${baseW}x${baseH}:${padL},${padR},${padT},${padB}:${obj.latex}`;
+        const dupCached = formulaCache.get(eqContentKey);
+        if (dupCached) {
+          if (didTouchEqSs && worldLayer) {
+            worldLayer.style.setProperty('--abaco-eq-ss', prevEqSs);
+          }
+          cache.set(cacheKey, dupCached);
+          return Promise.resolve(dupCached);
+        }
+        const dupPending = formulaInFlight.get(eqContentKey);
+        if (dupPending) {
+          if (didTouchEqSs && worldLayer) {
+            worldLayer.style.setProperty('--abaco-eq-ss', prevEqSs);
+          }
+          const chained = dupPending.then((res) => {
+            if (res) cache.set(cacheKey, res);
+            return res;
+          });
+          inFlight.set(cacheKey, chained);
+          return chained;
+        }
       }
 
-      try {
-        const [mod, fontEmbedCSS] = await Promise.all([
-          loadHtmlToImage(),
-          getCachedFontEmbedCSS(),
-        ]);
-        const dataUrl = await mod.toPng(el, {
-          pixelRatio: Math.max(2, pixelRatio),
-          width: widthPx,
-          height: heightPx,
-          backgroundColor: undefined,
-          ...(fontEmbedCSS !== undefined ? { fontEmbedCSS } : {}),
-          style: {
-            position: 'static',
-            left: '0px',
-            top: '0px',
-            margin: '0px',
-            boxSizing: hasPad ? 'content-box' : 'border-box',
-            width: `${baseW}px`,
-            height: `${baseH}px`,
-            minWidth: '0px',
-            maxWidth: 'none',
-            minHeight: '0px',
-            maxHeight: 'none',
-            padding: hasPad ? `${padT}px ${padR}px ${padB}px ${padL}px` : '0px',
-            transform: 'none',
-            opacity: '1',
-          },
-          cacheBust: true,
-          filter: (node) => {
-            if (node instanceof Element && node.getAttribute('data-export-ignore') === 'true') {
-              return false;
-            }
-            return true;
-          },
-        });
-        if (!dataUrl || !dataUrl.startsWith('data:image/')) {
-          return null;
-        }
-        const entry: PdfRasterCaptureResult = {
-          dataUrl,
-          widthPx,
-          heightPx,
-          offsetX: -padL,
-          offsetY: -padT,
-        };
-        cache.set(cacheKey, entry);
-        return entry;
-      } catch {
-        return null;
-      } finally {
+      const task = (async (): Promise<PdfRasterCaptureResult | null> => {
+        const katexNode =
+          obj.type === 'equation'
+            ? (el.querySelector('.katex-canvas-node') as HTMLElement | null)
+            : null;
+        const prevNodeColor = katexNode ? katexNode.style.color : '';
         if (colorOverride && katexNode) {
-          katexNode.style.color = prevNodeColor;
+          katexNode.style.color = colorOverride;
         }
+
+        try {
+          const [mod, fontEmbedCSS] = await getWarmResources();
+          const capturePixelRatio = computePdfFallbackPixelRatio(
+            obj.type,
+            widthPx,
+            heightPx,
+            pixelRatio,
+            obj.type === 'equation' ? obj.fontSize : undefined
+          );
+          const dataUrl = await mod.toPng(el, {
+            pixelRatio: capturePixelRatio,
+            width: widthPx,
+            height: heightPx,
+            backgroundColor: undefined,
+            ...(fontEmbedCSS !== undefined ? { fontEmbedCSS } : {}),
+            style: {
+              position: 'static',
+              left: '0px',
+              top: '0px',
+              margin: '0px',
+              boxSizing: hasPad ? 'content-box' : 'border-box',
+              width: `${baseW}px`,
+              height: `${baseH}px`,
+              minWidth: '0px',
+              maxWidth: 'none',
+              minHeight: '0px',
+              maxHeight: 'none',
+              padding: hasPad ? `${padT}px ${padR}px ${padB}px ${padL}px` : '0px',
+              transform: 'none',
+              opacity: '1',
+              textRendering: 'geometricPrecision',
+            },
+            filter: (node) => {
+              if (node instanceof Element && node.getAttribute('data-export-ignore') === 'true') {
+                return false;
+              }
+              return true;
+            },
+          });
+          if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+            return null;
+          }
+          const entry: PdfRasterCaptureResult = {
+            dataUrl,
+            widthPx,
+            heightPx,
+            offsetX: -padL,
+            offsetY: -padT,
+            cacheAlias: eqContentKey || cacheKey,
+          };
+          cache.set(cacheKey, entry);
+          if (eqContentKey) {
+            formulaCache.set(eqContentKey, entry);
+          }
+          return entry;
+        } catch {
+          return null;
+        } finally {
+          if (colorOverride && katexNode) {
+            katexNode.style.color = prevNodeColor;
+          }
+          if (didTouchEqSs && worldLayer) {
+            worldLayer.style.setProperty('--abaco-eq-ss', prevEqSs);
+          }
+          inFlight.delete(cacheKey);
+          if (eqContentKey) {
+            formulaInFlight.delete(eqContentKey);
+          }
+        }
+      })();
+
+      inFlight.set(cacheKey, task);
+      if (eqContentKey) {
+        formulaInFlight.set(eqContentKey, task);
       }
+      return task;
     },
   };
 }
@@ -658,7 +925,7 @@ export async function exportElementToPdf(
 ): Promise<void> {
   // V1.11.9-16: Exportación PDF híbrida (vectores + texto seleccionable) cuando se dispone del estado del tablero
   if (pdfContext?.board) {
-    const endExportCapture = await beginCanvasExportCapture();
+    const endExportCapture = await beginCanvasExportCapture(element);
     const restoreHighlights = suspendSpellHighlightsForExport();
     try {
       const [{ renderBoardPageToVectorPdf }, JsPDF] = await Promise.all([
@@ -789,7 +1056,7 @@ export async function exportFixedSheetsToPdf(
 
   // V1.11.9-16: Hojas fijas en PDF vectorial ligero con texto seleccionable y respaldo selectivo
   if (pdfContext?.board) {
-    const endExportCapture = await beginCanvasExportCapture();
+    const endExportCapture = await beginCanvasExportCapture(stageElement);
     const restoreHighlights = suspendSpellHighlightsForExport();
     try {
       const [{ renderBoardPageToVectorPdf }, JsPDF] = await Promise.all([
@@ -805,6 +1072,7 @@ export async function exportFixedSheetsToPdf(
       const captureHelper = createPdfRasterCaptureHelper(stageElement, pixelRatio);
       for (let i = 0; i < targets.length; i += 1) {
         if (i > 0) {
+          await yieldToMainThread();
           pdf.addPage([widthMm, heightMm], orientation);
         }
         await renderBoardPageToVectorPdf(
@@ -839,22 +1107,26 @@ export async function exportFixedSheetsToPdf(
     orientation,
     unit: 'mm',
     format: [widthMm, heightMm],
+    compress: true,
   });
 
-  for (let i = 0; i < targets.length; i += 1) {
-    const dataUrl = await captureFixedPagePng(
-      stageElement,
-      pageWidth,
-      pageHeight,
-      pixelRatio,
-      backgroundMode,
-      targets[i]
-    );
-    if (i > 0) {
-      pdf.addPage([widthMm, heightMm], orientation);
+  await withPreparedFixedPageStage(stageElement, backgroundMode, async (prepCtx) => {
+    for (let i = 0; i < targets.length; i += 1) {
+      if (i > 0) await yieldToMainThread();
+      const dataUrl = await capturePreparedFixedPagePng(
+        prepCtx,
+        pageWidth,
+        pageHeight,
+        pixelRatio,
+        backgroundMode,
+        targets[i]
+      );
+      if (i > 0) {
+        pdf.addPage([widthMm, heightMm], orientation);
+      }
+      pdf.addImage(dataUrl, 'PNG', 0, 0, widthMm, heightMm, undefined, 'FAST');
     }
-    pdf.addImage(dataUrl, 'PNG', 0, 0, widthMm, heightMm);
-  }
+  });
   pdf.save(filename);
 }
 
