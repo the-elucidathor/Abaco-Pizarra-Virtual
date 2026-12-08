@@ -4,8 +4,7 @@
   "author": "The Elucidathor",
   "license": "MIT",
   "private": true,
-  "version": "1.11.10",
-  "main": "electron/main.cjs",
+  "version": "1.11.11",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

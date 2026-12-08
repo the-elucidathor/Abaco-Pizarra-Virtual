@@ -367,9 +367,27 @@
   background-color: rgba(37, 99, 235, 0.28);
 }
 
+/* V1.11.11: Garantiza métricas de párrafo y márgenes idénticos entre vista en reposo y contentEditable */
+.rt-editable-surface > [data-rt-p],
+.rt-editable-surface > div,
+.rt-editable-surface > p {
+  margin: 0;
+  padding: 0;
+  min-height: 1.35em;
+}
+
+.rt-list-prefix::before {
+  content: attr(data-list-prefix);
+  user-select: none;
+  font-family: var(--rt-prefix-font, inherit);
+  font-size: var(--rt-prefix-size, inherit);
+  color: var(--rt-prefix-color, inherit);
+  font-weight: 400;
+  font-style: normal;
+}
+
 .rt-math-chip {
   border-radius: 4px;
-  padding: 0 3px;
   transition: background-color 120ms ease, box-shadow 120ms ease;
 }
 

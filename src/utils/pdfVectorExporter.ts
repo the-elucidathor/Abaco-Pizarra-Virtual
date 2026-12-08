@@ -169,6 +169,51 @@ function parseColorRgb(raw: string, bgRgb: Rgb = [255, 255, 255]): { rgb: Rgb; v
   return { rgb: [15, 23, 42], visible: true };
 }
 
+// V1.11.11-grid: Redondea coordenadas en mm a 4 decimales para evitar deriva y ruido decimal en operadores PDF
+function roundPdfMm(v: number): number {
+  return Math.round(v * 10000) / 10000;
+}
+
+// V1.11.11-grid: Conserva el matiz del tema reforzando ligeramente la definición de líneas finas vectoriales sobre el fondo PDF
+function parseCrispPatternRgb(raw: string, bgRgb: Rgb): { rgb: Rgb; visible: boolean } {
+  const val = (raw || '').trim().toLowerCase();
+  if (!val || val === 'none' || val === 'transparent') {
+    return { rgb: bgRgb, visible: false };
+  }
+
+  const rgbaMatch = val.match(
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/
+  );
+  if (rgbaMatch) {
+    const r = Number(rgbaMatch[1]);
+    const g = Number(rgbaMatch[2]);
+    const b = Number(rgbaMatch[3]);
+    const a = rgbaMatch[4] !== undefined ? Number(rgbaMatch[4]) : 1;
+    if (a <= 0.01) return { rgb: bgRgb, visible: false };
+    const k = a < 0.99 ? Math.min(0.55, Math.max(a, a * 1.75 + 0.04)) : 1;
+    return {
+      rgb: [
+        Math.round(bgRgb[0] * (1 - k) + r * k),
+        Math.round(bgRgb[1] * (1 - k) + g * k),
+        Math.round(bgRgb[2] * (1 - k) + b * k),
+      ],
+      visible: true,
+    };
+  }
+
+  const base = parseColorRgb(raw, bgRgb);
+  if (!base.visible) return base;
+  const boost = 1.8;
+  return {
+    rgb: [
+      Math.max(0, Math.min(255, Math.round(bgRgb[0] + (base.rgb[0] - bgRgb[0]) * boost))),
+      Math.max(0, Math.min(255, Math.round(bgRgb[1] + (base.rgb[1] - bgRgb[1]) * boost))),
+      Math.max(0, Math.min(255, Math.round(bgRgb[2] + (base.rgb[2] - bgRgb[2]) * boost))),
+    ],
+    visible: true,
+  };
+}
+
 function getTextDomMeasure(
   obj: TextObject,
   captureHelper?: PdfRasterCaptureHelper
@@ -616,8 +661,8 @@ function renderBackgroundPatternAndAxesVector(
   }
 
   const gSize = Math.max(8, Math.min(100, board.gridSize || 24));
-  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
-  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+  const toX = (wx: number) => roundPdfMm((wx - vp.worldOriginX) * vp.scalePxToMm);
+  const toY = (wy: number) => roundPdfMm((wy - vp.worldOriginY) * vp.scalePxToMm);
 
   const gridStrokeStr =
     bgMode === 'white' ? 'rgba(15, 23, 42, 0.14)' : boardTheme.gridStroke;
@@ -640,72 +685,149 @@ function renderBackgroundPatternAndAxesVector(
 
   if (board.backgroundPattern !== 'blank') {
     doc.saveGraphicsState();
-    doc.rect(toX(areaX), toY(areaY), areaW * vp.scalePxToMm, areaH * vp.scalePxToMm, null);
+    doc.rect(
+      toX(areaX),
+      toY(areaY),
+      roundPdfMm(areaW * vp.scalePxToMm),
+      roundPdfMm(areaH * vp.scalePxToMm),
+      null
+    );
     doc.clip();
     doc.discardPath();
+    // V1.11.11-grid: Terminación recta, uniones nítidas y trazado continuo sólido sin grosor grueso difuso
+    doc.setLineCap(0);
+    doc.setLineJoin(0);
+    doc.setLineDashPattern([], 0);
 
     if (board.backgroundPattern === 'grid') {
-      const col = parseColorRgb(gridStrokeStr, sheetBgRgb);
+      const col = parseCrispPatternRgb(gridStrokeStr, sheetBgRgb);
       if (col.visible) {
         doc.setDrawColor(...col.rgb);
-        doc.setLineWidth(Math.max(0.1, 0.8 * vp.scalePxToMm));
+        // V1.11.11-grid: Trazo fino vectorial calibrado en papel (~0.27 pt en 96 DPI) para evitar líneas borrosas por subpíxeles
+        doc.setLineWidth(roundPdfMm(Math.max(0.088, Math.min(0.115, 0.36 * vp.scalePxToMm))));
         const startX = vp.isFixedPage
           ? areaX
           : Math.floor(areaX / gSize) * gSize;
         const startY = vp.isFixedPage
           ? areaY
           : Math.floor(areaY / gSize) * gSize;
-        for (let x = startX; x <= areaX + areaW + 0.5; x += gSize) {
-          doc.line(toX(x), toY(areaY), toX(x), toY(areaY + areaH));
+        const x1Mm = toX(areaX);
+        const x2Mm = toX(areaX + areaW);
+        const y1Mm = toY(areaY);
+        const y2Mm = toY(areaY + areaH);
+        let hasGridPath = false;
+
+        for (let i = 0; ; i += 1) {
+          const x = startX + i * gSize;
+          if (x > areaX + areaW + 0.5) break;
+          // V1.11.11-grid: Evita líneas perimetrales recortadas a la mitad debajo del marco exterior
+          if (hasFrame && (Math.abs(x - areaX) < 0.05 || Math.abs(x - (areaX + areaW)) < 0.05)) {
+            continue;
+          }
+          const xMm = toX(x);
+          doc.moveTo(xMm, y1Mm);
+          doc.lineTo(xMm, y2Mm);
+          hasGridPath = true;
         }
-        for (let y = startY; y <= areaY + areaH + 0.5; y += gSize) {
-          doc.line(toX(areaX), toY(y), toX(areaX + areaW), toY(y));
+        for (let j = 0; ; j += 1) {
+          const y = startY + j * gSize;
+          if (y > areaY + areaH + 0.5) break;
+          if (hasFrame && (Math.abs(y - areaY) < 0.05 || Math.abs(y - (areaY + areaH)) < 0.05)) {
+            continue;
+          }
+          const yMm = toY(y);
+          doc.moveTo(x1Mm, yMm);
+          doc.lineTo(x2Mm, yMm);
+          hasGridPath = true;
+        }
+        if (hasGridPath) {
+          doc.stroke();
         }
       }
     } else if (board.backgroundPattern === 'lined') {
-      const col = parseColorRgb(linedStrokeStr, sheetBgRgb);
+      const col = parseCrispPatternRgb(linedStrokeStr, sheetBgRgb);
       if (col.visible) {
         doc.setDrawColor(...col.rgb);
-        doc.setLineWidth(Math.max(0.1, 0.85 * vp.scalePxToMm));
+        // V1.11.11-grid: Renglones finos vectoriales con precisión submilimétrica
+        doc.setLineWidth(roundPdfMm(Math.max(0.095, Math.min(0.13, 0.42 * vp.scalePxToMm))));
         const startY = vp.isFixedPage
           ? areaY + gSize
           : Math.floor(areaY / gSize) * gSize;
-        for (let y = startY; y <= areaY + areaH + 0.5; y += gSize) {
-          doc.line(toX(areaX), toY(y), toX(areaX + areaW), toY(y));
+        const x1Mm = toX(areaX);
+        const x2Mm = toX(areaX + areaW);
+        let hasLinedPath = false;
+        for (let j = 0; ; j += 1) {
+          const y = startY + j * gSize;
+          if (y > areaY + areaH + 0.5) break;
+          if (hasFrame && Math.abs(y - (areaY + areaH)) < 0.05) {
+            continue;
+          }
+          const yMm = toY(y);
+          doc.moveTo(x1Mm, yMm);
+          doc.lineTo(x2Mm, yMm);
+          hasLinedPath = true;
+        }
+        if (hasLinedPath) {
+          doc.stroke();
         }
       }
     } else if (board.backgroundPattern === 'dotted') {
-      const col = parseColorRgb(dotFillStr, sheetBgRgb);
+      const col = parseCrispPatternRgb(dotFillStr, sheetBgRgb);
       if (col.visible) {
         doc.setFillColor(...col.rgb);
-        const dotR = (gSize <= 12 ? 0.95 : 1.25) * vp.scalePxToMm;
+        const dotR = roundPdfMm(
+          Math.max(0.18, Math.min(0.45, (gSize <= 12 ? 0.95 : 1.25) * vp.scalePxToMm))
+        );
         const startX = vp.isFixedPage
           ? areaX + 1.5
           : Math.floor(areaX / gSize) * gSize + 1.5;
         const startY = vp.isFixedPage
           ? areaY + 1.5
           : Math.floor(areaY / gSize) * gSize + 1.5;
-        for (let x = startX; x <= areaX + areaW; x += gSize) {
-          for (let y = startY; y <= areaY + areaH; y += gSize) {
-            doc.circle(toX(x), toY(y), dotR, 'F');
+        for (let i = 0; ; i += 1) {
+          const x = startX + i * gSize;
+          if (x > areaX + areaW) break;
+          const xMm = toX(x);
+          for (let j = 0; ; j += 1) {
+            const y = startY + j * gSize;
+            if (y > areaY + areaH) break;
+            doc.circle(xMm, toY(y), dotR, 'F');
           }
         }
       }
     } else if (board.backgroundPattern === 'isometric') {
-      const col = parseColorRgb(gridStrokeStr, sheetBgRgb);
+      const col = parseCrispPatternRgb(gridStrokeStr, sheetBgRgb);
       if (col.visible) {
         doc.setDrawColor(...col.rgb);
-        doc.setLineWidth(Math.max(0.1, 0.75 * vp.scalePxToMm));
+        // V1.11.11-grid: Malla isométrica vectorial nítida
+        doc.setLineWidth(roundPdfMm(Math.max(0.088, Math.min(0.115, 0.36 * vp.scalePxToMm))));
         const isoW = gSize * 1.732;
         const isoH = gSize;
         const baseX = vp.isFixedPage ? areaX : Math.floor(areaX / isoW) * isoW;
         const baseY = vp.isFixedPage ? areaY : Math.floor(areaY / isoH) * isoH;
-        for (let x = baseX - isoW; x <= areaX + areaW + isoW; x += isoW) {
-          for (let y = baseY - isoH; y <= areaY + areaH + isoH; y += isoH) {
-            doc.line(toX(x), toY(y), toX(x + isoW), toY(y + isoH));
-            doc.line(toX(x + isoW), toY(y), toX(x), toY(y + isoH));
-            doc.line(toX(x + isoW / 2), toY(y), toX(x + isoW / 2), toY(y + isoH));
+        let hasIsoPath = false;
+        for (let i = -1; ; i += 1) {
+          const x = baseX + i * isoW;
+          if (x > areaX + areaW + isoW) break;
+          const x0Mm = toX(x);
+          const xHalfMm = toX(x + isoW / 2);
+          const x1Mm = toX(x + isoW);
+          for (let j = -1; ; j += 1) {
+            const y = baseY + j * isoH;
+            if (y > areaY + areaH + isoH) break;
+            const y0Mm = toY(y);
+            const y1Mm = toY(y + isoH);
+            doc.moveTo(x0Mm, y0Mm);
+            doc.lineTo(x1Mm, y1Mm);
+            doc.moveTo(x1Mm, y0Mm);
+            doc.lineTo(x0Mm, y1Mm);
+            doc.moveTo(xHalfMm, y0Mm);
+            doc.lineTo(xHalfMm, y1Mm);
+            hasIsoPath = true;
           }
+        }
+        if (hasIsoPath) {
+          doc.stroke();
         }
       }
     }
@@ -2079,13 +2201,16 @@ export async function renderBoardPageToVectorPdf(
     const frameCol = parseColorRgb(frameStr, sheetBgRgb);
     if (frameCol.visible) {
       doc.setDrawColor(...frameCol.rgb);
-      doc.setLineWidth(Math.max(0.2, 1.5 * vp.scalePxToMm));
+      // V1.11.11-grid: Marco vectorial nítido y proporcionado sobre la cuadrícula
+      doc.setLineWidth(roundPdfMm(Math.max(0.18, Math.min(0.32, 1.05 * vp.scalePxToMm))));
+      doc.setLineCap(0);
+      doc.setLineJoin(0);
       doc.setLineDashPattern([], 0);
       doc.rect(
-        pageFrame.x * vp.scalePxToMm,
-        pageFrame.y * vp.scalePxToMm,
-        pageFrame.width * vp.scalePxToMm,
-        pageFrame.height * vp.scalePxToMm,
+        roundPdfMm(pageFrame.x * vp.scalePxToMm),
+        roundPdfMm(pageFrame.y * vp.scalePxToMm),
+        roundPdfMm(pageFrame.width * vp.scalePxToMm),
+        roundPdfMm(pageFrame.height * vp.scalePxToMm),
         'S'
       );
     }

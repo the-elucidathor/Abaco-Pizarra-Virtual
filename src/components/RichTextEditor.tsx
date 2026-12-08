@@ -322,6 +322,8 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
             <div
               key={pIdx}
               style={{
+                margin: 0,
+                padding: 0,
                 textAlign: visualAlign,
                 textAlignLast: visualAlign === 'justify' ? 'left' : undefined,
                 minHeight: compactTight ? '1em' : '1.35em',
@@ -1024,23 +1026,29 @@ function syncEditableDom(
       runs.length === 1 && runs[0].text.length === 0 && !isMathRun(runs[0]);
     const firstStyle = resolveRunStyle(runs[0], defaults);
 
+    pDiv.style.margin = '0';
+    pDiv.style.padding = '0';
     pDiv.style.textAlign = visualAlign;
     pDiv.style.textAlignLast = visualAlign === 'justify' ? 'left' : '';
     pDiv.style.minHeight = '1.35em';
 
-    // V1.11.8-12: Iguala tipografía, tamaño y color del prefijo de lista con RichTextViewer para evitar saltos visuales
+    // V1.11.11: Prefijo de lista estilizado con CSS vars para no alterar el strut tipográfico base del párrafo
     if (listStyle === 'bullet') {
       pDiv.setAttribute('data-list-prefix', '• ');
-      pDiv.className = 'before:content-[attr(data-list-prefix)] before:select-none';
-      pDiv.style.fontFamily = getTextFontCss(firstStyle.fontFamily);
-      pDiv.style.fontSize = `${firstStyle.fontSize}px`;
-      pDiv.style.color = mapColor(firstStyle.color);
+      pDiv.className = 'rt-list-prefix';
+      pDiv.style.setProperty('--rt-prefix-font', getTextFontCss(firstStyle.fontFamily));
+      pDiv.style.setProperty('--rt-prefix-size', `${firstStyle.fontSize}px`);
+      pDiv.style.setProperty('--rt-prefix-color', mapColor(firstStyle.color));
     } else if (listStyle === 'numbered') {
       pDiv.setAttribute('data-list-prefix', `${pIdx + 1}. `);
-      pDiv.className = 'before:content-[attr(data-list-prefix)] before:select-none';
+      pDiv.className = 'rt-list-prefix';
+      pDiv.style.setProperty('--rt-prefix-font', getTextFontCss(firstStyle.fontFamily));
+      pDiv.style.setProperty('--rt-prefix-size', `${firstStyle.fontSize}px`);
+      pDiv.style.setProperty('--rt-prefix-color', mapColor(firstStyle.color));
+    }
+    if (isEmptyLine) {
       pDiv.style.fontFamily = getTextFontCss(firstStyle.fontFamily);
       pDiv.style.fontSize = `${firstStyle.fontSize}px`;
-      pDiv.style.color = mapColor(firstStyle.color);
     }
 
     runs.forEach((run, rIdx) => {
@@ -1306,8 +1314,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       (el: HTMLElement | null) => {
         if (!el) return;
         try {
-          // V1.11.10-2: Evita inflar la altura en +4 px al abrir el editor de texto y ajusta ancho mínimo para ecuaciones/texto corto
-          const measuredHeight = Math.max(28, Math.ceil(el.scrollHeight));
+          // V1.11.11: offsetHeight coincide exactamente con [data-rt-content-measure].offsetHeight (incluye border-2 sin recortar 4 px)
+          const measuredHeight = Math.max(28, Math.ceil(el.offsetHeight));
           const hasDomContent =
             Boolean(el.querySelector('[data-rt-math="1"]')) ||
             (el.textContent || '').replace(/\u200B/g, '').trim().length > 0;
@@ -1613,6 +1621,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         if (!el) return;
         el.focus({ preventScroll: true });
         writeDomSelectionRange(el, paragraphsRef.current, initSel.start, initSel.end);
+        el.scrollLeft = 0;
+        el.scrollTop = 0;
         refreshSummary();
         scheduleSpellcheck(120);
       });
@@ -1657,6 +1667,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           }
           if (document.activeElement === el || restoreFocusAfterSyncRef.current) {
             writeDomSelectionRange(el, normalizedParagraphs, clampedStart, clampedEnd);
+            el.scrollLeft = 0;
+            el.scrollTop = 0;
           }
           desiredSelectionRef.current = null;
           restoreFocusAfterSyncRef.current = false;
@@ -1672,6 +1684,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
               lastSelectionRef.current.start,
               lastSelectionRef.current.end
             );
+            el.scrollLeft = 0;
+            el.scrollTop = 0;
           }
         }
         scheduleSpellcheck(80);
@@ -3331,7 +3345,23 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     return (
       <div
         ref={wrapperRef}
-        className={`relative w-full ${compactCell ? 'min-h-0' : 'min-h-full'} ${className}`}
+        onMouseDown={(e) => {
+          if (e.target === wrapperRef.current) {
+            e.preventDefault();
+            const el = editableRef.current;
+            if (el) {
+              el.focus({ preventScroll: true });
+              const sel = lastSelectionRef.current;
+              writeDomSelectionRange(el, paragraphsRef.current, sel.start, sel.end);
+              el.scrollLeft = 0;
+              el.scrollTop = 0;
+            }
+          }
+        }}
+        className={`relative w-full ${compactCell ? 'min-h-0' : 'min-h-full rounded'} ${className}`}
+        style={{
+          backgroundColor: backgroundColor === 'transparent' ? 'transparent' : backgroundColor,
+        }}
       >
         {showToolbar && (
           <div
@@ -3738,10 +3768,10 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             // V1.11.10-6: No sobrescribir lastSelectionRef en blur para preservar selección parcial al usar la cinta
             flushDomInput(false);
           }}
-          className={`rt-editable-surface canvas-no-scrollbar box-border outline-none select-text cursor-text leading-snug whitespace-pre-wrap break-words bg-transparent ${
+          className={`rt-editable-surface canvas-no-scrollbar box-border overflow-visible outline-none select-text cursor-text leading-snug whitespace-pre-wrap break-words bg-transparent ${
             compactCell
-              ? 'w-full min-h-0 border-2 border-blue-500 px-1.5 py-1'
-              : `min-h-full border-2 border-blue-600 shadow-[0_0_0_1px_rgba(37,99,235,0.2)] rounded p-1.5 ${
+              ? 'w-full min-h-0 border-2 border-transparent px-1.5 py-1 shadow-[inset_0_0_0_2px_#3b82f6]'
+              : `border-2 border-transparent shadow-[inset_0_0_0_2px_#2563eb,0_0_0_1px_rgba(37,99,235,0.2)] rounded p-1.5 ${
                   autoWidth
                     ? normalizedParagraphs.length <= 1 &&
                       !normalizedParagraphs.some((p) =>
@@ -3753,8 +3783,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
                 }`
           }`}
           style={{
-            backgroundColor:
-              backgroundColor === 'transparent' ? 'transparent' : backgroundColor,
+            fontFamily: getTextFontCss(defaults.fontFamily),
+            fontSize: `${defaults.fontSize}px`,
             caretColor: resolvedCaretColor,
             ...(autoWidth
               ? {

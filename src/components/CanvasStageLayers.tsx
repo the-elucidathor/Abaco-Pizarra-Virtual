@@ -1011,13 +1011,13 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                   }
                 }}
                 onPointerDown={(e) => e.stopPropagation()}
-                className="w-full h-full resize-none bg-transparent outline-none select-text cursor-text leading-snug canvas-no-scrollbar"
-                style={{ fontSize: `${obj.fontSize}px`, color: obj.textColor }}
+                className="w-full h-full p-0 m-0 border-0 resize-none bg-transparent outline-none select-text cursor-text leading-snug canvas-no-scrollbar"
+                style={{ fontFamily: 'inherit', fontSize: `${obj.fontSize}px`, color: obj.textColor }}
               />
             ) : (
               <div
-                className="w-full h-full whitespace-pre-wrap break-words overflow-hidden leading-snug"
-                style={{ fontSize: `${obj.fontSize}px` }}
+                className="w-full h-full p-0 m-0 border-0 whitespace-pre-wrap break-words overflow-hidden leading-snug"
+                style={{ fontFamily: 'inherit', fontSize: `${obj.fontSize}px` }}
               >
                 {typeof obj.content === 'string' ? obj.content : ''}
               </div>

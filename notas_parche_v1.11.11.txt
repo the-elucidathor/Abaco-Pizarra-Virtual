@@ -1,0 +1,52 @@
+================================================================================
+ÁBACO PIZARRA VIRTUAL — NOTAS DEL PARCHE v1.11.11
+Base: v1.11.10
+Versión de aplicación: 1.11.11
+================================================================================
+
+RESUMEN
+-------
+Minicorrección enfocada en lograr una alineación visual 1:1 exacta al entrar y
+salir del modo de edición directa en cuadros de texto y notas del lienzo,
+manteniendo intactos los límites ajustados (tight bounds), ecuaciones inline,
+el historial interno del editor, la compatibilidad con archivos .pizarra y el
+rendimiento de dibujo/zoom.
+
+--------------------------------------------------------------------------------
+CORRECCIONES APLICADAS
+--------------------------------------------------------------------------------
+[CORREGIDO] Alineación 1:1 entre vista en reposo y modo de edición en cuadros de
+            texto y notas adhesivas:
+  - Se asignaron fontFamily y fontSize base explícitos en el contenedor
+    contentEditable (editableRef) para igualar exactamente las métricas
+    tipográficas y el strut de línea respecto a RichTextViewer (evitando que
+    heredara 16 px Segoe UI sobre minHeight: 1.35em).
+  - Se igualó la geometría de caja entre vista normal y edición: el fondo y la
+    altura mínima viven en el contenedor externo, mientras editableRef mantiene
+    box-sizing: border-box, overflow-visible, border-2 transparente y el borde
+    azul dibujado mediante box-shadow interior sin empujar ni desplazar el
+    contenido.
+  - Se fijaron margin: 0, padding: 0 y min-height: 1.35em en los párrafos del
+    editor, y los prefijos de viñetas/numeración ahora usan variables CSS sobre
+    ::before (.rt-list-prefix) sin alterar el strut tipográfico del bloque.
+  - Se corrigió la medición de altura al editar usando offsetHeight en lugar de
+    scrollHeight (eliminando la diferencia de 4 px del borde) y se aseguró el
+    reinicio de scrollLeft/scrollTop a 0 al enfocar para evitar desplazamientos
+    horizontales o verticales.
+  - Se eliminó el padding horizontal extra de las fichas matemáticas inline
+    (.rt-math-chip) durante la edición y se normalizaron margin/padding/fuente
+    entre el <textarea> y la vista en reposo de las notas adhesivas.
+
+[MEJORADO]  (V1.11.11-grid) Nitidez vectorial de la cuadrícula en PDF:
+  - Se calibró el grosor de la cuadrícula, renglones e isométrico a trazo
+    fino vectorial en papel (~0.27 pt / ~0.095 mm en 96 DPI) con terminación
+    recta (lineCap = 0), unión precisa (lineJoin = 0) y trazo sólido continuo.
+  - Se conservó la paleta del tema/lienzo reforzando suavemente la definición
+    del trazo fino para evitar el aspecto pálido y difuso generado por
+    el antialiasing sobre líneas anchas de muy baja opacidad.
+  - Se calculó la rejilla mediante pasos enteros sin deriva decimal, evitando
+    líneas perimetrales duplicadas o recortadas a la mitad bajo el marco de hoja
+    y optimizando el trazado en un único path vectorial por página.
+
+[VERSION]   Actualización de versión a 1.11.11 en package.json, src/version.ts
+            e interfaz de usuario.
