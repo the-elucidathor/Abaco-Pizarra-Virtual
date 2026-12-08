@@ -73,12 +73,12 @@ const ACCENT_CMDS = new Set([
   '\\dot',
   '\\ddot',
   '\\xrightarrow',
+  '\\mathrm',
 ]);
 
 const RAW_ARG_CMDS = new Set([
   '\\mathbb',
   '\\mathbf',
-  '\\mathrm',
   '\\mathcal',
   '\\text',
   '\\textbf',
@@ -1087,7 +1087,14 @@ function isVisibleSpaceNode(node: MathNode | undefined): boolean {
 
 // Extrae texto interno si el nodo representa un identificador recto de unidad (\mathrm{...} o \text{...})
 function getUprightUnitInner(node: MathNode | undefined): string | null {
-  if (!node || node.kind !== 'raw') return null;
+  if (!node) return null;
+  if (node.kind === 'accent' && node.cmd === '\\mathrm') {
+    if (node.body.length > 0 && node.body.every((n) => n.kind === 'char')) {
+      return node.body.map((n) => (n as { kind: 'char'; value: string }).value).join('');
+    }
+    return null;
+  }
+  if (node.kind !== 'raw') return null;
   const m = node.tex.match(/^\\(?:mathrm|text)\{([^{}]+)\}$/);
   return m ? m[1] : null;
 }
@@ -1108,6 +1115,20 @@ function endsNumericExpression(seq: MathNode[], endIdx: number): boolean {
   return Boolean(n && n.kind === 'char' && /^[0-9]$/.test(n.value));
 }
 
+// Verifica si el cursor ya está dentro de un bloque \mathrm{...}
+function isInsideMathrmPath(root: MathNode[], path: CursorStep[]): boolean {
+  let cur = root;
+  for (const step of path) {
+    const n = cur[step.nodeIdx];
+    if (!n) break;
+    if (n.kind === 'accent' && n.cmd === '\\mathrm') return true;
+    const found = getChildSlots(n).find((s) => s.slot === step.slot);
+    if (!found) break;
+    cur = found.seq;
+  }
+  return false;
+}
+
 // Verifica si en la posición actual corresponde formatear la letra escrita como unidad en letra recta (\mathrm{...})
 function shouldFormatAsUprightUnit(
   root: MathNode[],
@@ -1116,6 +1137,7 @@ function shouldFormatAsUprightUnit(
   ch: string
 ): boolean {
   if (!/^[a-zA-Z°µμΩ]$/.test(ch)) return false;
+  if (isInsideMathrmPath(root, c.path)) return false;
 
   const prev = c.offset > 0 ? seq[c.offset - 1] : undefined;
   // Si continúa inmediatamente después de una unidad recta existente (\mathrm{k} + g -> \mathrm{kg})
@@ -1341,12 +1363,20 @@ function insertSingleKey(
   // Unidades tras número + espacio (o continuación de unidad recta) -> renderizar en letra recta con \mathrm{}
   if (shouldFormatAsUprightUnit(root, c, seq, ch)) {
     const prevNode = c.offset > 0 ? seq[c.offset - 1] : undefined;
+    if (prevNode?.kind === 'accent' && prevNode.cmd === '\\mathrm') {
+      prevNode.body.push({ kind: 'char', value: ch });
+      return { path: c.path, offset: c.offset };
+    }
     const prevInner = getUprightUnitInner(prevNode);
     if (prevInner !== null && prevNode?.kind === 'raw') {
       prevNode.tex = `\\mathrm{${prevInner}${ch}}`;
       return { path: c.path, offset: c.offset };
     }
-    const unitNode: MathNode = { kind: 'raw', tex: `\\mathrm{${ch}}` };
+    const unitNode: MathNode = {
+      kind: 'accent',
+      cmd: '\\mathrm',
+      body: [{ kind: 'char', value: ch }],
+    };
     if (seq[c.offset]?.kind === 'slot') {
       seq.splice(c.offset, 1, unitNode);
       return { path: c.path, offset: c.offset + 1 };
@@ -1865,6 +1895,25 @@ export function applyBackspaceAtCursor(
 
   // Case 2: offset > 0 inside current seq
   const target = seq[c.offset - 1];
+  // Si la hoja/unidad anterior es \mathrm{...} con más de un carácter, elimina solo el último carácter
+  const uprightInner = getUprightUnitInner(target);
+  if (uprightInner && uprightInner.length > 1) {
+    if (target.kind === 'accent' && target.cmd === '\\mathrm') {
+      target.body.pop();
+      return {
+        latex: serializeAstToLatex(ast),
+        cursor: { path: c.path, offset: c.offset },
+      };
+    }
+    if (target.kind === 'raw') {
+      target.tex = `\\mathrm{${uprightInner.slice(0, -1)}}`;
+      return {
+        latex: serializeAstToLatex(ast),
+        cursor: { path: c.path, offset: c.offset },
+      };
+    }
+  }
+
   const targetChildren = getChildSlots(target);
   if (targetChildren.length > 0) {
     const allEmpty = targetChildren.every((ch) => isSubtreeAllEmpty(ch.seq));
@@ -1884,16 +1933,6 @@ export function applyBackspaceAtCursor(
         path: [...c.path, { nodeIdx: c.offset - 1, slot: lastChild.slot }],
         offset: lastChild.seq.length,
       },
-    };
-  }
-
-  // Si la hoja anterior es una unidad \mathrm{...} con más de un carácter, elimina solo el último carácter
-  const uprightInner = getUprightUnitInner(target);
-  if (target.kind === 'raw' && uprightInner && uprightInner.length > 1) {
-    target.tex = `\\mathrm{${uprightInner.slice(0, -1)}}`;
-    return {
-      latex: serializeAstToLatex(ast),
-      cursor: { path: c.path, offset: c.offset },
     };
   }
 

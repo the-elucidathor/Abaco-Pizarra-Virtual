@@ -48,5 +48,52 @@ CORRECCIONES APLICADAS
     líneas perimetrales duplicadas o recortadas a la mitad bajo el marco de hoja
     y optimizando el trazado en un único path vectorial por página.
 
+[CORREGIDO] Cursor, navegación con flechas y color de texto tras editar
+            ecuaciones inline en cuadros de texto:
+  - Al confirmar o cerrar la edición de una ecuación embebida (.rt-math-chip /
+    contentEditable="false"), se devuelve explícitamente el foco del DOM a
+    editableRef y se coloca la selección dentro de un nodo de texto adyacente
+    fuera de la ficha matemática (reutilizando el span vecino o creando un span
+    ancla estilizado cuando la ecuación está en un extremo o entre chips).
+  - Se añadió manejo limpio de ArrowLeft, ArrowRight (incluido Shift+Flechas),
+    Backspace, Delete y respaldo de ArrowUp/ArrowDown al cruzar fronteras de
+    nodos contentEditable="false" para evitar bloqueos del cursor en Chromium.
+  - Se fijó el color base explícito en editableRef y en cada bloque [data-rt-p]
+    y se resolvió el estilo no matemático adyacente (getTextStyleForMathBoundary)
+    en anclas y en handleBeforeInput para que el texto escrito tras una
+    ecuación conserve el color original del cuadro y nunca herede blanco ni
+    color residual de la ecuación.
+
+[MEJORADO]  Grosor uniforme en ecuaciones, simbología de ingeniería y cinta
+            desplegable sin scroll horizontal:
+  - Se desactivó la síntesis tipográfica artificial (font-synthesis: none,
+    font-optical-sizing: none) y la herencia de negrita/cursiva externa sobre
+    fichas y nodos KaTeX (.katex-canvas-node, .katex-tile y spans
+    data-rt-math="1"), normalizando fill/stroke en SVG internos para mantener
+    un trazo homogéneo en variables, operadores y símbolos especiales.
+  - Se reorganizó y amplió el catálogo matemático y de ingeniería con \Delta
+    mayúscula destacada al inicio de Letras griegas (distinta de \triangle
+    geométrico), alfabeto griego completo (\alpha..\Omega), operadores de
+    cálculo y relaciones (\partial, \nabla, \infty, \approx, \neq, \leq,
+    \geq, \equiv, \propto, \pm, \mp, \times, \cdot, \otimes, \oplus, \perp,
+    \parallel, \angle, \circ, \degree), vectores/derivadas y la nueva categoría
+    interactiva Texto y Unidades (\mathrm{\square}, kN, MPa, m/s², kg).
+  - Se reemplazaron las franjas con scroll horizontal en EquationRibbonBar por
+    menús desplegables compactos (Ecuación, Griegas, Símbolos y Estructuras)
+    que se cierran al seleccionar, pulsar Esc o hacer clic fuera, manteniendo
+    siempre visibles los controles esenciales (A-/12/A+, Tam. KaTeX, color y
+    Listo).
+
+[CORREGIDO] Estabilidad de hitbox y guías de alineación al arrastrar cuadros de
+            texto con el mouse:
+  - Se añadió un respaldo acotado por ID validado por clave estructural local
+    (buildTextTightMeasureKey) en textTightBoundsCache para evitar que el
+    clonado inmutable { ...obj, x, y } en cada pointermove invalide el caché
+    WeakMap mientras CanvasStageLayers omite remedir durante el arrastre.
+  - Con ello el marco de selección, las pruebas de impacto (hit-test), la
+    caja grupal y las guías magnéticas de alineación conservan intactos los
+    límites ajustados (tight bounds) al arrastrar y al soltar, sin expandirse
+    hacia la altura residual de obj.height.
+
 [VERSION]   Actualización de versión a 1.11.11 en package.json, src/version.ts
             e interfaz de usuario.

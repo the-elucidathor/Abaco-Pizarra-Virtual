@@ -260,16 +260,32 @@
 }
 
 /* KaTeX rendering adjustments on canvas */
-/* V1.11.10-11: Fuerza trazado vectorial/geométrico nítido en ecuaciones KaTeX con zoom alto */
+/* V1.11.10-11 + V1.11.11: Trazado vectorial nítido y grosor uniforme sin síntesis tipográfica */
 .katex-canvas-node,
 .katex-canvas-node .katex,
-.katex-canvas-node .katex-html {
+.katex-canvas-node .katex-html,
+.katex-canvas-node .katex *,
+.katex-tile .katex,
+.katex-tile .katex * {
   text-rendering: geometricPrecision;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-synthesis: none;
+  font-optical-sizing: none;
 }
 
-.katex-canvas-node svg {
+.katex-canvas-node .katex,
+.katex-tile .katex {
+  font-weight: 400;
+  font-style: normal;
+  text-decoration: none;
+}
+
+.katex-canvas-node svg,
+.katex-tile svg {
   shape-rendering: geometricPrecision;
+  fill: currentColor;
+  stroke: none;
 }
 
 .eq-zoom-crisp-inner {

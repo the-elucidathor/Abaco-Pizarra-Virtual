@@ -276,7 +276,7 @@ export const EquationEditorModal: React.FC<EquationEditorModalProps> = ({
                     ))}
                   </select>
                 </div>
-                <div className="grid grid-cols-8 gap-0.5 max-h-[38px] overflow-y-auto panel-scroll">
+                <div className="grid grid-cols-8 gap-0.5 max-h-[56px] overflow-y-auto panel-scroll">
                   {currentSymbolGroup.items.map((sym) => (
                     <button
                       key={sym.title}
@@ -285,7 +285,16 @@ export const EquationEditorModal: React.FC<EquationEditorModalProps> = ({
                       onClick={() => insertSnippet(sym.snippet)}
                       className="h-7 flex items-center justify-center text-sm rounded border border-transparent hover:border-current/20 theme-surface hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
                     >
-                      {sym.label}
+                      {sym.previewLatex ? (
+                        <span
+                          className="katex-tile text-xs pointer-events-none"
+                          dangerouslySetInnerHTML={{
+                            __html: renderKatexSafe(sym.previewLatex),
+                          }}
+                        />
+                      ) : (
+                        sym.label
+                      )}
                     </button>
                   ))}
                 </div>
@@ -295,7 +304,7 @@ export const EquationEditorModal: React.FC<EquationEditorModalProps> = ({
 
             {/* Group 3: Estructuras (Visual KaTeX Tiles) */}
             <div className="flex flex-col justify-between flex-1 min-w-0">
-              <div className="flex items-center gap-1 overflow-x-auto panel-scroll pb-0.5">
+              <div className="flex flex-wrap items-center gap-1 pb-0.5">
                 {STRUCTURE_CATEGORIES.map((cat) => {
                   const isOpen = openStructureId === cat.id;
                   return (
@@ -306,7 +315,7 @@ export const EquationEditorModal: React.FC<EquationEditorModalProps> = ({
                         setOpenBuiltins(false);
                         setOpenStructureId(isOpen ? null : cat.id);
                       }}
-                      className={`flex flex-col items-center justify-between px-2 py-1 rounded-md border h-[58px] min-w-[62px] shrink-0 transition-colors ${
+                      className={`flex flex-col items-center justify-between px-2 py-1 rounded-md border h-[52px] min-w-[60px] shrink-0 transition-colors ${
                         isOpen
                           ? 'theme-accent-soft border-current ring-1 ring-current'
                           : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
@@ -314,7 +323,7 @@ export const EquationEditorModal: React.FC<EquationEditorModalProps> = ({
                       title={`Insertar estructura: ${cat.label}`}
                     >
                       <span
-                        className="katex-tile h-7 flex items-center justify-center pointer-events-none"
+                        className="katex-tile h-6 flex items-center justify-center pointer-events-none"
                         dangerouslySetInnerHTML={{
                           __html: renderKatexSafe(cat.iconLatex),
                         }}

@@ -18,6 +18,9 @@ interface TextTightCacheEntry {
 }
 
 const textTightBoundsCache = new WeakMap<TextObject, TextTightCacheEntry>();
+// V1.11.11: Respaldo por ID validado por firma local para conservar tight bounds al clonar { ...obj, x, y } en pointermove
+const textTightBoundsByIdCache = new Map<string, TextTightCacheEntry>();
+const MAX_TIGHT_BOUNDS_BY_ID_ENTRIES = 1200;
 
 export function buildTextTightMeasureKey(
   obj: TextObject,
@@ -49,10 +52,17 @@ export function getCachedTextTightLocalBox(
   katexReady = isKatexLoaded()
 ): TightLocalTextBox | null {
   try {
+    const key = buildTextTightMeasureKey(obj, katexReady);
     const cached = textTightBoundsCache.get(obj);
-    if (!cached) return null;
-    if (cached.key !== buildTextTightMeasureKey(obj, katexReady)) return null;
-    return cached.box;
+    if (cached && cached.key === key) return cached.box;
+    if (obj.id) {
+      const byId = textTightBoundsByIdCache.get(obj.id);
+      if (byId && byId.key === key) {
+        textTightBoundsCache.set(obj, byId);
+        return byId.box;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
@@ -64,10 +74,21 @@ export function setCachedTextTightLocalBox(
   katexReady = isKatexLoaded()
 ): void {
   try {
-    textTightBoundsCache.set(obj, {
+    const entry: TextTightCacheEntry = {
       key: buildTextTightMeasureKey(obj, katexReady),
       box,
-    });
+    };
+    textTightBoundsCache.set(obj, entry);
+    if (obj.id) {
+      textTightBoundsByIdCache.delete(obj.id);
+      textTightBoundsByIdCache.set(obj.id, entry);
+      if (textTightBoundsByIdCache.size > MAX_TIGHT_BOUNDS_BY_ID_ENTRIES) {
+        const oldestKey = textTightBoundsByIdCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          textTightBoundsByIdCache.delete(oldestKey);
+        }
+      }
+    }
   } catch {
     // fallback silencioso
   }

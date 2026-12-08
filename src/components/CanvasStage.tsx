@@ -164,6 +164,71 @@ import { captureBoardHistorySnapshot } from '../utils/historySnapshot';
 import { getCachedTextTightLocalBox } from '../utils/textTightBoundsCache';
 import { type QuickMarkerKind, getQuickMarkerLabel } from '../utils/quickMarkers';
 
+// V1.11.11: Envolvente mundial que respeta los límites ajustados (tight bounds) de textos transparentes para guías y selección grupal
+function getTightAwareObjectWorldBounds(obj: CanvasObject): WorldBoxRect {
+  if (
+    obj.type === 'text' &&
+    (!obj.backgroundColor || obj.backgroundColor === 'transparent')
+  ) {
+    const tight = getCachedTextTightLocalBox(obj);
+    if (tight) {
+      const rot = obj.rotation || 0;
+      if (Math.abs(rot % 360) < 1e-5) {
+        return {
+          x: obj.x + tight.x,
+          y: obj.y + tight.y,
+          width: Math.max(1, tight.width),
+          height: Math.max(1, tight.height),
+        };
+      }
+      const corners = [
+        localToWorld({ x: tight.x, y: tight.y }, obj),
+        localToWorld({ x: tight.x + tight.width, y: tight.y }, obj),
+        localToWorld({ x: tight.x + tight.width, y: tight.y + tight.height }, obj),
+        localToWorld({ x: tight.x, y: tight.y + tight.height }, obj),
+      ];
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const c of corners) {
+        if (c.x < minX) minX = c.x;
+        if (c.y < minY) minY = c.y;
+        if (c.x > maxX) maxX = c.x;
+        if (c.y > maxY) maxY = c.y;
+      }
+      return {
+        x: minX,
+        y: minY,
+        width: Math.max(1, maxX - minX),
+        height: Math.max(1, maxY - minY),
+      };
+    }
+  }
+  return getRotatedObjectWorldBounds(obj);
+}
+
+function getTightAwareObjectsWorldBoundingBox(objects: CanvasObject[]): WorldBoxRect | null {
+  if (objects.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const obj of objects) {
+    const b = getTightAwareObjectWorldBounds(obj);
+    if (b.x < minX) minX = b.x;
+    if (b.y < minY) minY = b.y;
+    if (b.x + b.width > maxX) maxX = b.x + b.width;
+    if (b.y + b.height > maxY) maxY = b.y + b.height;
+  }
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+  };
+}
+
 // Comprueba si un elemento editable (cuadro de texto, nota o celda) tiene contenido realmente desplazable
 function isEditableWithScrollableContent(el: Element): boolean {
   try {
@@ -3582,7 +3647,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         draggedObjs.some((o) => Boolean(o.groupId)));
     if (shouldShowDragGuides) {
       try {
-        const initBox = getObjectsWorldBoundingBox(draggedObjs);
+        const initBox = getTightAwareObjectsWorldBoundingBox(draggedObjs);
         if (initBox) {
           const vp = liveViewportRef.current;
           const sz = stageSizeRef.current;
@@ -3613,7 +3678,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
           for (let i = 0; i < nearby.length && candidates.length < 200; i++) {
             const cObj = nearby[i];
-            const b = getRotatedObjectWorldBounds(cObj);
+            const b = getTightAwareObjectWorldBounds(cObj);
             candidates.push({
               minX: b.x,
               cx: b.x + b.width / 2,
@@ -4998,7 +5063,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   const groupWorldBox = useMemo(() => {
     if (selectedVisibleObjects.length <= 1) return null;
-    return getObjectsWorldBoundingBox(selectedVisibleObjects);
+    return getTightAwareObjectsWorldBoundingBox(selectedVisibleObjects);
   }, [selectedVisibleObjects]);
 
   // V1.11.8-13: Oculta recuadros punteados individuales internos de elementos pertenecientes a grupos cuando se muestra el marco unificado

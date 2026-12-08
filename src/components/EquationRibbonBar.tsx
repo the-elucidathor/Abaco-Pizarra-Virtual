@@ -44,7 +44,13 @@ interface EquationRibbonBarProps {
   onFinish: () => void;
 }
 
+type RibbonMenuKind = 'builtins' | 'greek' | 'symbols' | 'structures' | null;
+
+const NON_GREEK_SYMBOL_GROUPS = SYMBOL_GROUPS.filter((g) => g.id !== 'greek');
+const GREEK_SYMBOL_GROUP = SYMBOL_GROUPS.find((g) => g.id === 'greek') || SYMBOL_GROUPS[0];
+
 // OPT: 2.6 — Memoriza cinta superior de ecuaciones
+// V1.11.11: Navegación por menús desplegables compactos (sin scroll horizontal) y simbología de ingeniería
 export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
   equation,
   placeholderCount,
@@ -67,9 +73,13 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
   onOpenExpandedModal,
   onFinish,
 }) => {
-  const [symbolGroupId, setSymbolGroupId] = useState<string>('basic');
-  const [openStructureId, setOpenStructureId] = useState<string | null>(null);
-  const [openBuiltins, setOpenBuiltins] = useState(false);
+  const [openMenu, setOpenMenu] = useState<RibbonMenuKind>(null);
+  const [symbolGroupId, setSymbolGroupId] = useState<string>(
+    NON_GREEK_SYMBOL_GROUPS[0]?.id || 'basic'
+  );
+  const [structureCategoryId, setStructureCategoryId] = useState<string>(
+    STRUCTURE_CATEGORIES[0]?.id || 'fraction'
+  );
   const katexReady = useKatexReady();
   void katexReady;
   const ribbonRef = useRef<HTMLDivElement>(null);
@@ -77,18 +87,36 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
       if (ribbonRef.current && !ribbonRef.current.contains(e.target as Node)) {
-        setOpenStructureId(null);
-        setOpenBuiltins(false);
+        setOpenMenu(null);
       }
     };
     document.addEventListener('mousedown', onOutside);
     return () => document.removeEventListener('mousedown', onOutside);
   }, []);
 
-  const currentSymbolGroup =
-    SYMBOL_GROUPS.find((g) => g.id === symbolGroupId) || SYMBOL_GROUPS[0];
-  const openStructure =
-    STRUCTURE_CATEGORIES.find((c) => c.id === openStructureId) || null;
+  useEffect(() => {
+    if (!openMenu) return;
+    const onKeyDownCapture = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDownCapture, true);
+    return () => window.removeEventListener('keydown', onKeyDownCapture, true);
+  }, [openMenu]);
+
+  const activeSymbolGroup =
+    NON_GREEK_SYMBOL_GROUPS.find((g) => g.id === symbolGroupId) ||
+    NON_GREEK_SYMBOL_GROUPS[0];
+  const activeStructureCategory =
+    STRUCTURE_CATEGORIES.find((c) => c.id === structureCategoryId) ||
+    STRUCTURE_CATEGORIES[0];
+
+  const toggleMenu = (menu: Exclude<RibbonMenuKind, null>) => {
+    setOpenMenu((prev) => (prev === menu ? null : menu));
+  };
 
   return (
     <div
@@ -97,149 +125,337 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
       onPointerDown={(e) => e.stopPropagation()}
       className="no-print relative z-30 border-b theme-border theme-surface-alt px-3 py-1.5 select-none shadow-xs"
     >
-      <div className="flex flex-wrap xl:flex-nowrap items-center gap-2.5">
-        {/* Group 1: Ecuaciones integradas + Limpiar */}
-        <div className="flex items-center gap-1 pr-2.5 border-r theme-border shrink-0">
-          <div className="relative">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Bloque izquierdo: Ecuaciones integradas, espacios, limpiar y menús desplegables */}
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          {/* Group 1: Ecuaciones integradas + Espacios + Limpiar */}
+          <div className="flex items-center gap-1 pr-2 border-r theme-border shrink-0">
+            <div className="relative">
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => toggleMenu('builtins')}
+                aria-expanded={openMenu === 'builtins'}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-medium h-8 whitespace-nowrap transition-colors ${
+                  openMenu === 'builtins'
+                    ? 'theme-accent-soft border-current ring-1 ring-current'
+                    : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
+                }`}
+                title="Ecuaciones integradas"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Ecuación</span>
+                <ChevronDown className="w-3 h-3 opacity-60" />
+              </button>
+              {openMenu === 'builtins' && (
+                <div className="absolute left-0 top-full mt-1 w-72 theme-surface border rounded-xl shadow-2xl py-1.5 z-50 max-h-80 overflow-y-auto panel-scroll">
+                  <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider opacity-60">
+                    Ecuaciones integradas
+                  </div>
+                  {BUILTIN_EQUATIONS.map((eq) => (
+                    <button
+                      key={eq.name}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        onReplaceLatex(eq.latex);
+                        setOpenMenu(null);
+                      }}
+                      className="w-full text-left px-3 py-2 hover:bg-black/5 dark:hover:bg-white/10 border-b last:border-b-0 theme-border flex flex-col gap-1"
+                    >
+                      <span className="text-[11px] font-medium">{eq.name}</span>
+                      <span
+                        className="katex-tile text-xs overflow-x-auto"
+                        dangerouslySetInnerHTML={{ __html: renderKatexSafe(eq.latex) }}
+                      />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setOpenBuiltins((v) => !v);
-                setOpenStructureId(null);
-              }}
-              className="flex items-center gap-1 px-2 py-1 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 text-[11px] font-medium h-9 whitespace-nowrap"
-              title="Ecuaciones integradas"
+              onClick={() => onInsertSnippet('\\ ')}
+              title="Insertar espacio (barra espaciadora)"
+              className="px-2 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 h-8 flex items-center justify-center text-[11px] font-medium"
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Ecuación</span>
+              ⎵
+            </button>
+
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onInsertSnippet('\\,')}
+              title="Insertar espacio fino (Shift+Espacio)"
+              className="px-2 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 h-8 flex items-center justify-center text-[11px] font-medium"
+            >
+              ␣
+            </button>
+
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onReplaceLatex('\\square')}
+              title="Vaciar ecuación"
+              className="p-1.5 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 h-8 w-8 flex items-center justify-center"
+            >
+              <Eraser className="w-3.5 h-3.5 opacity-80" />
+            </button>
+          </div>
+
+          {/* Group 2: Menú desplegable de Griegas */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => toggleMenu('greek')}
+              aria-expanded={openMenu === 'greek'}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-medium h-8 whitespace-nowrap transition-colors ${
+                openMenu === 'greek'
+                  ? 'theme-accent-soft border-current ring-1 ring-current'
+                  : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
+              }`}
+              title="Letras griegas (Δ, α, β, ε, θ, Σ, Ω...)"
+            >
+              <span
+                className="katex-tile text-xs leading-none pointer-events-none"
+                dangerouslySetInnerHTML={{ __html: renderKatexSafe('\\Delta\\alpha') }}
+              />
+              <span>Griegas</span>
               <ChevronDown className="w-3 h-3 opacity-60" />
             </button>
-            {openBuiltins && (
-              <div className="absolute left-0 top-full mt-1 w-72 theme-surface border rounded-lg shadow-xl py-1.5 z-50 max-h-80 overflow-y-auto panel-scroll">
-                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider opacity-60">
-                  Ecuaciones integradas
-                </div>
-                {BUILTIN_EQUATIONS.map((eq) => (
+
+            {openMenu === 'greek' && (
+              <div className="absolute left-0 top-full mt-1 w-[min(92vw,340px)] theme-surface border rounded-xl shadow-2xl p-2.5 z-50">
+                <div className="flex items-center justify-between mb-2 pb-1.5 border-b theme-border">
+                  <span className="text-xs font-semibold">
+                    Letras griegas (incluye \Delta)
+                  </span>
                   <button
-                    key={eq.name}
                     type="button"
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      onReplaceLatex(eq.latex);
-                      setOpenBuiltins(false);
-                    }}
-                    className="w-full text-left px-3 py-2 hover:bg-black/5 dark:hover:bg-white/10 border-b last:border-b-0 theme-border flex flex-col gap-1"
+                    onClick={() => setOpenMenu(null)}
+                    className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                    aria-label="Cerrar menú de letras griegas"
                   >
-                    <span className="text-[11px] font-medium">{eq.name}</span>
-                    <span
-                      className="katex-tile text-xs overflow-x-auto"
-                      dangerouslySetInnerHTML={{ __html: renderKatexSafe(eq.latex) }}
-                    />
+                    <X className="w-3.5 h-3.5" />
                   </button>
-                ))}
+                </div>
+                <div className="grid grid-cols-7 gap-1 max-h-64 overflow-y-auto panel-scroll">
+                  {GREEK_SYMBOL_GROUP.items.map((sym) => (
+                    <button
+                      key={sym.title}
+                      type="button"
+                      title={sym.title}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        onInsertSnippet(sym.snippet);
+                        setOpenMenu(null);
+                      }}
+                      className="h-9 flex items-center justify-center rounded-md border theme-border hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                    >
+                      {sym.previewLatex ? (
+                        <span
+                          className="katex-tile text-sm pointer-events-none"
+                          dangerouslySetInnerHTML={{
+                            __html: renderKatexSafe(sym.previewLatex),
+                          }}
+                        />
+                      ) : (
+                        <span className="text-sm">{sym.label}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
           </div>
 
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onInsertSnippet('\\ ')}
-            title="Insertar espacio (barra espaciadora)"
-            className="px-2 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 h-9 flex items-center justify-center text-[11px] font-medium"
-          >
-            ⎵
-          </button>
+          {/* Group 3: Menú desplegable de Símbolos de Ingeniería, Conjuntos y Geometría */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => toggleMenu('symbols')}
+              aria-expanded={openMenu === 'symbols'}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-medium h-8 whitespace-nowrap transition-colors ${
+                openMenu === 'symbols'
+                  ? 'theme-accent-soft border-current ring-1 ring-current'
+                  : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
+              }`}
+              title="Símbolos de ingeniería, cálculo, relaciones y geometría"
+            >
+              <span
+                className="katex-tile text-xs leading-none pointer-events-none"
+                dangerouslySetInnerHTML={{ __html: renderKatexSafe('\\pm\\partial') }}
+              />
+              <span>Símbolos</span>
+              <ChevronDown className="w-3 h-3 opacity-60" />
+            </button>
 
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onInsertSnippet('\\,')}
-            title="Insertar espacio fino (Shift+Espacio)"
-            className="px-2 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 h-9 flex items-center justify-center text-[11px] font-medium"
-          >
-            ␣
-          </button>
+            {openMenu === 'symbols' && (
+              <div className="absolute left-0 top-full mt-1 w-[min(92vw,390px)] theme-surface border rounded-xl shadow-2xl p-2.5 z-50">
+                <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b theme-border">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {NON_GREEK_SYMBOL_GROUPS.map((grp) => {
+                      const active = grp.id === activeSymbolGroup.id;
+                      return (
+                        <button
+                          key={grp.id}
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => setSymbolGroupId(grp.id)}
+                          className={`px-2 py-1 rounded-md text-[10px] font-medium border transition-colors ${
+                            active
+                              ? 'theme-accent-soft border-current font-semibold'
+                              : 'theme-border hover:bg-black/5 dark:hover:bg-white/10 opacity-85'
+                          }`}
+                        >
+                          {grp.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setOpenMenu(null)}
+                    className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+                    aria-label="Cerrar menú de símbolos"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-7 gap-1 max-h-64 overflow-y-auto panel-scroll">
+                  {activeSymbolGroup.items.map((sym) => (
+                    <button
+                      key={sym.title}
+                      type="button"
+                      title={sym.title}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        onInsertSnippet(sym.snippet);
+                        setOpenMenu(null);
+                      }}
+                      className="h-9 flex items-center justify-center rounded-md border theme-border hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                    >
+                      {sym.previewLatex ? (
+                        <span
+                          className="katex-tile text-sm pointer-events-none"
+                          dangerouslySetInnerHTML={{
+                            __html: renderKatexSafe(sym.previewLatex),
+                          }}
+                        />
+                      ) : (
+                        <span className="text-sm">{sym.label}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
 
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onReplaceLatex('\\square')}
-            title="Vaciar ecuación"
-            className="p-1.5 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 h-9 flex items-center justify-center"
-          >
-            <Eraser className="w-3.5 h-3.5 opacity-80" />
-          </button>
-        </div>
+          {/* Group 4: Menú desplegable unificado de Estructuras (Fracciones, Vectores, Integrales, Unidades, Matrices) */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => toggleMenu('structures')}
+              aria-expanded={openMenu === 'structures'}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-medium h-8 whitespace-nowrap transition-colors ${
+                openMenu === 'structures'
+                  ? 'theme-accent-soft border-current ring-1 ring-current'
+                  : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
+              }`}
+              title="Estructuras matemáticas y de ingeniería"
+            >
+              <span
+                className="katex-tile text-[11px] leading-none pointer-events-none"
+                dangerouslySetInnerHTML={{ __html: renderKatexSafe('\\frac{\\square}{\\square}') }}
+              />
+              <span>Estructuras</span>
+              <ChevronDown className="w-3 h-3 opacity-60" />
+            </button>
 
-        {/* Group 2: Símbolos rápidos */}
-        <div className="flex items-center gap-1.5 pr-2.5 border-r theme-border shrink-0">
-          <select
-            value={symbolGroupId}
-            onChange={(e) => setSymbolGroupId(e.target.value)}
-            className="text-[11px] rounded border theme-border theme-surface px-1.5 py-1 h-9 max-w-[122px]"
-            title="Categoría de símbolos"
-          >
-            {SYMBOL_GROUPS.map((g) => (
-              <option key={g.id} value={g.id}>
-                {g.label}
-              </option>
-            ))}
-          </select>
-          <div className="flex items-center gap-0.5 max-w-[230px] overflow-x-auto panel-scroll">
-            {currentSymbolGroup.items.slice(0, 12).map((sym) => (
-              <button
-                key={sym.title}
-                type="button"
-                title={sym.title}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => onInsertSnippet(sym.snippet)}
-                className="w-7 h-8 shrink-0 flex items-center justify-center text-sm rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-              >
-                {sym.label}
-              </button>
-            ))}
+            {openMenu === 'structures' && (
+              <div className="absolute left-0 top-full mt-1 w-[min(94vw,660px)] theme-surface border rounded-xl shadow-2xl p-3 z-50">
+                <div className="flex items-center justify-between mb-2 pb-1.5 border-b theme-border">
+                  <span className="text-xs font-semibold">
+                    Estructuras: {activeStructureCategory.label}
+                  </span>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setOpenMenu(null)}
+                    className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                    aria-label="Cerrar menú de estructuras"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Categorías en rejilla envolvente sin scroll horizontal */}
+                <div className="flex flex-wrap items-center gap-1 mb-2.5 pb-2 border-b theme-border">
+                  {STRUCTURE_CATEGORIES.map((cat) => {
+                    const active = cat.id === activeStructureCategory.id;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => setStructureCategoryId(cat.id)}
+                        className={`flex items-center gap-1.5 px-2 py-1 rounded-md border text-[10px] font-medium transition-colors ${
+                          active
+                            ? 'theme-accent-soft border-current ring-1 ring-current font-semibold'
+                            : 'theme-border hover:bg-black/5 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        <span
+                          className="katex-tile text-[10px] leading-none pointer-events-none"
+                          dangerouslySetInnerHTML={{ __html: renderKatexSafe(cat.iconLatex) }}
+                        />
+                        <span>{cat.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Plantillas visuales de la categoría seleccionada */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-64 overflow-y-auto panel-scroll">
+                  {activeStructureCategory.items.map((item) => (
+                    <button
+                      key={item.title}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        onInsertSnippet(item.snippet);
+                        setOpenMenu(null);
+                      }}
+                      className="flex flex-col items-center justify-between gap-1.5 p-2 rounded-lg border theme-border hover:bg-black/5 dark:hover:bg-white/10 transition-colors min-h-[70px]"
+                      title={item.title}
+                    >
+                      <div
+                        className="katex-tile flex-1 flex items-center justify-center text-sm pointer-events-none"
+                        dangerouslySetInnerHTML={{
+                          __html: renderKatexSafe(item.previewLatex, true),
+                        }}
+                      />
+                      <span className="text-[10px] leading-tight text-center opacity-80">
+                        {item.title}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Group 3: Estructuras de cinta visual con vista KaTeX */}
-        <div className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto panel-scroll">
-          {STRUCTURE_CATEGORIES.map((cat) => {
-            const isOpen = openStructureId === cat.id;
-            return (
-              <button
-                key={cat.id}
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  setOpenBuiltins(false);
-                  setOpenStructureId(isOpen ? null : cat.id);
-                }}
-                className={`flex flex-col items-center justify-between px-1.5 py-0.5 rounded border h-11 min-w-[54px] shrink-0 transition-colors ${
-                  isOpen
-                    ? 'theme-accent-soft border-current ring-1 ring-current'
-                    : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
-                }`}
-                title={`Estructuras: ${cat.label}`}
-              >
-                <span
-                  className="katex-tile h-5 flex items-center justify-center pointer-events-none text-[11px]"
-                  dangerouslySetInnerHTML={{
-                    __html: renderKatexSafe(cat.iconLatex),
-                  }}
-                />
-                <span className="text-[9px] leading-tight flex items-center gap-0.5 whitespace-nowrap">
-                  {cat.label}
-                  <ChevronDown className="w-2.5 h-2.5 opacity-60" />
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Group 4: Formato + Siguiente hueco + Listo */}
-        <div className="flex items-center gap-1.5 pl-2 border-l theme-border shrink-0">
+        {/* Bloque derecho: Controles esenciales siempre visibles y accesibles */}
+        <div className="flex flex-wrap items-center gap-1.5 pl-2 border-l theme-border shrink-0">
           {inlineMode && onToggleDisplayMode && (
             <div
               className="inline-flex items-center rounded border theme-border theme-surface overflow-hidden"
@@ -277,7 +493,7 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={onJumpNextPlaceholder}
-              className="flex items-center gap-1 px-2 py-1.5 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 text-[11px] font-medium whitespace-nowrap"
+              className="flex items-center gap-1 px-2 py-1.5 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 text-[11px] font-medium whitespace-nowrap h-8"
               title="Saltar al siguiente hueco □ (Tab)"
             >
               <FastForward className="w-3 h-3" />
@@ -286,7 +502,7 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
           )}
 
           {/* V1.11.9-15: Control numérico unificado de tamaño (5-96 px) */}
-          <div className="hidden sm:flex items-center gap-0.5 border theme-border rounded theme-surface px-1 py-0.5">
+          <div className="flex items-center gap-0.5 border theme-border rounded theme-surface px-1 py-0.5 h-8">
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
@@ -337,7 +553,7 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
                   ? 'Aplicar tamaño relativo KaTeX a la parte seleccionada'
                   : 'Tamaño relativo KaTeX en posición/selección actual'
               }
-              className={`text-[10px] rounded border px-1.5 py-1 h-7 max-w-[96px] theme-surface ${
+              className={`text-[10px] rounded border px-1.5 py-1 h-8 max-w-[96px] theme-surface ${
                 hasSubselection ? 'border-blue-500 text-blue-600 dark:text-blue-300 font-medium' : 'theme-border'
               }`}
             >
@@ -389,7 +605,7 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
             onMouseDown={(e) => e.preventDefault()}
             onClick={onOpenExpandedModal}
             title="Abrir editor ampliado"
-            className="p-1.5 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+            className="p-1.5 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 shrink-0 h-8 w-8 flex items-center justify-center"
           >
             <Maximize2 className="w-3.5 h-3.5" />
           </button>
@@ -398,7 +614,7 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={onFinish}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium theme-accent-btn whitespace-nowrap shrink-0"
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium theme-accent-btn whitespace-nowrap shrink-0 h-8"
             title="Finalizar edición (Esc)"
           >
             <Check className="w-3.5 h-3.5" />
@@ -406,51 +622,6 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
           </button>
         </div>
       </div>
-
-      {/* Dropdown Visual Gallery for Structures */}
-      {openStructure && (
-        <div className="absolute left-3 right-3 top-full mt-1 theme-surface border rounded-xl shadow-2xl p-3 z-50">
-          <div className="flex items-center justify-between mb-2 pb-1.5 border-b theme-border">
-            <span className="text-xs font-semibold">
-              Estructuras de {openStructure.label}
-            </span>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setOpenStructureId(null)}
-              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2 max-h-56 overflow-y-auto panel-scroll">
-            {openStructure.items.map((item) => (
-              <button
-                key={item.title}
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  onInsertSnippet(item.snippet);
-                  setOpenStructureId(null);
-                }}
-                className="flex flex-col items-center justify-between gap-1 p-2 rounded-lg border theme-border hover:bg-black/5 dark:hover:bg-white/10 transition-colors min-h-[70px]"
-                title={item.title}
-              >
-                <div
-                  className="katex-tile flex-1 flex items-center justify-center text-sm pointer-events-none"
-                  dangerouslySetInnerHTML={{
-                    __html: renderKatexSafe(item.previewLatex, true),
-                  }}
-                />
-                <span className="text-[10px] leading-tight text-center opacity-80">
-                  {item.title}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 });
-

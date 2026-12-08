@@ -48,6 +48,7 @@ import {
   normalizeTextAlign,
   paragraphsToPlainText,
   parseSanitizedHtmlToParagraphs,
+  removeRangeFromParagraphs,
   replaceRangeWithMathRun,
   replaceWordPreservingRunStyle,
   resolveRunStyle,
@@ -890,66 +891,389 @@ function readDomSelectionRange(
   }
 }
 
+// V1.11.11: Lee selección con dirección (anchor -> focus) para soportar Shift+Flechas al cruzar chips matemáticos
+function readDomDirectionalSelection(
+  container: HTMLElement | null,
+  fallbackParagraphs: RichTextParagraph[]
+): { start: number; end: number; anchor: number; focus: number } | null {
+  try {
+    if (!container || typeof window === 'undefined' || !window.getSelection) return null;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return null;
+    const range = sel.getRangeAt(0);
+    if (!range) return null;
+    const anchorNode = sel.anchorNode || range.startContainer;
+    const focusNode = sel.focusNode || range.endContainer;
+    if (
+      !isNodeInsideContainer(container, anchorNode) ||
+      !isNodeInsideContainer(container, focusNode)
+    ) {
+      return null;
+    }
+
+    const getOffsetForPoint = (targetNode: Node, targetOffset: number): number => {
+      const children = Array.from(container.childNodes);
+      if (targetNode === container) {
+        let acc = 0;
+        const limit = Math.min(targetOffset, children.length);
+        for (let i = 0; i < limit; i++) {
+          acc += measureDomNodeLength(children[i]) + (i < limit - 1 ? 1 : 0);
+        }
+        if (limit > 0 && limit < children.length) acc += 1;
+        return acc;
+      }
+
+      let total = 0;
+      const pBlocks = Array.from(
+        container.querySelectorAll(':scope > [data-rt-p], :scope > div, :scope > p')
+      );
+      const activeBlocks = pBlocks.length > 0 ? pBlocks : [container];
+
+      for (let i = 0; i < activeBlocks.length; i++) {
+        const blk = activeBlocks[i];
+        if (i > 0) total += 1;
+        if (blk === targetNode || blk.contains(targetNode)) {
+          return total + measureOffsetBeforePoint(blk, targetNode, targetOffset).count;
+        }
+        total += measureDomNodeLength(blk);
+      }
+
+      const fallbackLen = paragraphsToPlainText(fallbackParagraphs).length;
+      return Math.min(total, fallbackLen);
+    };
+
+    const anchor = getOffsetForPoint(anchorNode!, sel.anchorOffset);
+    const focus = getOffsetForPoint(focusNode!, sel.focusOffset);
+    return {
+      start: Math.min(anchor, focus),
+      end: Math.max(anchor, focus),
+      anchor,
+      focus,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// V1.11.11: Resuelve el estilo de texto (preservando color original del cuadro/párrafo) alrededor de ecuaciones inline
+function getTextStyleForMathBoundary(
+  paragraphs: RichTextParagraph[],
+  flatOffset: number,
+  defaults: ResolvedTextRunStyle,
+  fallbackStyle?: ResolvedTextRunStyle
+): ResolvedTextRunStyle {
+  const pos = flatOffsetToParagraphPos(paragraphs, flatOffset);
+  const p = paragraphs[pos.paragraphIndex];
+  const fallback = resolveRunStyle(fallbackStyle ?? defaults, defaults);
+  if (!p || !Array.isArray(p.runs) || p.runs.length === 0) return fallback;
+
+  let acc = 0;
+  let nearestBefore: TextRun | null = null;
+  let nearestAfter: TextRun | null = null;
+  for (const r of p.runs) {
+    const rStart = acc;
+    const rEnd = acc + r.text.length;
+    acc = rEnd;
+    if (!isMathRun(r)) {
+      if (pos.localOffset >= rStart && pos.localOffset <= rEnd && r.text.length > 0) {
+        return resolveRunStyle(r, defaults);
+      }
+      if (rEnd <= pos.localOffset) {
+        nearestBefore = r;
+      } else if (!nearestAfter && rStart >= pos.localOffset) {
+        nearestAfter = r;
+      }
+    }
+  }
+  if (nearestBefore) return resolveRunStyle(nearestBefore, defaults);
+  if (nearestAfter) return resolveRunStyle(nearestAfter, defaults);
+
+  // Si el párrafo solo contiene ecuaciones, buscar tramo de texto en párrafos cercanos
+  for (let i = pos.paragraphIndex - 1; i >= 0; i--) {
+    const nonMath = (paragraphs[i]?.runs || []).find((r) => !isMathRun(r));
+    if (nonMath) return resolveRunStyle(nonMath, defaults);
+  }
+  for (let i = pos.paragraphIndex + 1; i < paragraphs.length; i++) {
+    const nonMath = (paragraphs[i]?.runs || []).find((r) => !isMathRun(r));
+    if (nonMath) return resolveRunStyle(nonMath, defaults);
+  }
+  return fallback;
+}
+
+// V1.11.11: Detecta si el cursor está inmediatamente antes o después de un run matemático atómico
+function getMathBoundaryInfo(
+  paragraphs: RichTextParagraph[],
+  flatOffset: number
+): {
+  beforeIsMath: boolean;
+  afterIsMath: boolean;
+  paragraphIndex: number;
+  localOffset: number;
+  paragraphLength: number;
+} {
+  const pos = flatOffsetToParagraphPos(paragraphs, flatOffset);
+  const p = paragraphs[pos.paragraphIndex];
+  if (!p || !Array.isArray(p.runs)) {
+    return {
+      beforeIsMath: false,
+      afterIsMath: false,
+      paragraphIndex: pos.paragraphIndex,
+      localOffset: pos.localOffset,
+      paragraphLength: 0,
+    };
+  }
+  let acc = 0;
+  let beforeIsMath = false;
+  let afterIsMath = false;
+  for (const r of p.runs) {
+    const len = r.text.length;
+    if (isMathRun(r)) {
+      if (pos.localOffset === acc + 1) beforeIsMath = true;
+      if (pos.localOffset === acc) afterIsMath = true;
+    }
+    acc += len;
+  }
+  return {
+    beforeIsMath,
+    afterIsMath,
+    paragraphIndex: pos.paragraphIndex,
+    localOffset: pos.localOffset,
+    paragraphLength: acc,
+  };
+}
+
+// V1.11.11: Elimina anclas vacías previas o promueve anclas que ya recibieron caracteres reales
+function cleanupCaretAnchors(container: HTMLElement): void {
+  const anchors = Array.from(container.querySelectorAll<HTMLElement>('[data-rt-caret-anchor="1"]'));
+  for (const anchor of anchors) {
+    const raw = anchor.textContent || '';
+    const clean = raw.replace(/\u200B/g, '');
+    if (clean.length === 0) {
+      anchor.remove();
+    } else {
+      anchor.removeAttribute('data-rt-caret-anchor');
+      if (raw.includes('\u200B')) {
+        const walker = document.createTreeWalker(anchor, NodeFilter.SHOW_TEXT);
+        let t = walker.nextNode() as Text | null;
+        while (t) {
+          if ((t.textContent || '').includes('\u200B')) {
+            t.textContent = (t.textContent || '').replace(/\u200B/g, '');
+          }
+          t = walker.nextNode() as Text | null;
+        }
+      }
+    }
+  }
+}
+
+// V1.11.11: Crea un span editable ancla con el estilo/color exacto del texto para evitar nodos desnudos junto a .rt-math-chip
+function createStyledCaretAnchorSpan(
+  style: ResolvedTextRunStyle,
+  resolveColor?: (c: string) => string
+): HTMLSpanElement {
+  const mapColor = (c: string) => (resolveColor ? resolveColor(c) : c);
+  const span = document.createElement('span');
+  span.setAttribute('data-rt-r', 'anchor');
+  span.setAttribute('data-rt-caret-anchor', '1');
+  span.setAttribute('data-bold', style.bold ? '1' : '0');
+  span.setAttribute('data-italic', style.italic ? '1' : '0');
+  span.setAttribute('data-underline', style.underline ? '1' : '0');
+  span.setAttribute('data-font-size', String(style.fontSize));
+  span.setAttribute('data-color', style.color);
+  span.setAttribute('data-font-family', style.fontFamily);
+
+  span.style.fontFamily = getTextFontCss(style.fontFamily);
+  span.style.fontSize = `${style.fontSize}px`;
+  span.style.fontWeight = style.bold ? '700' : '400';
+  span.style.fontStyle = style.italic ? 'italic' : 'normal';
+  span.style.textDecoration = style.underline ? 'underline' : 'none';
+  span.style.color = mapColor(style.color);
+  span.appendChild(document.createTextNode('\u200B'));
+  return span;
+}
+
 // Restaura la selección del navegador a partir de offsets lineales [start, end] de forma segura
 function writeDomSelectionRange(
   container: HTMLElement | null,
   paragraphs: RichTextParagraph[],
   start: number,
-  end: number
+  end: number,
+  anchorStyle?: ResolvedTextRunStyle,
+  resolveColor?: (c: string) => string,
+  directional?: { anchor: number; focus: number }
 ): void {
   try {
     if (!container || typeof window === 'undefined' || !window.getSelection) return;
     const sel = window.getSelection();
     if (!sel) return;
 
-    const findPoint = (flatOffset: number): { node: Node; offset: number } | null => {
+    // V1.11.11: Limpia anclas de cursor anteriores para no acumular \u200B huérfanos
+    cleanupCaretAnchors(container);
+
+    const findEdgeTextNode = (node: Node | null, atEnd: boolean): Text | null => {
+      if (!node) return null;
+      if (node.nodeType === 3) return node as Text;
+      if (node.nodeType !== 1) return null;
+      const el = node as HTMLElement;
+      if (el.getAttribute('data-rt-math') === '1' || el.getAttribute('data-rt-br') === '1') {
+        return null;
+      }
+      const list: Text[] = [];
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let cur = walker.nextNode() as Text | null;
+      while (cur) {
+        if (!cur.parentElement?.closest('[data-rt-math="1"]')) {
+          list.push(cur);
+        }
+        cur = walker.nextNode() as Text | null;
+      }
+      if (list.length === 0) return null;
+      return atEnd ? list[list.length - 1] : list[0];
+    };
+
+    const findTextPointInside = (
+      node: Node,
+      targetCleanOffset: number
+    ): { node: Node; offset: number } | null => {
+      if (node.nodeType === 3) {
+        const raw = node.textContent || '';
+        let cleanCount = 0;
+        let rawOffset = 0;
+        while (rawOffset < raw.length && cleanCount < targetCleanOffset) {
+          if (raw[rawOffset] !== '\u200B') cleanCount++;
+          rawOffset++;
+        }
+        return { node, offset: rawOffset };
+      }
+      if (node.nodeType !== 1) return null;
+      const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+      let cur = walker.nextNode() as Text | null;
+      let remaining = targetCleanOffset;
+      let lastText: Text | null = null;
+      while (cur) {
+        if (!cur.parentElement?.closest('[data-rt-math="1"]')) {
+          lastText = cur;
+          const cleanLen = (cur.textContent || '').replace(/\u200B/g, '').length;
+          if (remaining <= cleanLen) {
+            return findTextPointInside(cur, remaining);
+          }
+          remaining -= cleanLen;
+        }
+        cur = walker.nextNode() as Text | null;
+      }
+      if (lastText) {
+        return { node: lastText, offset: (lastText.textContent || '').length };
+      }
+      return null;
+    };
+
+    const isCollapsed = start === end && !directional;
+
+    const findPoint = (
+      flatOffset: number,
+      allowCreateAnchor: boolean
+    ): { node: Node; offset: number } | null => {
       const pos = flatOffsetToParagraphPos(paragraphs, flatOffset);
-      const pEl = container.querySelector(`[data-rt-p="${pos.paragraphIndex}"]`);
+      const pEl = container.querySelector(`[data-rt-p="${pos.paragraphIndex}"]`) as HTMLElement | null;
       if (!pEl) return null;
 
-      const spans = Array.from(pEl.querySelectorAll(':scope > [data-rt-r]')) as HTMLElement[];
-      if (spans.length === 0) return { node: pEl, offset: 0 };
+      const childNodes = Array.from(pEl.childNodes);
+      if (childNodes.length === 0) return { node: pEl, offset: 0 };
 
       let acc = 0;
-      for (let sIdx = 0; sIdx < spans.length; sIdx++) {
-        const sp = spans[sIdx];
-        if (sp.getAttribute('data-rt-math') === '1') {
+      for (let cIdx = 0; cIdx < childNodes.length; cIdx++) {
+        const child = childNodes[cIdx];
+        const isMathEl =
+          child.nodeType === 1 && (child as HTMLElement).getAttribute('data-rt-math') === '1';
+
+        if (isMathEl) {
           if (pos.localOffset <= acc) {
-            return { node: pEl, offset: sIdx };
+            const prev = cIdx > 0 ? childNodes[cIdx - 1] : null;
+            if (
+              prev &&
+              !(prev.nodeType === 1 && (prev as HTMLElement).getAttribute('data-rt-math') === '1')
+            ) {
+              const prevTxt = findEdgeTextNode(prev, true);
+              if (prevTxt) {
+                return { node: prevTxt, offset: (prevTxt.textContent || '').length };
+              }
+            }
+            if (allowCreateAnchor && anchorStyle) {
+              const anchorSpan = createStyledCaretAnchorSpan(anchorStyle, resolveColor);
+              pEl.insertBefore(anchorSpan, child);
+              return { node: anchorSpan.firstChild!, offset: 1 };
+            }
+            return { node: pEl, offset: cIdx };
           }
           if (pos.localOffset === acc + 1) {
-            return { node: pEl, offset: sIdx + 1 };
+            const next = cIdx + 1 < childNodes.length ? childNodes[cIdx + 1] : null;
+            if (
+              next &&
+              !(next.nodeType === 1 && (next as HTMLElement).getAttribute('data-rt-math') === '1')
+            ) {
+              const nextTxt = findEdgeTextNode(next, false);
+              if (nextTxt) {
+                return { node: nextTxt, offset: 0 };
+              }
+            }
+            if (allowCreateAnchor && anchorStyle) {
+              const anchorSpan = createStyledCaretAnchorSpan(anchorStyle, resolveColor);
+              pEl.insertBefore(anchorSpan, child.nextSibling);
+              return { node: anchorSpan.firstChild!, offset: 1 };
+            }
+            return { node: pEl, offset: cIdx + 1 };
           }
           acc += 1;
           continue;
         }
-        const firstChild = sp.firstChild;
-        if (firstChild && firstChild.nodeType === 3) {
-          const len = (firstChild.textContent || '').length;
-          if (pos.localOffset <= acc + len) {
-            return { node: firstChild, offset: Math.max(0, pos.localOffset - acc) };
+
+        const cleanLen = measureDomNodeLength(child);
+        if (cleanLen > 0 && pos.localOffset <= acc + cleanLen) {
+          const pt = findTextPointInside(child, Math.max(0, pos.localOffset - acc));
+          if (pt) return pt;
+        } else if (cleanLen === 0 && pos.localOffset <= acc) {
+          if (child.nodeType === 1) {
+            const txt = findEdgeTextNode(child, false);
+            if (txt) return { node: txt, offset: (txt.textContent || '').length };
+            return { node: child, offset: 0 };
           }
-          acc += len;
-        } else if (pos.localOffset <= acc) {
-          return { node: sp, offset: 0 };
+          return { node: child, offset: 0 };
         }
+        acc += cleanLen;
       }
 
-      const lastSpan = spans[spans.length - 1];
-      if (lastSpan?.getAttribute('data-rt-math') === '1') {
-        return { node: pEl, offset: spans.length };
+      const lastChild = pEl.lastChild;
+      if (
+        lastChild &&
+        lastChild.nodeType === 1 &&
+        (lastChild as HTMLElement).getAttribute('data-rt-math') === '1'
+      ) {
+        if (allowCreateAnchor && anchorStyle) {
+          const anchorSpan = createStyledCaretAnchorSpan(anchorStyle, resolveColor);
+          pEl.appendChild(anchorSpan);
+          return { node: anchorSpan.firstChild!, offset: 1 };
+        }
+        return { node: pEl, offset: pEl.childNodes.length };
       }
-      if (lastSpan?.firstChild && lastSpan.firstChild.nodeType === 3) {
-        return {
-          node: lastSpan.firstChild,
-          offset: (lastSpan.firstChild.textContent || '').length,
-        };
+      const lastTxt = findEdgeTextNode(lastChild, true);
+      if (lastTxt) {
+        return { node: lastTxt, offset: (lastTxt.textContent || '').length };
       }
-      return lastSpan ? { node: lastSpan, offset: 0 } : null;
+      return lastChild && lastChild.nodeType === 1
+        ? { node: lastChild, offset: 0 }
+        : { node: pEl, offset: 0 };
     };
 
-    const sPt = findPoint(Math.min(start, end));
-    const ePt = findPoint(Math.max(start, end));
+    if (directional && typeof sel.setBaseAndExtent === 'function') {
+      const aPt = findPoint(directional.anchor, false);
+      const fPt = findPoint(directional.focus, false);
+      if (!aPt || !fPt) return;
+      sel.setBaseAndExtent(aPt.node, aPt.offset, fPt.node, fPt.offset);
+      return;
+    }
+
+    const sPt = findPoint(Math.min(start, end), isCollapsed);
+    const ePt = isCollapsed ? sPt : findPoint(Math.max(start, end), false);
     if (!sPt || !ePt) return;
 
     const range = document.createRange();
@@ -1025,12 +1349,18 @@ function syncEditableDom(
     const isEmptyLine =
       runs.length === 1 && runs[0].text.length === 0 && !isMathRun(runs[0]);
     const firstStyle = resolveRunStyle(runs[0], defaults);
+    const firstTextRun = runs.find((r) => !isMathRun(r));
+    const paraTextColor = firstTextRun
+      ? resolveRunStyle(firstTextRun, defaults).color
+      : defaults.color;
 
     pDiv.style.margin = '0';
     pDiv.style.padding = '0';
     pDiv.style.textAlign = visualAlign;
     pDiv.style.textAlignLast = visualAlign === 'justify' ? 'left' : '';
     pDiv.style.minHeight = '1.35em';
+    // V1.11.11: Color explícito en cada bloque de párrafo para nunca heredar --ui-text blanco en tema oscuro
+    pDiv.style.color = mapColor(paraTextColor);
 
     // V1.11.11: Prefijo de lista estilizado con CSS vars para no alterar el strut tipográfico base del párrafo
     if (listStyle === 'bullet') {
@@ -1071,6 +1401,10 @@ function syncEditableDom(
       span.style.color = mapColor(st.color);
 
       if (isMathRun(run) && run.math) {
+        // V1.11.11: Evita síntesis tipográfica (faux-bold/italic) sobre KaTeX conservando data-* para el texto adyacente
+        span.style.fontWeight = '400';
+        span.style.fontStyle = 'normal';
+        span.style.textDecoration = 'none';
         const isBlockMath = Boolean(run.math.displayMode);
         const isActiveInline = Boolean(
           activeInlineMath && flatOffset === activeInlineMath.selectionRange.start
@@ -1620,7 +1954,20 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         const el = editableRef.current;
         if (!el) return;
         el.focus({ preventScroll: true });
-        writeDomSelectionRange(el, paragraphsRef.current, initSel.start, initSel.end);
+        const initStyle = getTextStyleForMathBoundary(
+          paragraphsRef.current,
+          initSel.start,
+          defaultsRef.current,
+          lastKnownActiveStyleRef.current
+        );
+        writeDomSelectionRange(
+          el,
+          paragraphsRef.current,
+          initSel.start,
+          initSel.end,
+          initStyle,
+          resolveColorRef.current
+        );
         el.scrollLeft = 0;
         el.scrollTop = 0;
         refreshSummary();
@@ -1666,7 +2013,20 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             el.focus({ preventScroll: true });
           }
           if (document.activeElement === el || restoreFocusAfterSyncRef.current) {
-            writeDomSelectionRange(el, normalizedParagraphs, clampedStart, clampedEnd);
+            const anchorStyle = getTextStyleForMathBoundary(
+              normalizedParagraphs,
+              clampedStart,
+              defaultsRef.current,
+              lastKnownActiveStyleRef.current
+            );
+            writeDomSelectionRange(
+              el,
+              normalizedParagraphs,
+              clampedStart,
+              clampedEnd,
+              anchorStyle,
+              resolveColorRef.current
+            );
             el.scrollLeft = 0;
             el.scrollTop = 0;
           }
@@ -1678,17 +2038,58 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             end: Math.min(lastSelectionRef.current.end, maxLen),
           };
           if (document.activeElement === el) {
+            const anchorStyle = getTextStyleForMathBoundary(
+              normalizedParagraphs,
+              lastSelectionRef.current.start,
+              defaultsRef.current,
+              lastKnownActiveStyleRef.current
+            );
             writeDomSelectionRange(
               el,
               normalizedParagraphs,
               lastSelectionRef.current.start,
-              lastSelectionRef.current.end
+              lastSelectionRef.current.end,
+              anchorStyle,
+              resolveColorRef.current
             );
             el.scrollLeft = 0;
             el.scrollTop = 0;
           }
         }
         scheduleSpellcheck(80);
+      } else if (pendingExternalSyncRef.current && !activeInlineMathRef.current) {
+        // V1.11.11: Si el modelo no cambió de firma al cerrar/confirmar ecuación, igualmente restaurar foco y ancla
+        pendingExternalSyncRef.current = false;
+        const targetSel = desiredSelectionRef.current;
+        if (targetSel) {
+          const maxLen = plainText.length;
+          const clampedStart = Math.max(0, Math.min(maxLen, targetSel.start));
+          const clampedEnd = Math.max(0, Math.min(maxLen, targetSel.end));
+          lastSelectionRef.current = { start: clampedStart, end: clampedEnd };
+          if (restoreFocusAfterSyncRef.current) {
+            el.focus({ preventScroll: true });
+          }
+          if (document.activeElement === el || restoreFocusAfterSyncRef.current) {
+            const anchorStyle = getTextStyleForMathBoundary(
+              normalizedParagraphs,
+              clampedStart,
+              defaultsRef.current,
+              lastKnownActiveStyleRef.current
+            );
+            writeDomSelectionRange(
+              el,
+              normalizedParagraphs,
+              clampedStart,
+              clampedEnd,
+              anchorStyle,
+              resolveColorRef.current
+            );
+            el.scrollLeft = 0;
+            el.scrollTop = 0;
+          }
+          desiredSelectionRef.current = null;
+          restoreFocusAfterSyncRef.current = false;
+        }
       }
 
       refreshSummary(normalizedParagraphs);
@@ -1870,7 +2271,12 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           const base =
             paragraphsToPlainText(latestParagraphs).length === 0
               ? lastKnownActiveStyleRef.current
-              : getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
+              : getTextStyleForMathBoundary(
+                  latestParagraphs,
+                  sel.start,
+                  defaultsRef.current,
+                  lastKnownActiveStyleRef.current
+                );
           const mergedPending = {
             ...base,
             ...(pendingStyleRef.current || {}),
@@ -1886,7 +2292,14 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             const el = editableRef.current;
             if (el) {
               el.focus({ preventScroll: true });
-              writeDomSelectionRange(el, latestParagraphs, sel.start, sel.end);
+              writeDomSelectionRange(
+                el,
+                latestParagraphs,
+                sel.start,
+                sel.end,
+                lastKnownActiveStyleRef.current,
+                resolveColorRef.current
+              );
             }
           }
           return;
@@ -1925,7 +2338,12 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           const base =
             paragraphsToPlainText(latestParagraphs).length === 0
               ? lastKnownActiveStyleRef.current
-              : getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
+              : getTextStyleForMathBoundary(
+                  latestParagraphs,
+                  sel.start,
+                  defaultsRef.current,
+                  lastKnownActiveStyleRef.current
+                );
           const curSize = pendingStyleRef.current?.fontSize ?? base.fontSize;
           const nextSize = stepFontSizeValue(curSize, delta);
           pendingStyleRef.current = {
@@ -1942,7 +2360,14 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             const el = editableRef.current;
             if (el) {
               el.focus({ preventScroll: true });
-              writeDomSelectionRange(el, latestParagraphs, sel.start, sel.end);
+              writeDomSelectionRange(
+                el,
+                latestParagraphs,
+                sel.start,
+                sel.end,
+                lastKnownActiveStyleRef.current,
+                resolveColorRef.current
+              );
             }
           }
           return;
@@ -2050,8 +2475,34 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
         restoreFocusAfterSyncRef.current = restoreFocus;
         onChangeParagraphsRef.current(next, false);
+        if (restoreFocus) {
+          const postStyle = getTextStyleForMathBoundary(
+            next,
+            caretOffset,
+            defaultsRef.current,
+            lastKnownActiveStyleRef.current
+          );
+          lastKnownActiveStyleRef.current = postStyle;
+          requestAnimationFrame(() => {
+            if (activeInlineMathRef.current) return;
+            const el = editableRef.current;
+            if (!el) return;
+            el.focus({ preventScroll: true });
+            writeDomSelectionRange(
+              el,
+              paragraphsRef.current,
+              caretOffset,
+              caretOffset,
+              postStyle,
+              resolveColorRef.current
+            );
+            el.scrollLeft = 0;
+            el.scrollTop = 0;
+            refreshSummary(paragraphsRef.current);
+          });
+        }
       },
-      [captureCurrentSelection, flushDomInput, pushInternalCheckpoint]
+      [captureCurrentSelection, flushDomInput, pushInternalCheckpoint, refreshSummary]
     );
 
     const applyInlineEquationUpdate = useCallback(
@@ -2105,20 +2556,50 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         const cur = activeInlineMathRef.current;
         if (!cur) return;
         const endPos = cur.selectionRange.end;
+        const targetParagraphs = paragraphsRef.current;
+        const textStyle = getTextStyleForMathBoundary(
+          targetParagraphs,
+          endPos,
+          defaultsRef.current,
+          lastKnownActiveStyleRef.current
+        );
+
         activeInlineMathRef.current = null;
         setActiveInlineMath(null);
         onActiveInlineEquationChangeRef.current?.(null);
         internalHistoryRef.current.breakBurst();
-        onChangeParagraphsRef.current(paragraphsRef.current, false);
+        pendingStyleRef.current = null;
+        lastKnownActiveStyleRef.current = textStyle;
+
         if (restoreTextCaret) {
+          // V1.11.11: Devolver foco explícito a editableRef y anclar el cursor en un nodo de texto estilizado fuera de .rt-math-chip
           lastSelectionRef.current = { start: endPos, end: endPos };
-          requestAnimationFrame(() => {
+          desiredSelectionRef.current = { start: endPos, end: endPos };
+          restoreFocusAfterSyncRef.current = true;
+          pendingExternalSyncRef.current = true;
+        }
+        onChangeParagraphsRef.current(targetParagraphs, false);
+
+        if (restoreTextCaret) {
+          const restoreFocusAndCaret = () => {
+            if (activeInlineMathRef.current) return;
             const el = editableRef.current;
             if (!el) return;
             el.focus({ preventScroll: true });
-            writeDomSelectionRange(el, paragraphsRef.current, endPos, endPos);
-            refreshSummary();
-          });
+            writeDomSelectionRange(
+              el,
+              paragraphsRef.current,
+              endPos,
+              endPos,
+              textStyle,
+              resolveColorRef.current
+            );
+            el.scrollLeft = 0;
+            el.scrollTop = 0;
+            refreshSummary(paragraphsRef.current);
+          };
+          restoreFocusAndCaret();
+          requestAnimationFrame(restoreFocusAndCaret);
         }
       },
       [refreshSummary]
@@ -2294,11 +2775,19 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           const el = editableRef.current;
           if (!el) return;
           el.focus({ preventScroll: true });
+          const focusStyle = getTextStyleForMathBoundary(
+            paragraphsRef.current,
+            lastSelectionRef.current.start,
+            defaultsRef.current,
+            lastKnownActiveStyleRef.current
+          );
           writeDomSelectionRange(
             el,
             paragraphsRef.current,
             lastSelectionRef.current.start,
-            lastSelectionRef.current.end
+            lastSelectionRef.current.end,
+            focusStyle,
+            resolveColorRef.current
           );
         },
         undo: performInternalUndo,
@@ -2351,22 +2840,41 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         ? 'delete'
         : 'type';
 
-      if (pendingStyleRef.current) {
-        if (
-          (inputType === 'insertText' || inputType === 'insertReplacementText') &&
-          typeof native.data === 'string' &&
-          native.data.length > 0
-        ) {
+      if (
+        (inputType === 'insertText' || inputType === 'insertReplacementText') &&
+        typeof native.data === 'string' &&
+        native.data.length > 0
+      ) {
+        const winSel = window.getSelection?.();
+        const anchorNode = winSel?.anchorNode ?? null;
+        const anchorEl = anchorNode
+          ? anchorNode.nodeType === 1
+            ? (anchorNode as HTMLElement)
+            : anchorNode.parentElement
+          : null;
+        const insideStyledSpan = Boolean(
+          anchorEl?.closest?.('[data-rt-r]') && !anchorEl?.closest?.('[data-rt-math="1"]')
+        );
+
+        // V1.11.11: Si hay estilo pendiente O el cursor cayó fuera de un span estilizado (p. ej. tras un chip matemático),
+        // insertar el texto con el color y tipografía originales del cuadro para evitar texto blanco sin estilo
+        if (pendingStyleRef.current || !insideStyledSpan) {
           e.preventDefault();
           const latestParagraphs = flushDomInput(false);
           const sel = captureCurrentSelection(latestParagraphs);
           pushInternalCheckpoint('type', latestParagraphs, sel);
-          const caretBase = getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
+          const caretBase = getTextStyleForMathBoundary(
+            latestParagraphs,
+            sel.start,
+            defaultsRef.current,
+            lastKnownActiveStyleRef.current
+          );
           const activeStyle = resolveRunStyle(
             { ...caretBase, ...(pendingStyleRef.current || {}) },
             defaultsRef.current
           );
           pendingStyleRef.current = null;
+          lastKnownActiveStyleRef.current = activeStyle;
 
           const { paragraphs: next, caretOffset } = insertTextAtRange(
             latestParagraphs,
@@ -2464,6 +2972,116 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         internalHistoryRef.current.breakBurst();
       }
 
+      // V1.11.11: Navegación con ArrowLeft/ArrowRight y Backspace/Delete sin atascos en fronteras contentEditable="false"
+      if (
+        !ctrl &&
+        !e.altKey &&
+        editableRef.current &&
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+      ) {
+        const el = editableRef.current;
+        const latestParagraphs = dirtyFromInputRef.current
+          ? flushDomInput(false)
+          : paragraphsRef.current;
+        const dirSel =
+          readDomDirectionalSelection(el, latestParagraphs) ?? {
+            ...captureCurrentSelection(latestParagraphs),
+            anchor: lastSelectionRef.current.start,
+            focus: lastSelectionRef.current.end,
+          };
+
+        if (!e.shiftKey && dirSel.start === dirSel.end) {
+          const boundary = getMathBoundaryInfo(latestParagraphs, dirSel.start);
+          if (e.key === 'ArrowLeft' && boundary.beforeIsMath) {
+            e.preventDefault();
+            const nextOffset = Math.max(0, dirSel.start - 1);
+            const anchorStyle = getTextStyleForMathBoundary(
+              latestParagraphs,
+              nextOffset,
+              defaultsRef.current,
+              lastKnownActiveStyleRef.current
+            );
+            lastSelectionRef.current = { start: nextOffset, end: nextOffset };
+            pendingStyleRef.current = null;
+            writeDomSelectionRange(
+              el,
+              latestParagraphs,
+              nextOffset,
+              nextOffset,
+              anchorStyle,
+              resolveColorRef.current
+            );
+            refreshSummary(latestParagraphs);
+            return;
+          }
+          if (e.key === 'ArrowRight' && boundary.afterIsMath) {
+            e.preventDefault();
+            const nextOffset = dirSel.start + 1;
+            const anchorStyle = getTextStyleForMathBoundary(
+              latestParagraphs,
+              nextOffset,
+              defaultsRef.current,
+              lastKnownActiveStyleRef.current
+            );
+            lastSelectionRef.current = { start: nextOffset, end: nextOffset };
+            pendingStyleRef.current = null;
+            writeDomSelectionRange(
+              el,
+              latestParagraphs,
+              nextOffset,
+              nextOffset,
+              anchorStyle,
+              resolveColorRef.current
+            );
+            refreshSummary(latestParagraphs);
+            return;
+          }
+        } else if (e.shiftKey) {
+          const focusBoundary = getMathBoundaryInfo(latestParagraphs, dirSel.focus);
+          if (e.key === 'ArrowLeft' && focusBoundary.beforeIsMath) {
+            e.preventDefault();
+            const nextFocus = Math.max(0, dirSel.focus - 1);
+            const nextSel = {
+              start: Math.min(dirSel.anchor, nextFocus),
+              end: Math.max(dirSel.anchor, nextFocus),
+            };
+            lastSelectionRef.current = nextSel;
+            writeDomSelectionRange(
+              el,
+              latestParagraphs,
+              nextSel.start,
+              nextSel.end,
+              undefined,
+              resolveColorRef.current,
+              { anchor: dirSel.anchor, focus: nextFocus }
+            );
+            refreshSummary(latestParagraphs);
+            return;
+          }
+          if (e.key === 'ArrowRight' && focusBoundary.afterIsMath) {
+            e.preventDefault();
+            const totalLen = paragraphsToPlainText(latestParagraphs).length;
+            const nextFocus = Math.min(totalLen, dirSel.focus + 1);
+            const nextSel = {
+              start: Math.min(dirSel.anchor, nextFocus),
+              end: Math.max(dirSel.anchor, nextFocus),
+            };
+            lastSelectionRef.current = nextSel;
+            writeDomSelectionRange(
+              el,
+              latestParagraphs,
+              nextSel.start,
+              nextSel.end,
+              undefined,
+              resolveColorRef.current,
+              { anchor: dirSel.anchor, focus: nextFocus }
+            );
+            refreshSummary(latestParagraphs);
+            return;
+          }
+        }
+      }
+
       if (e.key === 'Escape') {
         e.preventDefault();
         if (spellMenu) {
@@ -2498,6 +3116,41 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           };
           lastKnownActiveStyleRef.current = preserved;
           pendingStyleRef.current = { ...preserved };
+        } else if (!e.shiftKey && !ctrl && !e.altKey && curSel && curSel.start === curSel.end) {
+          // V1.11.11: Si el cursor está adyacente a un chip matemático (p. ej. sobre el ancla \u200B), borrar el chip atómico directamente
+          const latestParagraphs = dirtyFromInputRef.current
+            ? flushDomInput(false)
+            : paragraphsRef.current;
+          const boundary = getMathBoundaryInfo(latestParagraphs, curSel.start);
+          const removeRange: TextSelectionRange | null =
+            e.key === 'Backspace' && boundary.beforeIsMath
+              ? { start: curSel.start - 1, end: curSel.start }
+              : e.key === 'Delete' && boundary.afterIsMath
+              ? { start: curSel.start, end: curSel.start + 1 }
+              : null;
+          if (removeRange) {
+            e.preventDefault();
+            pushInternalCheckpoint('delete', latestParagraphs, curSel);
+            const { paragraphs: next, caretOffset } = removeRangeFromParagraphs(
+              latestParagraphs,
+              removeRange,
+              defaultsRef.current
+            );
+            const postStyle = getTextStyleForMathBoundary(
+              next,
+              caretOffset,
+              defaultsRef.current,
+              lastKnownActiveStyleRef.current
+            );
+            lastKnownActiveStyleRef.current = postStyle;
+            pendingStyleRef.current = null;
+            typingBurstRef.current = false;
+            pendingExternalSyncRef.current = true;
+            desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
+            restoreFocusAfterSyncRef.current = true;
+            onChangeParagraphsRef.current(next, false);
+            return;
+          }
         }
       }
 
@@ -2507,7 +3160,12 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         const latestParagraphs = flushDomInput(false);
         const sel = captureCurrentSelection(latestParagraphs);
         pushInternalCheckpoint('discrete', latestParagraphs, sel);
-        const caretBase = getCaretRunStyle(latestParagraphs, sel.start, defaultsRef.current);
+        const caretBase = getTextStyleForMathBoundary(
+          latestParagraphs,
+          sel.start,
+          defaultsRef.current,
+          lastKnownActiveStyleRef.current
+        );
         const activeStyle = resolveRunStyle(
           { ...caretBase, ...(pendingStyleRef.current || {}) },
           defaultsRef.current
@@ -2546,6 +3204,81 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         });
         if (handled) {
           return;
+        }
+      }
+
+      // V1.11.11: Respaldo para ArrowUp/ArrowDown cuando Blink queda detenido junto a un chip contentEditable="false"
+      if (
+        !ctrl &&
+        !e.altKey &&
+        !e.shiftKey &&
+        editableRef.current &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+      ) {
+        const el = editableRef.current;
+        const latestParas = dirtyFromInputRef.current
+          ? flushDomInput(false)
+          : paragraphsRef.current;
+        const beforeSel = readDomSelectionRange(el, latestParas);
+        const winSel = window.getSelection?.();
+        const beforeNode = winSel?.focusNode ?? null;
+        const beforeOffset = winSel?.focusOffset ?? 0;
+        const boundary = beforeSel ? getMathBoundaryInfo(latestParas, beforeSel.start) : null;
+        const inAnchor =
+          beforeNode &&
+          (beforeNode.nodeType === 1
+            ? (beforeNode as HTMLElement).closest?.('[data-rt-caret-anchor="1"]')
+            : beforeNode.parentElement?.closest?.('[data-rt-caret-anchor="1"]'));
+
+        if (
+          beforeSel &&
+          beforeSel.start === beforeSel.end &&
+          (boundary?.beforeIsMath || boundary?.afterIsMath || Boolean(inAnchor))
+        ) {
+          const arrowDir = e.key;
+          requestAnimationFrame(() => {
+            const liveEl = editableRef.current;
+            if (!liveEl || document.activeElement !== liveEl || activeInlineMathRef.current) return;
+            const liveWin = window.getSelection?.();
+            if (
+              !liveWin ||
+              liveWin.rangeCount === 0 ||
+              liveWin.focusNode !== beforeNode ||
+              liveWin.focusOffset !== beforeOffset
+            ) {
+              return;
+            }
+            const curParas = paragraphsRef.current;
+            const pos = flatOffsetToParagraphPos(curParas, beforeSel.start);
+            const targetPIdx =
+              arrowDir === 'ArrowUp'
+                ? pos.paragraphIndex - 1
+                : pos.paragraphIndex + 1;
+            if (targetPIdx < 0 || targetPIdx >= curParas.length) return;
+
+            let pStart = 0;
+            for (let i = 0; i < targetPIdx; i++) {
+              pStart += curParas[i].runs.reduce((s, r) => s + r.text.length, 0) + 1;
+            }
+            const targetLen = curParas[targetPIdx].runs.reduce((s, r) => s + r.text.length, 0);
+            const targetOffset = pStart + Math.min(targetLen, pos.localOffset);
+            const anchorStyle = getTextStyleForMathBoundary(
+              curParas,
+              targetOffset,
+              defaultsRef.current,
+              lastKnownActiveStyleRef.current
+            );
+            lastSelectionRef.current = { start: targetOffset, end: targetOffset };
+            writeDomSelectionRange(
+              liveEl,
+              curParas,
+              targetOffset,
+              targetOffset,
+              anchorStyle,
+              resolveColorRef.current
+            );
+            refreshSummary(curParas);
+          });
         }
       }
     };
@@ -3757,7 +4490,34 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           onCompositionEnd={handleCompositionEnd}
           onPointerDown={(e) => e.stopPropagation()}
           onMouseUp={() => {
-            captureCurrentSelection();
+            const sel = captureCurrentSelection();
+            const el = editableRef.current;
+            const winSel = window.getSelection?.();
+            if (
+              el &&
+              !activeInlineMathRef.current &&
+              winSel &&
+              winSel.isCollapsed &&
+              winSel.anchorNode &&
+              winSel.anchorNode.nodeType === 1 &&
+              el.contains(winSel.anchorNode) &&
+              measureDomNodeLength(el) > 0
+            ) {
+              const anchorStyle = getTextStyleForMathBoundary(
+                paragraphsRef.current,
+                sel.start,
+                defaultsRef.current,
+                lastKnownActiveStyleRef.current
+              );
+              writeDomSelectionRange(
+                el,
+                paragraphsRef.current,
+                sel.start,
+                sel.end,
+                anchorStyle,
+                resolveColorRef.current
+              );
+            }
             refreshSummary();
           }}
           onKeyUp={() => {
@@ -3785,6 +4545,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           style={{
             fontFamily: getTextFontCss(defaults.fontFamily),
             fontSize: `${defaults.fontSize}px`,
+            // V1.11.11: Color explícito para evitar herencia de --ui-text blanco en tema oscuro
+            color: resolveColor ? resolveColor(defaults.color) : defaults.color,
             caretColor: resolvedCaretColor,
             ...(autoWidth
               ? {
