@@ -5,7 +5,7 @@
   "license": "MIT",
   "private": true,
   "version": "1.11.12",
-  "main": "electron/main.cjs"
+  "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
