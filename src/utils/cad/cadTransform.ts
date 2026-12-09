@@ -1,6 +1,7 @@
 import type { CadDraftingConfig } from '../../types/cad';
 import type {
   CanvasObject,
+  DimensionAnchor,
   DimensionObject,
   EquationObject,
   GroupRecord,
@@ -21,6 +22,7 @@ import {
   getShapeCutPolygonWorld,
   getShapeEditableGeometry,
   localToWorld,
+  worldToLocal,
 } from '../geometryCad';
 import { is3DSolidShape } from '../shapeRenderer';
 import {
@@ -43,7 +45,7 @@ import {
   expandSelectionToGroups,
   translateCanvasObject,
 } from './cadGroups';
-import { computeDimensionMetrics } from './cadDimensions';
+import { computeDimensionMetrics, resolveLinearAxisMode } from './cadDimensions';
 
 export function reflectPointAcrossLine(
   p: Point2D,
@@ -1257,6 +1259,78 @@ export function rotateCanvasObjectAroundPivot(
   };
 }
 
+function resolveGroupInitObject(
+  groupInitObjectsById:
+    | ReadonlyMap<string, CanvasObject>
+    | Record<string, CanvasObject>
+    | undefined,
+  id: string
+): CanvasObject | undefined {
+  if (!groupInitObjectsById) return undefined;
+  if (groupInitObjectsById instanceof Map) {
+    return groupInitObjectsById.get(id);
+  }
+  return (groupInitObjectsById as Record<string, CanvasObject>)[id];
+}
+
+// V1.11.12: Reproyecta anclajes asociativos sobre el objeto escalado dentro del mismo grupo para que recomputeAssociativeDimensions no desplace puntos ni offsetPt
+function rebindScaledDimensionAnchor(
+  anchor: DimensionAnchor | undefined,
+  mappedWorldPt: Point2D,
+  initBox: WorldBoxRect,
+  nextBox: WorldBoxRect,
+  cadConfig: CadDraftingConfig,
+  scaleTextFontSizes: boolean,
+  groupInitObjectsById?:
+    | ReadonlyMap<string, CanvasObject>
+    | Record<string, CanvasObject>
+): DimensionAnchor | undefined {
+  if (!anchor) return undefined;
+  const initTarget = resolveGroupInitObject(groupInitObjectsById, anchor.objectId);
+  if (!initTarget || initTarget.type === 'dimension') {
+    return anchor;
+  }
+  const scaledTarget = scaleCanvasObjectInBox(
+    initTarget,
+    initBox,
+    nextBox,
+    cadConfig,
+    scaleTextFontSizes
+  );
+  if (anchor.role === 'center') {
+    return {
+      ...anchor,
+      localPoint: {
+        x: scaledTarget.width / 2,
+        y: scaledTarget.height / 2,
+      },
+    };
+  }
+  const localPt = worldToLocal(mappedWorldPt, scaledTarget);
+  if (anchor.role === 'rim' && scaledTarget.type === 'shape') {
+    const pad =
+      scaledTarget.shapeKind === 'arc' ? 4 : scaledTarget.strokeWidth / 2 + 2;
+    const rx = Math.max(3, scaledTarget.width / 2 - pad);
+    const ry = Math.max(3, scaledTarget.height / 2 - pad);
+    const rimAngleDeg =
+      (Math.atan2(
+        (localPt.y - scaledTarget.height / 2) / ry,
+        (localPt.x - scaledTarget.width / 2) / rx
+      ) *
+        180) /
+      Math.PI;
+    return {
+      ...anchor,
+      localPoint: localPt,
+      rimAngleDeg,
+    };
+  }
+  return {
+    ...anchor,
+    localPoint: localPt,
+  };
+}
+
 /**
  * Escala un objeto hijo de un grupo aplicando transformación afín relativa desde initBox hacia nextBox.
  * Preserva proporciones y orientación mediante composición matricial D(sx, sy) * R(theta).
@@ -1266,7 +1340,10 @@ export function scaleCanvasObjectInBox(
   initBox: WorldBoxRect,
   nextBox: WorldBoxRect,
   cadConfig: CadDraftingConfig,
-  scaleTextFontSizes = true
+  scaleTextFontSizes = true,
+  groupInitObjectsById?:
+    | ReadonlyMap<string, CanvasObject>
+    | Record<string, CanvasObject>
 ): CanvasObject {
   const sx = nextBox.width / Math.max(1e-4, initBox.width);
   const sy = nextBox.height / Math.max(1e-4, initBox.height);
@@ -1317,14 +1394,73 @@ export function scaleCanvasObjectInBox(
   }
 
   if (initObj.type === 'dimension') {
-    const scaledFont = Math.max(9, Math.min(36, Math.round(initObj.fontSize * uniformScale)));
+    const nextP1 = mapPt(initObj.p1);
+    const nextP2 = mapPt(initObj.p2);
+    const nextP3 = initObj.p3 ? mapPt(initObj.p3) : undefined;
+    const nextOffsetPt = mapPt(initObj.offsetPt);
+    const scaledFont = scaleTextFontSizes
+      ? Math.max(8, Math.min(48, roundFontSizeDecimal(initObj.fontSize * uniformScale)))
+      : initObj.fontSize;
+    // V1.11.12: Bloquea la dirección lineal/coordenada resuelta antes del escalado para evitar cambios bruscos de eje al estirar
+    const preservedLinearAxis =
+      initObj.dimKind === 'linear'
+        ? resolveLinearAxisMode(initObj.p1, initObj.p2, initObj.offsetPt, initObj.linearAxis)
+        : initObj.linearAxis;
+    const preservedOrdinateAxis =
+      initObj.dimKind === 'ordinate'
+        ? initObj.ordinateAxis ??
+          (Math.abs(initObj.offsetPt.y - initObj.p1.y) >=
+          Math.abs(initObj.offsetPt.x - initObj.p1.x)
+            ? 'x'
+            : 'y')
+        : initObj.ordinateAxis;
+    const scaledTextOffsetX =
+      typeof initObj.textOffsetX === 'number' &&
+      Number.isFinite(initObj.textOffsetX) &&
+      initObj.textOffsetX !== 0
+        ? Math.round(initObj.textOffsetX * Math.abs(sx) * 10) / 10
+        : initObj.textOffsetX;
+
     const scaledDim: DimensionObject = {
       ...initObj,
-      p1: mapPt(initObj.p1),
-      p2: mapPt(initObj.p2),
-      p3: initObj.p3 ? mapPt(initObj.p3) : undefined,
-      offsetPt: mapPt(initObj.offsetPt),
+      p1: nextP1,
+      p2: nextP2,
+      p3: nextP3,
+      offsetPt: nextOffsetPt,
+      linearAxis: preservedLinearAxis,
+      ordinateAxis: preservedOrdinateAxis,
       fontSize: scaledFont,
+      textOffsetX: scaledTextOffsetX,
+      anchor1: rebindScaledDimensionAnchor(
+        initObj.anchor1,
+        nextP1,
+        initBox,
+        nextBox,
+        cadConfig,
+        scaleTextFontSizes,
+        groupInitObjectsById
+      ),
+      anchor2: rebindScaledDimensionAnchor(
+        initObj.anchor2,
+        nextP2,
+        initBox,
+        nextBox,
+        cadConfig,
+        scaleTextFontSizes,
+        groupInitObjectsById
+      ),
+      anchor3:
+        nextP3 && initObj.anchor3
+          ? rebindScaledDimensionAnchor(
+              initObj.anchor3,
+              nextP3,
+              initBox,
+              nextBox,
+              cadConfig,
+              scaleTextFontSizes,
+              groupInitObjectsById
+            )
+          : initObj.anchor3,
     };
     const m = computeDimensionMetrics(scaledDim, cadConfig);
     return {

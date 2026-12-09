@@ -156,6 +156,7 @@ import {
   CanvasContextMenu,
 } from './CanvasContextMenu';
 import { InfiniteBoardBgLayer, StaticObjectsLayer } from './CanvasStageLayers';
+import { DimensionInlineEditor } from './nodes/DimensionInlineEditor';
 import { safeRunOpt } from '../utils/optFlags';
 import { isPerfMonitorEnabled, recordPerfAction, setPerfCounts } from '../utils/perfMonitor';
 import { filterVisibleObjectsInViewport } from '../utils/viewportCulling';
@@ -2898,7 +2899,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         (obj) => {
           const initObj = interaction.groupFullObjects![obj.id];
           if (!initObj) return obj;
-          return scaleCanvasObjectInBox(initObj, initBox, nextBox, cadConfig, true);
+          return scaleCanvasObjectInBox(
+            initObj,
+            initBox,
+            nextBox,
+            cadConfig,
+            true,
+            interaction.groupFullObjects
+          );
         },
         false
       );
@@ -4427,30 +4435,16 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           />
         </svg>
         {isEditing && (
-          <input
-            autoFocus
-            type="text"
+          <DimensionInlineEditor
+            left={metrics.textPos.x - obj.x}
+            top={metrics.textPos.y - obj.y}
+            fontSize={obj.fontSize}
+            fontFamily={obj.fontFamily}
             value={dimOverrideDraft}
-            onChange={(e) => setDimOverrideDraft(e.target.value)}
-            onPointerDown={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (e.key === 'Enter') {
-                commitOverride(dimOverrideDraft);
-              } else if (e.key === 'Escape') {
-                onSetEditingDimensionId?.(null);
-              }
-            }}
-            onBlur={() => commitOverride(dimOverrideDraft)}
             placeholder={metrics.formattedLabel}
-            title="Texto personalizado de cota (dejar vacío para cálculo automático)"
-            style={{
-              left: metrics.textPos.x - obj.x,
-              top: metrics.textPos.y - obj.y,
-              transform: 'translate(-50%, -50%)',
-              fontSize: `${Math.max(11, obj.fontSize)}px`,
-            }}
-            className="absolute z-50 w-28 px-1.5 py-0.5 text-center font-mono-tabular font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white border-2 border-blue-600 rounded shadow-lg outline-none"
+            onChange={setDimOverrideDraft}
+            onCommit={commitOverride}
+            onCancel={() => onSetEditingDimensionId?.(null)}
           />
         )}
       </div>

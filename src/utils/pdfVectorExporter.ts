@@ -404,7 +404,7 @@ export function latexToSearchablePdfText(rawLatex: string): string {
     for (const txtCmd of ['\\text', '\\textbf', '\\textit', '\\mathrm', '\\mathbf', '\\mathcal', '\\mathbb', '\\operatorname']) {
       s = replaceCommandWithArgs(s, txtCmd, 1, ([inner]) => ` ${inner} `);
     }
-    for (const accCmd of ['\\vec', '\\overrightarrow', '\\hat', '\\overline', '\\underline', '\\dot', '\\ddot']) {
+    for (const accCmd of ['\\vec', '\\overrightarrow', '\\hat', '\\overline', '\\underline', '\\dot', '\\ddot', '\\boxed', '\\fbox', '\\cancel', '\\bcancel', '\\xcancel', '\\sout']) {
       s = replaceCommandWithArgs(s, accCmd, 1, ([inner]) => inner);
     }
     s = replaceCommandWithArgs(s, '\\sqrt', 1, ([rad]) => `sqrt(${rad.trim()})`);

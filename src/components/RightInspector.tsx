@@ -1166,8 +1166,11 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                             const nextW = Math.max(20, Number(e.target.value));
                             if (!Number.isFinite(nextW)) return;
                             const nextBox = { ...groupBox, width: nextW };
+                            const groupMap = new Map(
+                              props.selectedObjects.filter((o) => !o.locked).map((o) => [o.id, o])
+                            );
                             props.onUpdateObjects(unlockedSelectedIds, (o) =>
-                              scaleCanvasObjectInBox(o, groupBox, nextBox, props.cadConfig, true)
+                              scaleCanvasObjectInBox(o, groupBox, nextBox, props.cadConfig, true, groupMap)
                             );
                           }}
                           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono-tabular disabled:opacity-50"
@@ -1184,8 +1187,11 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                             const nextH = Math.max(20, Number(e.target.value));
                             if (!Number.isFinite(nextH)) return;
                             const nextBox = { ...groupBox, height: nextH };
+                            const groupMap = new Map(
+                              props.selectedObjects.filter((o) => !o.locked).map((o) => [o.id, o])
+                            );
                             props.onUpdateObjects(unlockedSelectedIds, (o) =>
-                              scaleCanvasObjectInBox(o, groupBox, nextBox, props.cadConfig, true)
+                              scaleCanvasObjectInBox(o, groupBox, nextBox, props.cadConfig, true, groupMap)
                             );
                           }}
                           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono-tabular disabled:opacity-50"

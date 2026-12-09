@@ -64,6 +64,48 @@ export const BUILTIN_EQUATIONS = [
     name: 'Conservación de energía',
     latex: 'U_e + Q = U_i + \\Delta \\varepsilon_c',
   },
+  {
+    name: 'Energía de deformación axial',
+    latex: 'U_e = \\int_{0}^{\\Delta} \\left(\\dfrac{P}{\\Delta}x\\right)\\,\\mathrm{d}x = \\dfrac{P}{\\Delta}\\left.\\dfrac{x^2}{2}\\right|_{0}^{\\Delta} = \\boxed{\\dfrac{1}{2}P\\Delta}',
+  },
+  {
+    name: 'Derivación alineada: Energía de deformación',
+    latex: '\\begin{aligned} U_e &= \\int_{0}^{\\Delta} \\left(\\dfrac{P}{\\Delta}x\\right)\\,\\mathrm{d}x \\\\ &= \\dfrac{P}{\\Delta}\\left.\\dfrac{x^2}{2}\\right|_{0}^{\\Delta} = \\dfrac{P}{\\Delta}\\left(\\dfrac{\\Delta^2}{2} - 0\\right) \\\\ &= \\boxed{\\dfrac{1}{2}P\\Delta}\\quad\\text{(área bajo la curva carga-deformación)} \\end{aligned}',
+  },
+];
+
+// V1.11.12: Accesos rápidos a delimitadores adaptables, evaluación en límites y resultado encuadrado para la cinta superior
+export const QUICK_DELIMITER_ITEMS: StructureItem[] = [
+  {
+    title: 'Paréntesis adaptables \\left( ... \\right)',
+    previewLatex: '\\left(\\square\\right)',
+    snippet: '\\left( \\square \\right)',
+  },
+  {
+    title: 'Corchetes adaptables \\left[ ... \\right]',
+    previewLatex: '\\left[\\square\\right]',
+    snippet: '\\left[ \\square \\right]',
+  },
+  {
+    title: 'Llaves adaptables \\left\\{ ... \\right\\}',
+    previewLatex: '\\left\\{\\square\\right\\}',
+    snippet: '\\left\\{ \\square \\right\\}',
+  },
+  {
+    title: 'Evaluación en límites \\left. ... \\right|_{a}^{b}',
+    previewLatex: '\\left.\\square\\right|_{\\square}^{\\square}',
+    snippet: '\\left. \\square \\right|_{\\square}^{\\square}',
+  },
+  {
+    title: 'Barra de evaluación \\Big|_{a}^{b}',
+    previewLatex: '\\Big|_{\\square}^{\\square}',
+    snippet: '\\Big|_{\\square}^{\\square}',
+  },
+  {
+    title: 'Resultado encuadrado \\boxed{...}',
+    previewLatex: '\\boxed{\\square}',
+    snippet: '\\boxed{\\square}',
+  },
 ];
 
 export const SYMBOL_GROUPS: SymbolGroup[] = [
@@ -185,11 +227,12 @@ export const STRUCTURE_CATEGORIES: StructureCategory[] = [
     iconLatex: '\\frac{\\square}{\\square}',
     items: [
       { title: 'Fracción apilada', previewLatex: '\\frac{\\square}{\\square}', snippet: '\\frac{\\square}{\\square}' },
+      { title: 'Fracción display (\\dfrac)', previewLatex: '\\dfrac{\\square}{\\square}', snippet: '\\dfrac{\\square}{\\square}' },
       { title: 'Fracción sesgada', previewLatex: '^{\\square}/_{\\square}', snippet: '^{\\square}/_{\\square}' },
       { title: 'Fracción lineal', previewLatex: '\\square / \\square', snippet: '\\square / \\square' },
-      { title: 'Derivada dy/dx', previewLatex: '\\frac{dy}{dx}', snippet: '\\frac{dy}{dx}' },
-      { title: 'Derivada parcial', previewLatex: '\\frac{\\partial y}{\\partial x}', snippet: '\\frac{\\partial y}{\\partial x}' },
-      { title: 'Segunda derivada', previewLatex: '\\frac{d^2 y}{dx^2}', snippet: '\\frac{d^2 y}{dx^2}' },
+      { title: 'Derivada dy/dx', previewLatex: '\\dfrac{\\mathrm{d}y}{\\mathrm{d}x}', snippet: '\\dfrac{\\mathrm{d}y}{\\mathrm{d}x}' },
+      { title: 'Derivada parcial', previewLatex: '\\dfrac{\\partial y}{\\partial x}', snippet: '\\dfrac{\\partial y}{\\partial x}' },
+      { title: 'Segunda derivada', previewLatex: '\\dfrac{\\mathrm{d}^2 y}{\\mathrm{d}x^2}', snippet: '\\dfrac{\\mathrm{d}^2 y}{\\mathrm{d}x^2}' },
     ],
   },
   {
@@ -221,11 +264,15 @@ export const STRUCTURE_CATEGORIES: StructureCategory[] = [
     label: 'Integral',
     iconLatex: '\\int_{\\square}^{\\square}',
     items: [
-      { title: 'Integral indefinida', previewLatex: '\\int \\square\\,dx', snippet: '\\int \\square\\,dx' },
-      { title: 'Integral definida', previewLatex: '\\int_{\\square}^{\\square} \\square\\,dx', snippet: '\\int_{\\square}^{\\square} \\square\\,dx' },
-      { title: 'Integral doble', previewLatex: '\\iint_{\\square} \\square\\,dA', snippet: '\\iint_{\\square} \\square\\,dA' },
-      { title: 'Integral triple', previewLatex: '\\iiint_{\\square} \\square\\,dV', snippet: '\\iiint_{\\square} \\square\\,dV' },
-      { title: 'Integral de contorno', previewLatex: '\\oint_{\\square} \\square\\,ds', snippet: '\\oint_{\\square} \\square\\,ds' },
+      { title: 'Integral indefinida', previewLatex: '\\int \\square\\,\\mathrm{d}x', snippet: '\\int \\square\\,\\mathrm{d}x' },
+      { title: 'Integral definida', previewLatex: '\\int_{\\square}^{\\square} \\square\\,\\mathrm{d}x', snippet: '\\int_{\\square}^{\\square} \\square\\,\\mathrm{d}x' },
+      { title: 'Integral definida agrupada', previewLatex: '\\int_{\\square}^{\\square} \\left( \\square \\right)\\,\\mathrm{d}x', snippet: '\\int_{\\square}^{\\square} \\left( \\square \\right)\\,\\mathrm{d}x' },
+      { title: 'Integral con evaluación', previewLatex: '\\int_{\\square}^{\\square} \\square\\,\\mathrm{d}x = \\left. \\square \\right|_{\\square}^{\\square}', snippet: '\\int_{\\square}^{\\square} \\square\\,\\mathrm{d}x = \\left. \\square \\right|_{\\square}^{\\square}' },
+      { title: 'Diferencial dx', previewLatex: '\\,\\mathrm{d}x', snippet: '\\,\\mathrm{d}x' },
+      { title: 'Diferencial d□', previewLatex: '\\,\\mathrm{d}\\square', snippet: '\\,\\mathrm{d}\\square' },
+      { title: 'Integral doble', previewLatex: '\\iint_{\\square} \\square\\,\\mathrm{d}A', snippet: '\\iint_{\\square} \\square\\,\\mathrm{d}A' },
+      { title: 'Integral triple', previewLatex: '\\iiint_{\\square} \\square\\,\\mathrm{d}V', snippet: '\\iiint_{\\square} \\square\\,\\mathrm{d}V' },
+      { title: 'Integral de contorno', previewLatex: '\\oint_{\\square} \\square\\,\\mathrm{d}s', snippet: '\\oint_{\\square} \\square\\,\\mathrm{d}s' },
     ],
   },
   {
@@ -243,14 +290,20 @@ export const STRUCTURE_CATEGORIES: StructureCategory[] = [
   },
   {
     id: 'bracket',
-    label: 'Corchetes',
-    iconLatex: '(\\square)',
+    label: 'Corchetes y eval.',
+    iconLatex: '\\left(\\square\\right)',
     items: [
-      { title: 'Paréntesis', previewLatex: '\\left( \\square \\right)', snippet: '\\left( \\square \\right)' },
-      { title: 'Corchetes', previewLatex: '\\left[ \\square \\right]', snippet: '\\left[ \\square \\right]' },
-      { title: 'Llaves', previewLatex: '\\left\\{ \\square \\right\\}', snippet: '\\left\\{ \\square \\right\\}' },
+      { title: 'Paréntesis adaptables', previewLatex: '\\left( \\square \\right)', snippet: '\\left( \\square \\right)' },
+      { title: 'Corchetes adaptables', previewLatex: '\\left[ \\square \\right]', snippet: '\\left[ \\square \\right]' },
+      { title: 'Llaves adaptables', previewLatex: '\\left\\{ \\square \\right\\}', snippet: '\\left\\{ \\square \\right\\}' },
+      { title: 'Evaluación en límites', previewLatex: '\\left. \\square \\right|_{\\square}^{\\square}', snippet: '\\left. \\square \\right|_{\\square}^{\\square}' },
+      { title: 'Evaluación con fracción', previewLatex: '\\left.\\dfrac{\\square}{\\square}\\right|_{\\square}^{\\square}', snippet: '\\left.\\dfrac{\\square}{\\square}\\right|_{\\square}^{\\square}' },
+      { title: 'Barra evaluación (Big)', previewLatex: '\\Big|_{\\square}^{\\square}', snippet: '\\Big|_{\\square}^{\\square}' },
       { title: 'Valor absoluto', previewLatex: '\\left| \\square \\right|', snippet: '\\left| \\square \\right|' },
       { title: 'Norma vectorial', previewLatex: '\\left\\| \\square \\right\\|', snippet: '\\left\\| \\square \\right\\|' },
+      { title: 'Paréntesis angulares', previewLatex: '\\left\\langle \\square \\right\\rangle', snippet: '\\left\\langle \\square \\right\\rangle' },
+      { title: 'Barra vertical mediana', previewLatex: '\\big|', snippet: '\\big|' },
+      { title: 'Barra vertical grande', previewLatex: '\\Big|', snippet: '\\Big|' },
       { title: 'Sistema 2 ecuaciones', previewLatex: '\\begin{cases} \\square \\\\ \\square \\end{cases}', snippet: '\\begin{cases} \\square \\\\ \\square \\end{cases}' },
       { title: 'Sistema 3 ecuaciones', previewLatex: '\\begin{cases} \\square \\\\ \\square \\\\ \\square \\end{cases}', snippet: '\\begin{cases} \\square \\\\ \\square \\\\ \\square \\end{cases}' },
     ],
@@ -272,13 +325,18 @@ export const STRUCTURE_CATEGORIES: StructureCategory[] = [
   },
   {
     id: 'accent',
-    label: 'Vectores y énfasis',
+    label: 'Énfasis y cancel.',
     iconLatex: '\\vec{a}',
     items: [
       { title: 'Vector superior', previewLatex: '\\vec{\\square}', snippet: '\\vec{\\square}' },
       { title: 'Vector dirigido', previewLatex: '\\overrightarrow{\\square}', snippet: '\\overrightarrow{\\square}' },
       { title: 'Vector unitario', previewLatex: '\\hat{\\square}', snippet: '\\hat{\\square}' },
       { title: 'Barra / Promedio', previewLatex: '\\overline{\\square}', snippet: '\\overline{\\square}' },
+      { title: 'Resultado encuadrado', previewLatex: '\\boxed{\\square}', snippet: '\\boxed{\\square}' },
+      { title: 'Cancelar término (/)', previewLatex: '\\cancel{\\square}', snippet: '\\cancel{\\square}' },
+      { title: 'Cancelar término (\\)', previewLatex: '\\bcancel{\\square}', snippet: '\\bcancel{\\square}' },
+      { title: 'Cancelar cruzado (X)', previewLatex: '\\xcancel{\\square}', snippet: '\\xcancel{\\square}' },
+      { title: 'Tachado horizontal', previewLatex: '\\sout{\\square}', snippet: '\\sout{\\square}' },
       { title: 'Punto (derivada t)', previewLatex: '\\dot{\\square}', snippet: '\\dot{\\square}' },
       { title: 'Doble punto', previewLatex: '\\ddot{\\square}', snippet: '\\ddot{\\square}' },
       { title: 'Llave inferior', previewLatex: '\\underbrace{\\square}_{\\square}', snippet: '\\underbrace{\\square}_{\\square}' },
@@ -298,9 +356,13 @@ export const STRUCTURE_CATEGORIES: StructureCategory[] = [
   },
   {
     id: 'operator',
-    label: 'Operador',
+    label: 'Pasos y op.',
     iconLatex: '\\overset{\\square}{=}',
     items: [
+      { title: 'Pasos alineados (=)', previewLatex: '\\begin{aligned} \\square &= \\square \\\\ &= \\square \\end{aligned}', snippet: '\\begin{aligned} \\square &= \\square \\\\ &= \\square \\end{aligned}' },
+      { title: 'Cadena 3 pasos (=)', previewLatex: '\\begin{aligned} \\square &= \\square \\\\ &= \\square \\\\ &= \\square \\end{aligned}', snippet: '\\begin{aligned} \\square &= \\square \\\\ &= \\square \\\\ &= \\square \\end{aligned}' },
+      { title: 'Resultado encuadrado', previewLatex: '\\boxed{\\square}', snippet: '\\boxed{\\square}' },
+      { title: 'Resultado con nota', previewLatex: '\\boxed{\\square}\\quad\\text{(nota)}', snippet: '\\boxed{\\square}\\quad\\text{(nota)}' },
       { title: 'Definido como', previewLatex: '\\square := \\square', snippet: '\\square := \\square' },
       { title: 'Flecha con etiqueta', previewLatex: '\\xrightarrow{\\square}', snippet: '\\xrightarrow{\\square}' },
       { title: 'Igual con etiqueta', previewLatex: '\\overset{\\square}{=}', snippet: '\\overset{\\square}{=}' },

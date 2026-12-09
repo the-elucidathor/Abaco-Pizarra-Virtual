@@ -11,6 +11,7 @@ import {
 import type { EquationObject } from '../types/whiteboard';
 import {
   BUILTIN_EQUATIONS,
+  QUICK_DELIMITER_ITEMS,
   STRUCTURE_CATEGORIES,
   SYMBOL_GROUPS,
   renderKatexSafe,
@@ -451,6 +452,28 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Group 5 (V1.11.12): Accesos rápidos a delimitadores adaptables y evaluación en límites */}
+          <div className="flex items-center gap-0.5 pl-1 border-l theme-border shrink-0">
+            {QUICK_DELIMITER_ITEMS.map((item) => (
+              <button
+                key={item.snippet}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  onInsertSnippet(item.snippet);
+                  setOpenMenu(null);
+                }}
+                title={item.title}
+                className="h-8 min-w-[30px] px-1.5 rounded border theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-center transition-colors"
+              >
+                <span
+                  className="katex-tile text-[11px] leading-none pointer-events-none"
+                  dangerouslySetInnerHTML={{ __html: renderKatexSafe(item.previewLatex) }}
+                />
+              </button>
+            ))}
           </div>
         </div>
 

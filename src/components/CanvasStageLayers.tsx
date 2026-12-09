@@ -54,6 +54,7 @@ import {
   TEXT_AUTO_MAX_WIDTH,
 } from './RichTextEditor';
 import { TextObjectErrorBoundary } from './TextObjectErrorBoundary';
+import { DimensionInlineEditor } from './nodes/DimensionInlineEditor';
 import { DocumentNodeView } from './nodes/DocumentNodeView';
 import { EquationNodeView, type EquationNodeEditorHandle } from './nodes/EquationNodeView';
 import { GraphNodeView } from './nodes/GraphNodeView';
@@ -685,31 +686,16 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             />
           </svg>
           {isEditingDimension && (
-            <input
-              autoFocus
-              type="text"
+            <DimensionInlineEditor
+              left={metrics.textPos.x - dim.x}
+              top={metrics.textPos.y - dim.y}
+              fontSize={dim.fontSize}
+              fontFamily={dim.fontFamily}
               value={dimOverrideDraft}
-              onChange={(e) => onDimOverrideDraftChange(e.target.value)}
-              onPointerDown={(e) => e.stopPropagation()}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (e.key === 'Enter') {
-                  commitOverride(dimOverrideDraft);
-                } else if (e.key === 'Escape') {
-                  onSetEditingDimensionId?.(null);
-                }
-              }}
-              onBlur={() => commitOverride(dimOverrideDraft)}
               placeholder={metrics.formattedLabel}
-              title="Texto personalizado de cota (dejar vacío para cálculo automático)"
-              style={{
-                left: metrics.textPos.x - dim.x,
-                top: metrics.textPos.y - dim.y,
-                transform: 'translate(-50%, -50%)',
-                fontSize: `${Math.max(11, dim.fontSize)}px`,
-                fontFamily: dim.fontFamily ? getTextFontCss(dim.fontFamily) : undefined,
-              }}
-              className="absolute z-50 w-28 px-1.5 py-0.5 text-center font-mono-tabular font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white border-2 border-blue-600 rounded shadow-lg outline-none"
+              onChange={onDimOverrideDraftChange}
+              onCommit={commitOverride}
+              onCancel={() => onSetEditingDimensionId?.(null)}
             />
           )}
         </div>

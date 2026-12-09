@@ -39,7 +39,7 @@ export type MathNode =
   | { kind: 'char'; value: string }
   | { kind: 'cmd'; tex: string }
   | { kind: 'slot' }
-  | { kind: 'frac'; num: MathNode[]; den: MathNode[] }
+  | { kind: 'frac'; cmd?: '\\frac' | '\\dfrac' | '\\tfrac'; num: MathNode[]; den: MathNode[] }
   | { kind: 'binom'; top: MathNode[]; bot: MathNode[] }
   | { kind: 'sqrt'; deg?: MathNode[]; rad: MathNode[] }
   | { kind: 'supsub'; sub?: MathNode[]; sup?: MathNode[] }
@@ -70,11 +70,21 @@ const ACCENT_CMDS = new Set([
   '\\overrightarrow',
   '\\hat',
   '\\overline',
+  '\\underline',
   '\\dot',
   '\\ddot',
   '\\xrightarrow',
   '\\mathrm',
+  '\\boxed',
+  '\\fbox',
+  '\\cancel',
+  '\\bcancel',
+  '\\xcancel',
+  '\\sout',
 ]);
+
+// Entornos de alineación donde las celdas vacías antes o después de '&' (p. ej. ' &= ...') no deben rellenarse con \square
+const ALIGNED_ENVS = new Set(['aligned', 'align', 'align*', 'alignedat']);
 
 const RAW_ARG_CMDS = new Set([
   '\\mathbb',
@@ -83,6 +93,26 @@ const RAW_ARG_CMDS = new Set([
   '\\text',
   '\\textbf',
   '\\textit',
+]);
+
+// V1.11.12: Comandos de tamaño explícito de delimitador (\big|, \Big|, \bigg|, \Bigg|, etc.) deben unirse a su delimitador para no romperse al envolverlos en \htmlData
+const DELIM_SIZE_CMDS = new Set([
+  '\\big',
+  '\\Big',
+  '\\bigg',
+  '\\Bigg',
+  '\\bigl',
+  '\\Bigl',
+  '\\biggl',
+  '\\Biggl',
+  '\\bigr',
+  '\\Bigr',
+  '\\biggr',
+  '\\Biggr',
+  '\\bigm',
+  '\\Bigm',
+  '\\biggm',
+  '\\Biggm',
 ]);
 
 export function cursorsEqual(a: MathCursor, b: MathCursor): boolean {
@@ -170,22 +200,29 @@ function readDelimiterToken(st: ParserState): string {
   return st.src[st.pos++];
 }
 
-function splitEnvCells(body: string): MathNode[][][] {
+function splitEnvCells(body: string, envName?: string): MathNode[][][] {
   // Split by \\ outside nested braces/environments
   const rowsRaw: string[] = [];
   let depth = 0;
   let last = 0;
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
+    if (ch === '\\' && i + 1 < body.length) {
+      if (depth === 0 && body[i + 1] === '\\') {
+        rowsRaw.push(body.slice(last, i));
+        i++;
+        last = i + 1;
+      } else {
+        i++;
+      }
+      continue;
+    }
     if (ch === '{') depth++;
     else if (ch === '}') depth = Math.max(0, depth - 1);
-    else if (depth === 0 && ch === '\\' && body[i + 1] === '\\') {
-      rowsRaw.push(body.slice(last, i));
-      i++;
-      last = i + 1;
-    }
   }
   rowsRaw.push(body.slice(last));
+
+  const isAlignedEnv = Boolean(envName && ALIGNED_ENVS.has(envName));
 
   return rowsRaw.map((rowStr) => {
     const cellsRaw: string[] = [];
@@ -207,7 +244,8 @@ function splitEnvCells(body: string): MathNode[][][] {
     cellsRaw.push(rowStr.slice(l));
     return cellsRaw.map((c) => {
       const parsed = parseSequence(c);
-      return parsed.length > 0 ? parsed : [{ kind: 'slot' }];
+      if (parsed.length > 0) return parsed;
+      return isAlignedEnv ? [] : [{ kind: 'slot' }];
     });
   });
 }
@@ -271,7 +309,12 @@ function readSingleNode(st: ParserState, stopOnRight = false): MathNode | null {
     if (cmd === '\\frac' || cmd === '\\dfrac' || cmd === '\\tfrac') {
       const num = readArgSeq(st);
       const den = readArgSeq(st);
-      return { kind: 'frac', num, den };
+      return {
+        kind: 'frac',
+        ...(cmd !== '\\frac' ? { cmd } : {}),
+        num,
+        den,
+      };
     }
 
     if (cmd === '\\binom') {
@@ -365,10 +408,15 @@ function readSingleNode(st: ParserState, stopOnRight = false): MathNode | null {
         return {
           kind: 'env',
           env: envName,
-          rows: splitEnvCells(inner),
+          rows: splitEnvCells(inner, envName),
         };
       }
       return { kind: 'raw', tex: `\\begin{${envName}}` };
+    }
+
+    if (DELIM_SIZE_CMDS.has(cmd)) {
+      const d = readDelimiterToken(st);
+      return { kind: 'cmd', tex: `${cmd}${d}` };
     }
 
     if (RAW_ARG_CMDS.has(cmd)) {
@@ -497,7 +545,7 @@ export function parseLatexToAst(latex: string): MathNode[] {
 // ---------------- SERIALIZER ----------------
 
 function needsSpaceAfterCmd(cmdTex: string, nextStr: string): boolean {
-  if (!/^\\[a-zA-Z]+$/.test(cmdTex)) return false;
+  if (!/(?:^|\\)[a-zA-Z]+$/.test(cmdTex)) return false;
   if (!nextStr) return false;
   return /^[a-zA-Z]/.test(nextStr);
 }
@@ -533,8 +581,10 @@ function serializeNode(node: MathNode): string {
       return '\\square';
     case 'raw':
       return node.tex;
-    case 'frac':
-      return `\\frac{${serializeAstToLatex(node.num)}}{${serializeAstToLatex(node.den)}}`;
+    case 'frac': {
+      const fracCmd = node.cmd || '\\frac';
+      return `${fracCmd}{${serializeAstToLatex(node.num)}}{${serializeAstToLatex(node.den)}}`;
+    }
     case 'binom':
       return `\\binom{${serializeAstToLatex(node.top)}}{${serializeAstToLatex(node.bot)}}`;
     case 'sqrt':
@@ -557,7 +607,12 @@ function serializeNode(node: MathNode): string {
     case 'delim':
       return `\\left${node.left} ${serializeAstToLatex(node.body)} \\right${node.right}`;
     case 'env': {
-      const rowStrs = node.rows.map((r) => r.map((c) => serializeAstToLatex(c)).join(' & '));
+      const isAlignedEnv = ALIGNED_ENVS.has(node.env);
+      const rowStrs = node.rows.map((r) =>
+        r
+          .map((c) => (isAlignedEnv && c.length === 0 ? '' : serializeAstToLatex(c)))
+          .join(' & ')
+      );
       return `\\begin{${node.env}} ${rowStrs.join(' \\\\ ')} \\end{${node.env}}`;
     }
     case 'styled': {
@@ -734,9 +789,10 @@ function renderSeqForEditing(
     } else {
       switch (node.kind) {
         case 'frac': {
+          const fracCmd = node.cmd || '\\frac';
           const numTex = renderSeqForEditing(node.num, [...path, { nodeIdx: i, slot: 'num' }], cursor, selection);
           const denTex = renderSeqForEditing(node.den, [...path, { nodeIdx: i, slot: 'den' }], cursor, selection);
-          pushPiece(i, `\\frac{${numTex}}{${denTex}}`);
+          pushPiece(i, `${fracCmd}{${numTex}}{${denTex}}`);
           break;
         }
         case 'binom': {
@@ -789,11 +845,23 @@ function renderSeqForEditing(
           break;
         }
         case 'env': {
+          const isAlignedEnv = ALIGNED_ENVS.has(node.env);
           const rowStrs = node.rows.map((r, rIdx) =>
             r
-              .map((c, cIdx) =>
-                renderSeqForEditing(c, [...path, { nodeIdx: i, slot: `${rIdx}.${cIdx}` }], cursor, selection)
-              )
+              .map((c, cIdx) => {
+                if (isAlignedEnv && c.length === 0) {
+                  const cellPath = [...path, { nodeIdx: i, slot: `${rIdx}.${cIdx}` }];
+                  return pathEqual(cellPath, cursor.path)
+                    ? '\\htmlClass{eq-caret-marker}{\\kern0pt}'
+                    : '';
+                }
+                return renderSeqForEditing(
+                  c,
+                  [...path, { nodeIdx: i, slot: `${rIdx}.${cIdx}` }],
+                  cursor,
+                  selection
+                );
+              })
               .join(' & ')
           );
           pushPiece(i, `\\begin{${node.env}} ${rowStrs.join(' \\\\ ')} \\end{${node.env}}`);
@@ -1257,6 +1325,8 @@ function findNumeratorTermRange(seq: MathNode[], beforeOffset: number): number {
       stack.length > 0 ||
       n.kind === 'supsub' ||
       n.kind === 'delim' ||
+      n.kind === 'frac' ||
+      n.kind === 'binom' ||
       n.kind === 'sqrt' ||
       n.kind === 'accent' ||
       n.kind === 'raw' ||
@@ -1581,7 +1651,7 @@ export function applyTextInputAtCursor(
   let workingLatex = latex;
   let workingCursor = cursor;
 
-  // V1.11.9-1 / V1.11.9-6: Si hay subselección activa, '/' la toma como numerador; otros caracteres la reemplazan
+  // V1.11.9-1 / V1.11.9-6 / V1.11.12: Si hay subselección activa, '/' crea fracción y '(', '[', '{' envuelven en delimitadores adaptables
   if (selection && selection.start !== selection.end) {
     if (text === '/') {
       const sliced = getLatexSelectionSlice(latex, selection);
@@ -1609,6 +1679,29 @@ export function applyTextInputAtCursor(
           latex: serializeAstToLatex(ast),
           cursor: { path: [...c.path, { nodeIdx: insertAt, slot: 'den' }], offset: 0 },
         };
+      }
+    }
+    if (text === '(' || text === '[' || text === '{') {
+      const astSel = parseLatexToAst(latex);
+      const seqSel = getSeqAtPath(astSel, selection.path);
+      if (seqSel && seqSel.length > 0) {
+        const lo = Math.max(0, Math.min(selection.start, selection.end));
+        const hi = Math.min(seqSel.length, Math.max(selection.start, selection.end));
+        if (hi > lo) {
+          const slice = seqSel.slice(lo, hi);
+          const leftDelim = text === '{' ? '\\{' : text;
+          const rightDelim = text === '(' ? ')' : text === '[' ? ']' : '\\}';
+          seqSel.splice(lo, hi - lo, {
+            kind: 'delim',
+            left: leftDelim,
+            right: rightDelim,
+            body: slice.length > 0 ? slice : [{ kind: 'slot' }],
+          });
+          return {
+            latex: serializeAstToLatex(astSel),
+            cursor: { path: selection.path, offset: lo + 1 },
+          };
+        }
       }
     }
     const deleted = deleteLatexSelection(latex, cursor, selection);
@@ -1660,12 +1753,29 @@ export function applySnippetAtCursor(
         ) {
           seqSel.splice(lo, hi - lo, {
             kind: 'frac',
+            ...(snippetNodes[0].cmd ? { cmd: snippetNodes[0].cmd } : {}),
             num: slice,
             den: [{ kind: 'slot' }],
           });
           return {
             latex: serializeAstToLatex(astSel),
             cursor: { path: [...selection.path, { nodeIdx: lo, slot: 'den' }], offset: 0 },
+          };
+        }
+        // Envuelve subselección en acentos/cancelación/recuadro (\boxed{\square}, \cancel{\square}, \vec{\square}, etc.)
+        if (
+          snippetNodes.length === 1 &&
+          snippetNodes[0].kind === 'accent' &&
+          isSubtreeAllEmpty(snippetNodes[0].body)
+        ) {
+          seqSel.splice(lo, hi - lo, {
+            kind: 'accent',
+            cmd: snippetNodes[0].cmd,
+            body: slice,
+          });
+          return {
+            latex: serializeAstToLatex(astSel),
+            cursor: { path: selection.path, offset: lo + 1 },
           };
         }
         if (
@@ -1709,6 +1819,63 @@ export function applySnippetAtCursor(
             cursor: clampCursor(astSel, nextCursor),
           };
         }
+        // V1.11.12: Envuelve subselección en delimitadores adaptables \left...\right
+        if (
+          snippetNodes.length === 1 &&
+          snippetNodes[0].kind === 'delim' &&
+          isSubtreeAllEmpty(snippetNodes[0].body)
+        ) {
+          seqSel.splice(lo, hi - lo, {
+            kind: 'delim',
+            left: snippetNodes[0].left,
+            right: snippetNodes[0].right,
+            body: slice,
+          });
+          return {
+            latex: serializeAstToLatex(astSel),
+            cursor: { path: selection.path, offset: lo + 1 },
+          };
+        }
+        // V1.11.12: Envuelve subselección en evaluación en límites \left. ... \right|_{\square}^{\square}
+        if (
+          snippetNodes.length === 2 &&
+          snippetNodes[0].kind === 'delim' &&
+          isSubtreeAllEmpty(snippetNodes[0].body) &&
+          snippetNodes[1].kind === 'supsub'
+        ) {
+          const evalSupSub = cloneAst([snippetNodes[1]])[0] as Extract<MathNode, { kind: 'supsub' }>;
+          seqSel.splice(
+            lo,
+            hi - lo,
+            {
+              kind: 'delim',
+              left: snippetNodes[0].left,
+              right: snippetNodes[0].right,
+              body: slice,
+            },
+            evalSupSub
+          );
+          const firstSlot = evalSupSub.sub ? 'sub' : 'sup';
+          return {
+            latex: serializeAstToLatex(astSel),
+            cursor: { path: [...selection.path, { nodeIdx: lo + 1, slot: firstSlot }], offset: 0 },
+          };
+        }
+        // V1.11.12: Añade barra de evaluación dimensionada (p. ej. \Big|_{\square}^{\square}) tras la subselección
+        if (
+          snippetNodes.length === 2 &&
+          snippetNodes[0].kind === 'cmd' &&
+          snippetNodes[1].kind === 'supsub'
+        ) {
+          const barCmd = cloneAst([snippetNodes[0]])[0];
+          const evalSupSub = cloneAst([snippetNodes[1]])[0] as Extract<MathNode, { kind: 'supsub' }>;
+          seqSel.splice(hi, 0, barCmd, evalSupSub);
+          const firstSlot = evalSupSub.sub ? 'sub' : 'sup';
+          return {
+            latex: serializeAstToLatex(astSel),
+            cursor: { path: [...selection.path, { nodeIdx: hi + 1, slot: firstSlot }], offset: 0 },
+          };
+        }
       }
     }
     const deleted = deleteLatexSelection(latex, cursor, selection);
@@ -1734,6 +1901,7 @@ export function applySnippetAtCursor(
       const numNodes = seq.splice(termStart, c.offset - termStart);
       seq.splice(termStart, 0, {
         kind: 'frac',
+        ...(snippetNodes[0].cmd ? { cmd: snippetNodes[0].cmd } : {}),
         num: numNodes,
         den: [{ kind: 'slot' }],
       });
@@ -1762,6 +1930,39 @@ export function applySnippetAtCursor(
       return {
         latex: serializeAstToLatex(ast),
         cursor: { path: c.path, offset: termStart + 1 },
+      };
+    }
+  }
+
+  // V1.11.12: Al insertar evaluación \left. \square \right|_{\square}^{\square} tras una expresión o fracción previa, la envuelve automáticamente
+  if (
+    snippetNodes.length === 2 &&
+    snippetNodes[0].kind === 'delim' &&
+    snippetNodes[0].left === '.' &&
+    isSubtreeAllEmpty(snippetNodes[0].body) &&
+    snippetNodes[1].kind === 'supsub' &&
+    c.offset > 0 &&
+    seq[c.offset - 1]?.kind !== 'slot'
+  ) {
+    const termStart = findNumeratorTermRange(seq, c.offset);
+    if (termStart < c.offset) {
+      const bodyNodes = seq.splice(termStart, c.offset - termStart);
+      const evalSupSub = cloneAst([snippetNodes[1]])[0] as Extract<MathNode, { kind: 'supsub' }>;
+      seq.splice(
+        termStart,
+        0,
+        {
+          kind: 'delim',
+          left: '.',
+          right: snippetNodes[0].right,
+          body: bodyNodes,
+        },
+        evalSupSub
+      );
+      const firstSlot = evalSupSub.sub ? 'sub' : 'sup';
+      return {
+        latex: serializeAstToLatex(ast),
+        cursor: { path: [...c.path, { nodeIdx: termStart + 1, slot: firstSlot }], offset: 0 },
       };
     }
   }
