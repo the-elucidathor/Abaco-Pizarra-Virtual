@@ -218,8 +218,8 @@ const TableCellView: React.FC<TableCellViewProps> = React.memo(({
   const vAlign = cell?.verticalAlign || 'top';
   const listStyle = cell?.listStyle ?? 'none';
   const paragraphs = useMemo(
-    () => normalizarContenidoTexto(cell?.paragraphs, defaults, safeAlign),
-    [cell?.paragraphs, defaults, safeAlign]
+    () => normalizarContenidoTexto(cell?.paragraphs, defaults, safeAlign, listStyle),
+    [cell?.paragraphs, defaults, safeAlign, listStyle]
   );
   const compactTight = rowH < 28 || colW < 48;
   const compactScale = compactTight

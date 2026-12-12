@@ -1,5 +1,5 @@
 // OPT: 1.6 — Caché LRU y WeakMap para normalización y medición de texto enriquecido y celdas de tabla
-import type { RichTextParagraph, TableObject, TextAlign } from '../types/whiteboard';
+import type { ParagraphListStyle, RichTextParagraph, TableObject, TextAlign } from '../types/whiteboard';
 import type { ResolvedTextRunStyle } from './richText';
 
 const MAX_MEASURE_LRU = 400;
@@ -51,7 +51,7 @@ export function computeParagraphsFingerprint(paragraphs: RichTextParagraph[]): s
       acc += 'x;';
       continue;
     }
-    acc += `${p.align || ''},${p.runs.length},`;
+    acc += `${p.align || ''}:${p.listStyle || ''},${p.runs.length},`;
     for (let j = 0; j < p.runs.length; j++) {
       const r = p.runs[j];
       const mathSig = r?.math ? `m:${r.math.displayMode ? 1 : 0}:${r.math.latex}` : '';
@@ -76,10 +76,11 @@ export function getOrComputeNormalizedParagraphs(
   valor: RichTextParagraph[],
   defaults: ResolvedTextRunStyle,
   defaultAlign: TextAlign,
+  defaultListStyle: ParagraphListStyle,
   compute: () => RichTextParagraph[]
 ): RichTextParagraph[] {
   try {
-    const sig = `${defaultAlign}|${defaults.fontFamily}|${defaults.fontSize}|${defaults.color}|${defaults.bold ? 1 : 0}${defaults.italic ? 1 : 0}${defaults.underline ? 1 : 0}`;
+    const sig = `${defaultAlign}|${defaultListStyle}|${defaults.fontFamily}|${defaults.fontSize}|${defaults.color}|${defaults.bold ? 1 : 0}${defaults.italic ? 1 : 0}${defaults.underline ? 1 : 0}`;
     const fp = computeParagraphsFingerprint(valor);
     const cached = paragraphNormCache.get(valor);
     if (cached && cached.sig === sig && cached.fp === fp) {

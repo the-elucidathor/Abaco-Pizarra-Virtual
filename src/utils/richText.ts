@@ -1,6 +1,7 @@
 import type {
   Board,
   CanvasObject,
+  ParagraphListStyle,
   RichTextParagraph,
   TableObject,
   TextAlign,
@@ -35,6 +36,7 @@ export interface SelectionStyleSummary {
   color: MixedOr<string>;
   fontFamily: MixedOr<TextFontFamily>;
   align: MixedOr<TextAlign>;
+  listStyle: MixedOr<ParagraphListStyle>;
   isCollapsed: boolean;
 }
 
@@ -49,6 +51,7 @@ export interface ResolvedTextRunStyle {
 }
 
 const VALID_ALIGNS = new Set<TextAlign>(['left', 'center', 'right', 'justify']);
+const VALID_LIST_STYLES = new Set<ParagraphListStyle>(['none', 'bullet', 'numbered']);
 
 const VALID_FONTS = new Set<TextFontFamily>([
   'sans',
@@ -123,6 +126,17 @@ export function parseFontSizeInput(
 export function normalizeTextAlign(align: unknown, fallback: TextAlign = 'left'): TextAlign {
   if (typeof align === 'string' && VALID_ALIGNS.has(align as TextAlign)) {
     return align as TextAlign;
+  }
+  return fallback;
+}
+
+// Normaliza un estilo de lista asegurando que sea válido ('none' | 'bullet' | 'numbered')
+export function normalizeListStyle(
+  listStyle: unknown,
+  fallback: ParagraphListStyle = 'none'
+): ParagraphListStyle {
+  if (typeof listStyle === 'string' && VALID_LIST_STYLES.has(listStyle as ParagraphListStyle)) {
+    return listStyle as ParagraphListStyle;
   }
   return fallback;
 }
@@ -251,18 +265,27 @@ function makeRun(text: string, style: ResolvedTextRunStyle, math?: TextRunMath):
 export function normalizeParagraphs(
   paragraphs: unknown,
   defaults: ResolvedTextRunStyle = FALLBACK_DEFAULTS,
-  defaultAlign: TextAlign = 'left'
+  defaultAlign: TextAlign = 'left',
+  defaultListStyle: ParagraphListStyle = 'none'
 ): RichTextParagraph[] {
   const safeDefaults = defaults || FALLBACK_DEFAULTS;
   const safeDefaultAlign = normalizeTextAlign(defaultAlign, 'left');
+  const safeDefaultListStyle = normalizeListStyle(defaultListStyle, 'none');
 
   if (!Array.isArray(paragraphs) || paragraphs.length === 0) {
-    return [{ align: safeDefaultAlign, runs: [makeRun('', safeDefaults)] }];
+    return [
+      {
+        align: safeDefaultAlign,
+        listStyle: safeDefaultListStyle,
+        runs: [makeRun('', safeDefaults)],
+      },
+    ];
   }
 
   return paragraphs.map((p) => {
     const pObj = p && typeof p === 'object' ? (p as Partial<RichTextParagraph>) : null;
     const align = normalizeTextAlign(pObj?.align, safeDefaultAlign);
+    const listStyle = normalizeListStyle(pObj?.listStyle, safeDefaultListStyle);
     const rawRuns = Array.isArray(pObj?.runs) ? pObj!.runs : [];
     const merged: TextRun[] = [];
     let lastFallbackStyle = safeDefaults;
@@ -297,7 +320,7 @@ export function normalizeParagraphs(
       merged.push(makeRun('', lastFallbackStyle));
     }
 
-    return { align, runs: merged };
+    return { align, listStyle, runs: merged };
   });
 }
 
@@ -318,35 +341,46 @@ export function paragraphsToPlainText(paragraphs: unknown): string {
 export function createParagraphsFromPlainText(
   content: unknown,
   style: ResolvedTextRunStyle = FALLBACK_DEFAULTS,
-  align: TextAlign = 'left'
+  align: TextAlign = 'left',
+  listStyle: ParagraphListStyle = 'none'
 ): RichTextParagraph[] {
   const safeAlign = normalizeTextAlign(align, 'left');
+  const safeListStyle = normalizeListStyle(listStyle, 'none');
   const safeStyle = resolveRunStyle(style, FALLBACK_DEFAULTS);
   const safeStr = typeof content === 'string' ? content : '';
   const lines = safeStr.replace(/\r\n?/g, '\n').split('\n');
   return lines.map((line) => ({
     align: safeAlign,
+    listStyle: safeListStyle,
     runs: [makeRun(line, safeStyle)],
   }));
 }
 
 // Detecta si una cadena contiene etiquetas HTML de texto enriquecido permitidas
 function looksLikeRichHtml(value: string): boolean {
-  return /<\/?(b|strong|i|em|u|ins|span|p|div|br)\b[^>]*>/i.test(value);
+  return /<\/?(b|strong|i|em|u|ins|span|p|div|br|ul|ol|li)\b[^>]*>/i.test(value);
 }
 
 // Normalizador universal a prueba de fallos: acepta string plano, HTML, arreglo de tramos, párrafos, null, undefined o cualquier objeto inválido
 export function normalizarContenidoTexto(
   valor: unknown,
   defaults: ResolvedTextRunStyle = FALLBACK_DEFAULTS,
-  defaultAlign: TextAlign = 'left'
+  defaultAlign: TextAlign = 'left',
+  defaultListStyle: ParagraphListStyle = 'none'
 ): RichTextParagraph[] {
   const safeDefaults = resolveRunStyle(defaults, FALLBACK_DEFAULTS);
   const safeAlign = normalizeTextAlign(defaultAlign, 'left');
+  const safeListStyle = normalizeListStyle(defaultListStyle, 'none');
 
   try {
     if (valor === null || valor === undefined) {
-      return [{ align: safeAlign, runs: [makeRun('', safeDefaults)] }];
+      return [
+        {
+          align: safeAlign,
+          listStyle: safeListStyle,
+          runs: [makeRun('', safeDefaults)],
+        },
+      ];
     }
 
     if (typeof valor === 'string') {
@@ -355,19 +389,32 @@ export function normalizarContenidoTexto(
           allowSpanStyles: true,
         }).map((p) => ({
           align: normalizeTextAlign(p.align, safeAlign),
+          listStyle: normalizeListStyle(p.listStyle, safeListStyle),
           runs: p.runs,
         }));
       }
-      return createParagraphsFromPlainText(valor, safeDefaults, safeAlign);
+      return createParagraphsFromPlainText(valor, safeDefaults, safeAlign, safeListStyle);
     }
 
     if (Array.isArray(valor)) {
       if (valor.length === 0) {
-        return [{ align: safeAlign, runs: [makeRun('', safeDefaults)] }];
+        return [
+          {
+            align: safeAlign,
+            listStyle: safeListStyle,
+            runs: [makeRun('', safeDefaults)],
+          },
+        ];
       }
       const firstValid = valor.find((item) => item && typeof item === 'object');
       if (!firstValid) {
-        return [{ align: safeAlign, runs: [makeRun('', safeDefaults)] }];
+        return [
+          {
+            align: safeAlign,
+            listStyle: safeListStyle,
+            runs: [makeRun('', safeDefaults)],
+          },
+        ];
       }
       // Soporta tanto arreglo de párrafos ({ runs: [...] }) como arreglo plano de tramos ({ text: '...' })
       if (Array.isArray((firstValid as Partial<RichTextParagraph>).runs)) {
@@ -375,7 +422,8 @@ export function normalizarContenidoTexto(
           valor as RichTextParagraph[],
           safeDefaults,
           safeAlign,
-          () => normalizeParagraphs(valor, safeDefaults, safeAlign)
+          safeListStyle,
+          () => normalizeParagraphs(valor, safeDefaults, safeAlign, safeListStyle)
         );
       }
       if (typeof (firstValid as Partial<TextRun>).text === 'string') {
@@ -388,9 +436,20 @@ export function normalizarContenidoTexto(
               sanitizeRunMath(r.math)
             )
           );
-        return normalizeParagraphs([{ align: safeAlign, runs }], safeDefaults, safeAlign);
+        return normalizeParagraphs(
+          [{ align: safeAlign, listStyle: safeListStyle, runs }],
+          safeDefaults,
+          safeAlign,
+          safeListStyle
+        );
       }
-      return [{ align: safeAlign, runs: [makeRun('', safeDefaults)] }];
+      return [
+        {
+          align: safeAlign,
+          listStyle: safeListStyle,
+          runs: [makeRun('', safeDefaults)],
+        },
+      ];
     }
 
     if (typeof valor === 'object') {
@@ -401,12 +460,18 @@ export function normalizarContenidoTexto(
           ? objDefaults
           : safeDefaults;
       const objAlign = normalizeTextAlign(obj.align, safeAlign);
+      const objListStyle = normalizeListStyle(obj.listStyle, safeListStyle);
 
       if (Array.isArray(obj.paragraphs) && obj.paragraphs.length > 0) {
-        return normalizeParagraphs(obj.paragraphs, mergedDefaults, objAlign);
+        return normalizeParagraphs(obj.paragraphs, mergedDefaults, objAlign, objListStyle);
       }
       if (Array.isArray(obj.runs)) {
-        return normalizeParagraphs([{ align: objAlign, runs: obj.runs }], mergedDefaults, objAlign);
+        return normalizeParagraphs(
+          [{ align: objAlign, listStyle: objListStyle, runs: obj.runs }],
+          mergedDefaults,
+          objAlign,
+          objListStyle
+        );
       }
       if (typeof obj.html === 'string') {
         return parseSanitizedHtmlToParagraphs(obj.html, obj.html, mergedDefaults, {
@@ -414,17 +479,23 @@ export function normalizarContenidoTexto(
         });
       }
       if (typeof obj.content === 'string') {
-        return normalizarContenidoTexto(obj.content, mergedDefaults, objAlign);
+        return normalizarContenidoTexto(obj.content, mergedDefaults, objAlign, objListStyle);
       }
       if (typeof obj.text === 'string') {
-        return normalizarContenidoTexto(obj.text, mergedDefaults, objAlign);
+        return normalizarContenidoTexto(obj.text, mergedDefaults, objAlign, objListStyle);
       }
     }
   } catch {
     // Nunca propaga excepciones ante estructuras corruptas
   }
 
-  return [{ align: safeAlign, runs: [makeRun('', safeDefaults)] }];
+  return [
+    {
+      align: safeAlign,
+      listStyle: safeListStyle,
+      runs: [makeRun('', safeDefaults)],
+    },
+  ];
 }
 
 // Garantiza que un TextObject disponga de párrafos válidos (sin mutar el original y nunca lanza)
@@ -433,13 +504,20 @@ export function ensureTextParagraphs(
 ): RichTextParagraph[] {
   const defaults = getDefaultRunStyle(obj);
   const safeAlign = normalizeTextAlign(obj?.align, 'left');
+  const safeListStyle = normalizeListStyle(obj?.listStyle, 'none');
   if (!obj || typeof obj !== 'object') {
-    return [{ align: safeAlign, runs: [makeRun('', defaults)] }];
+    return [
+      {
+        align: safeAlign,
+        listStyle: safeListStyle,
+        runs: [makeRun('', defaults)],
+      },
+    ];
   }
   if (Array.isArray(obj.paragraphs) && obj.paragraphs.length > 0) {
-    return normalizarContenidoTexto(obj.paragraphs, defaults, safeAlign);
+    return normalizarContenidoTexto(obj.paragraphs, defaults, safeAlign, safeListStyle);
   }
-  return normalizarContenidoTexto(obj.content, defaults, safeAlign);
+  return normalizarContenidoTexto(obj.content, defaults, safeAlign, safeListStyle);
 }
 
 // Resuelve el modo de ancho de un cuadro de texto (cajas antiguas sin información se tratan como 'auto')
@@ -454,6 +532,23 @@ export function resolveTextWidthMode(
   }
   // Retrocompatibilidad: cajas anteriores sin widthMode ni autoWidth se tratan como 'auto'
   return 'auto';
+}
+
+export function deriveAggregateListStyle(
+  paragraphs: RichTextParagraph[],
+  fallback: ParagraphListStyle = 'none'
+): ParagraphListStyle {
+  if (!Array.isArray(paragraphs) || paragraphs.length === 0) {
+    return normalizeListStyle(fallback, 'none');
+  }
+  const first = normalizeListStyle(paragraphs[0]?.listStyle, 'none');
+  if (first === 'none') return 'none';
+  for (let i = 1; i < paragraphs.length; i += 1) {
+    if (normalizeListStyle(paragraphs[i]?.listStyle, 'none') !== first) {
+      return 'none';
+    }
+  }
+  return first;
 }
 
 // Migra un TextObject antiguo (texto plano con formato global) al modelo de párrafos y tramos
@@ -480,8 +575,7 @@ export function migrateTextObject(obj: TextObject): TextObject {
       typeof obj?.backgroundColor === 'string' && obj.backgroundColor.trim()
         ? obj.backgroundColor
         : 'transparent',
-    listStyle:
-      obj?.listStyle === 'bullet' || obj?.listStyle === 'numbered' ? obj.listStyle : 'none',
+    listStyle: deriveAggregateListStyle(normalized, normalizeListStyle(obj?.listStyle, 'none')),
     widthMode: resolvedMode,
     autoWidth: resolvedMode === 'auto',
     lang:
@@ -531,17 +625,19 @@ export function loadPreMigrationBackup(projectId: string): WhiteboardProject | n
 export function repairCorruptedTextObject(obj: Partial<TextObject> & { id: string }): TextObject {
   const defaults = getDefaultRunStyle(obj);
   const safeAlign = normalizeTextAlign(obj?.align, 'left');
+  const safeListStyle = normalizeListStyle(obj?.listStyle, 'none');
   const paragraphs = normalizarContenidoTexto(
     Array.isArray(obj?.paragraphs) && obj.paragraphs.length > 0 ? obj.paragraphs : obj?.content,
     defaults,
-    safeAlign
+    safeAlign,
+    safeListStyle
   );
   const plain = paragraphsToPlainText(paragraphs);
   const safeText = plain.length > 0 ? plain : '';
   const safeParagraphs =
     safeText.length > 0
       ? paragraphs
-      : [{ align: safeAlign, runs: [makeRun('', defaults)] }];
+      : [{ align: safeAlign, listStyle: safeListStyle, runs: [makeRun('', defaults)] }];
 
   return {
     id: obj.id,
@@ -569,8 +665,7 @@ export function repairCorruptedTextObject(obj: Partial<TextObject> & { id: strin
       typeof obj.backgroundColor === 'string' && obj.backgroundColor.trim()
         ? obj.backgroundColor
         : 'transparent',
-    listStyle:
-      obj.listStyle === 'bullet' || obj.listStyle === 'numbered' ? obj.listStyle : 'none',
+    listStyle: deriveAggregateListStyle(safeParagraphs, safeListStyle),
     widthMode: resolveTextWidthMode(obj),
     autoWidth: resolveTextWidthMode(obj) === 'auto',
     lang:
@@ -892,6 +987,7 @@ export function getSelectionStyleSummary(
     const merged = resolveRunStyle({ ...base, ...(pendingStyle || {}) }, defaults);
     const pos = flatOffsetToParagraphPos(paragraphs, start);
     const pAlign = normalizeTextAlign(paragraphs[pos.paragraphIndex]?.align, 'left');
+    const pListStyle = normalizeListStyle(paragraphs[pos.paragraphIndex]?.listStyle, 'none');
     return {
       bold: merged.bold,
       italic: merged.italic,
@@ -900,6 +996,7 @@ export function getSelectionStyleSummary(
       color: merged.color,
       fontFamily: merged.fontFamily,
       align: pAlign,
+      listStyle: pListStyle,
       isCollapsed: true,
     };
   }
@@ -961,6 +1058,16 @@ export function getSelectionStyleSummary(
     }
   }
 
+  const firstListStyle = normalizeListStyle(paragraphs[touchedIdx[0]]?.listStyle, 'none');
+  let listStyle: MixedOr<ParagraphListStyle> = firstListStyle;
+  for (let i = 1; i < touchedIdx.length; i++) {
+    const ls = normalizeListStyle(paragraphs[touchedIdx[i]]?.listStyle, 'none');
+    if (ls !== listStyle) {
+      listStyle = 'mixed';
+      break;
+    }
+  }
+
   return {
     bold,
     italic,
@@ -969,6 +1076,7 @@ export function getSelectionStyleSummary(
     color,
     fontFamily,
     align,
+    listStyle,
     isCollapsed: false,
   };
 }
@@ -1122,6 +1230,37 @@ export function applyParagraphAlignToRange(
   return normalizeParagraphs(next, defaults);
 }
 
+// Aplica estilo de lista únicamente a los párrafos tocados por la selección o cursor
+export function applyParagraphListStyleToRange(
+  paragraphs: RichTextParagraph[],
+  selection: TextSelectionRange,
+  listStyle: ParagraphListStyle,
+  defaults: ResolvedTextRunStyle
+): RichTextParagraph[] {
+  const safeListStyle = normalizeListStyle(listStyle, 'none');
+  const touched = new Set(getTouchedParagraphIndices(paragraphs, selection));
+  const next = paragraphs.map((p, idx) =>
+    touched.has(idx) ? { ...p, listStyle: safeListStyle } : p
+  );
+  return normalizeParagraphs(next, defaults);
+}
+
+// Alterna viñetas o numeración sobre los párrafos tocados por la selección o cursor:
+// si todos los párrafos tocados ya tienen ese estilo lo quita ('none'), de lo contrario aplica el estilo objetivo.
+export function toggleParagraphListStyleInRange(
+  paragraphs: RichTextParagraph[],
+  selection: TextSelectionRange,
+  targetStyle: 'bullet' | 'numbered',
+  defaults: ResolvedTextRunStyle
+): RichTextParagraph[] {
+  const touched = getTouchedParagraphIndices(paragraphs, selection);
+  const allMatchTarget =
+    touched.length > 0 &&
+    touched.every((idx) => normalizeListStyle(paragraphs[idx]?.listStyle, 'none') === targetStyle);
+  const nextStyle: ParagraphListStyle = allMatchTarget ? 'none' : targetStyle;
+  return applyParagraphListStyleToRange(paragraphs, selection, nextStyle, defaults);
+}
+
 // Aplica un estilo en línea a TODO el contenido de todos los párrafos (cuando el objeto está seleccionado sin editar texto)
 export function applyStyleToAllParagraphs(
   paragraphs: RichTextParagraph[],
@@ -1152,13 +1291,29 @@ export function applyAlignToAllParagraphs(
   );
 }
 
-// Divide un párrafo en dos en un offset local conservando los estilos y la alineación
+// Aplica un estilo de lista a todos los párrafos del cuadro de texto
+export function applyListStyleToAllParagraphs(
+  paragraphs: RichTextParagraph[],
+  listStyle: ParagraphListStyle,
+  defaults: ResolvedTextRunStyle
+): RichTextParagraph[] {
+  const safeListStyle = normalizeListStyle(listStyle, 'none');
+  return normalizeParagraphs(
+    paragraphs.map((p) => ({ ...p, listStyle: safeListStyle })),
+    defaults,
+    'left',
+    safeListStyle
+  );
+}
+
+// Divide un párrafo en dos en un offset local conservando los estilos, la alineación y el tipo de lista
 function splitParagraphAtLocalOffset(
   paragraph: RichTextParagraph,
   localOffset: number,
   defaults: ResolvedTextRunStyle
 ): { before: RichTextParagraph; after: RichTextParagraph } {
   const align = normalizeTextAlign(paragraph.align, 'left');
+  const listStyle = normalizeListStyle(paragraph.listStyle, 'none');
   const beforeRuns: TextRun[] = [];
   const afterRuns: TextRun[] = [];
   let acc = 0;
@@ -1196,10 +1351,12 @@ function splitParagraphAtLocalOffset(
   return {
     before: {
       align,
+      listStyle,
       runs: beforeRuns.length > 0 ? beforeRuns : [makeRun('', lastBeforeStyle)],
     },
     after: {
       align,
+      listStyle,
       runs: afterRuns.length > 0 ? afterRuns : [makeRun('', lastBeforeStyle)],
     },
   };
@@ -1243,6 +1400,7 @@ export function removeRangeFromParagraphs(
 
   const mergedParagraph: RichTextParagraph = {
     align: head.align,
+    listStyle: head.listStyle,
     runs: mergedRuns,
   };
 
@@ -1281,6 +1439,7 @@ export function insertTextAtRange(
     const insertedRun = makeRun(lines[0], activeStyle);
     const updatedP: RichTextParagraph = {
       align: targetP.align,
+      listStyle: targetP.listStyle,
       runs: [...before.runs, insertedRun, ...after.runs],
     };
     const next = [
@@ -1299,7 +1458,7 @@ export function insertTextAtRange(
     if (idx === 0) runs.push(...before.runs);
     runs.push(makeRun(line, activeStyle));
     if (idx === lines.length - 1) runs.push(...after.runs);
-    return { align: targetP.align, runs };
+    return { align: targetP.align, listStyle: targetP.listStyle, runs };
   });
 
   const next = [
@@ -1376,6 +1535,7 @@ export function replaceRangeWithMathRun(
   const mathRun = makeRun(INLINE_MATH_PLACEHOLDER, resolveRunStyle(activeStyle, defaults), safeMath);
   const updatedP: RichTextParagraph = {
     align: targetP.align,
+    listStyle: targetP.listStyle,
     runs: [...before.runs, mathRun, ...after.runs],
   };
   const next = [
@@ -1389,7 +1549,7 @@ export function replaceRangeWithMathRun(
   };
 }
 
-// Inserta párrafos enriquecidos (por ejemplo desde pegado HTML sanitizado) preservando la alineación del párrafo destino
+// Inserta párrafos enriquecidos (por ejemplo desde pegado HTML sanitizado) preservando la alineación/lista del párrafo destino o del contenido pegado
 export function insertParagraphsAtRange(
   paragraphs: RichTextParagraph[],
   selection: TextSelectionRange,
@@ -1408,13 +1568,19 @@ export function insertParagraphsAtRange(
     pos.localOffset,
     defaults
   );
+  const targetIsEmpty = targetP.runs.reduce((s, r) => s + r.text.length, 0) === 0;
 
   const plainInsertedLen = paragraphsToPlainText(inserted).length;
 
   if (inserted.length === 1) {
+    const ins0 = inserted[0];
     const updatedP: RichTextParagraph = {
-      align: targetP.align,
-      runs: [...before.runs, ...inserted[0].runs, ...after.runs],
+      align: targetIsEmpty && ins0.align ? ins0.align : targetP.align,
+      listStyle:
+        ins0.listStyle && ins0.listStyle !== 'none'
+          ? ins0.listStyle
+          : targetP.listStyle,
+      runs: [...before.runs, ...ins0.runs, ...after.runs],
     };
     const next = [
       ...afterDelete.paragraphs.slice(0, pos.paragraphIndex),
@@ -1433,7 +1599,13 @@ export function insertParagraphsAtRange(
     runs.push(...p.runs);
     if (idx === inserted.length - 1) runs.push(...after.runs);
     return {
-      align: targetP.align,
+      align: idx === 0 && !targetIsEmpty ? targetP.align : p.align || targetP.align,
+      listStyle:
+        p.listStyle && p.listStyle !== 'none'
+          ? p.listStyle
+          : idx === 0
+          ? targetP.listStyle
+          : p.listStyle || targetP.listStyle,
       runs,
     };
   });
@@ -1579,7 +1751,7 @@ function extractInlineStylePatch(
   let nextColor = prev.color;
   let nextFontFamily = prev.fontFamily;
 
-  if (allowSpanStyles && (tag === 'SPAN' || tag === 'P' || tag === 'DIV')) {
+  if (allowSpanStyles && (tag === 'SPAN' || tag === 'P' || tag === 'DIV' || tag === 'LI')) {
     const sizeMatch = inlineStyle.match(/font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)px/i);
     if (sizeMatch) {
       nextFontSize = clampTextFontSize(Number.parseFloat(sizeMatch[1]));
@@ -1606,7 +1778,18 @@ function extractInlineStylePatch(
   };
 }
 
-// Analiza HTML sanitizado: limita a etiquetas seguras (negrita, cursiva, subrayado, spans con estilo opcional y saltos de párrafo)
+function extractInlineTextAlign(inlineStyle: string, attrAlign?: string | null): TextAlign | undefined {
+  if (attrAlign && VALID_ALIGNS.has(attrAlign.trim().toLowerCase() as TextAlign)) {
+    return attrAlign.trim().toLowerCase() as TextAlign;
+  }
+  const m = inlineStyle.match(/text-align\s*:\s*(left|center|right|justify)/i);
+  if (m) {
+    return m[1].toLowerCase() as TextAlign;
+  }
+  return undefined;
+}
+
+// Analiza HTML sanitizado: limita a etiquetas seguras (negrita, cursiva, subrayado, listas UL/OL/LI, alineación, spans con estilo opcional y saltos de párrafo)
 export function parseSanitizedHtmlToParagraphs(
   html: string,
   plainFallback: string,
@@ -1651,7 +1834,7 @@ export function parseSanitizedHtmlToParagraphs(
         }
       };
 
-      const walk = (node: Node, st: PasteInlineStyleState) => {
+      const walk = (node: Node, st: PasteInlineStyleState, listCtx: ParagraphListStyle) => {
         if (node.nodeType === 3) {
           appendText(node.textContent || '', st);
           return;
@@ -1685,14 +1868,43 @@ export function parseSanitizedHtmlToParagraphs(
         const inlineStyle = el.getAttribute('style') || '';
         const nextState = extractInlineStylePatch(inlineStyle, st, tag, allowSpanStyles);
 
+        if (tag === 'UL' || tag === 'OL') {
+          const nextListCtx: ParagraphListStyle = tag === 'OL' ? 'numbered' : 'bullet';
+          if (resultParagraphs[resultParagraphs.length - 1].runs.length > 0) {
+            pushNewLine();
+          }
+          for (let i = 0; i < el.childNodes.length; i++) {
+            walk(el.childNodes[i], nextState, nextListCtx);
+          }
+          if (resultParagraphs[resultParagraphs.length - 1].runs.length > 0) {
+            pushNewLine();
+          }
+          return;
+        }
+
         const isBlock = BLOCK_TAGS.has(tag);
-        const currentP = resultParagraphs[resultParagraphs.length - 1];
-        if (isBlock && currentP.runs.length > 0) {
+        if (isBlock && resultParagraphs[resultParagraphs.length - 1].runs.length > 0) {
           pushNewLine();
+        }
+        if (isBlock) {
+          const targetP = resultParagraphs[resultParagraphs.length - 1];
+          const parsedAlign = extractInlineTextAlign(
+            inlineStyle,
+            el.getAttribute('data-rt-align') || el.getAttribute('align')
+          );
+          if (parsedAlign) {
+            targetP.align = parsedAlign;
+          }
+          const attrListStyle = el.getAttribute('data-list-style');
+          if (attrListStyle && VALID_LIST_STYLES.has(attrListStyle as ParagraphListStyle)) {
+            targetP.listStyle = attrListStyle as ParagraphListStyle;
+          } else if (tag === 'LI') {
+            targetP.listStyle = listCtx !== 'none' ? listCtx : 'bullet';
+          }
         }
 
         for (let i = 0; i < el.childNodes.length; i++) {
-          walk(el.childNodes[i], nextState);
+          walk(el.childNodes[i], nextState, listCtx);
         }
 
         if (isBlock && resultParagraphs[resultParagraphs.length - 1].runs.length > 0) {
@@ -1700,14 +1912,18 @@ export function parseSanitizedHtmlToParagraphs(
         }
       };
 
-      walk(doc.body, {
-        bold: safeBase.bold,
-        italic: safeBase.italic,
-        underline: safeBase.underline,
-        fontSize: safeBase.fontSize,
-        color: safeBase.color,
-        fontFamily: safeBase.fontFamily,
-      });
+      walk(
+        doc.body,
+        {
+          bold: safeBase.bold,
+          italic: safeBase.italic,
+          underline: safeBase.underline,
+          fontSize: safeBase.fontSize,
+          color: safeBase.color,
+          fontFamily: safeBase.fontFamily,
+        },
+        'none'
+      );
 
       while (
         resultParagraphs.length > 1 &&
@@ -1752,6 +1968,7 @@ function parseSanitizedHtmlLightweight(
       fontFamily: baseStyle.fontFamily,
     },
   ];
+  const listStack: ParagraphListStyle[] = [];
 
   const tokenRegex = /(<\/?[a-zA-Z0-9]+(?:\s[^>]*)?>)|([^<]+)/g;
   let match: RegExpExecArray | null;
@@ -1800,6 +2017,21 @@ function parseSanitizedHtmlLightweight(
         continue;
       }
 
+      if (tag === 'UL' || tag === 'OL') {
+        if (isClosing) {
+          if (paragraphs[paragraphs.length - 1].runs.length > 0) {
+            paragraphs.push({ runs: [] });
+          }
+          if (listStack.length > 0) listStack.pop();
+        } else if (!isSelfClosing) {
+          if (paragraphs[paragraphs.length - 1].runs.length > 0) {
+            paragraphs.push({ runs: [] });
+          }
+          listStack.push(tag === 'OL' ? 'numbered' : 'bullet');
+        }
+        continue;
+      }
+
       if (isClosing) {
         if (BLOCK_TAGS.has(tag) && paragraphs[paragraphs.length - 1].runs.length > 0) {
           paragraphs.push({ runs: [] });
@@ -1811,9 +2043,19 @@ function parseSanitizedHtmlLightweight(
       const prev = stack[stack.length - 1];
       const styleMatch = tagToken.match(/style\s*=\s*(['"])([\s\S]*?)\1/i);
       const inlineStyle = styleMatch?.[2] || '';
+      const alignMatch = tagToken.match(/data-rt-align\s*=\s*(['"])([\s\S]*?)\1/i);
 
-      if (BLOCK_TAGS.has(tag) && paragraphs[paragraphs.length - 1].runs.length > 0) {
-        paragraphs.push({ runs: [] });
+      if (BLOCK_TAGS.has(tag)) {
+        if (paragraphs[paragraphs.length - 1].runs.length > 0) {
+          paragraphs.push({ runs: [] });
+        }
+        const curP = paragraphs[paragraphs.length - 1];
+        const parsedAlign = extractInlineTextAlign(inlineStyle, alignMatch?.[2]);
+        if (parsedAlign) curP.align = parsedAlign;
+        if (tag === 'LI') {
+          const activeList = listStack[listStack.length - 1] || 'bullet';
+          curP.listStyle = activeList;
+        }
       }
 
       if (!isSelfClosing) {
@@ -1840,13 +2082,20 @@ export function syncTextObjectFromParagraphs(
   extraPatch?: Partial<TextObject>
 ): TextObject {
   const defaults = getDefaultRunStyle(obj);
-  const normalized = normalizeParagraphs(paragraphs, defaults, obj.align);
+  const normalized = normalizeParagraphs(
+    paragraphs,
+    defaults,
+    obj.align,
+    normalizeListStyle(obj.listStyle, 'none')
+  );
   const plain = paragraphsToPlainText(normalized);
   const firstRun = resolveRunStyle(normalized[0]?.runs[0], defaults);
   const firstAlign = normalizeTextAlign(normalized[0]?.align, obj.align);
+  const aggregateListStyle = deriveAggregateListStyle(normalized, 'none');
 
   return {
     ...obj,
+    listStyle: aggregateListStyle,
     ...extraPatch,
     content: plain,
     paragraphs: normalized,

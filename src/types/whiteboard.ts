@@ -222,9 +222,13 @@ export interface TextRun extends TextRunStyle {
   math?: TextRunMath;
 }
 
-// Párrafo de texto enriquecido con alineación propia y lista de tramos
+// Estilo de lista por párrafo
+export type ParagraphListStyle = 'none' | 'bullet' | 'numbered';
+
+// Párrafo de texto enriquecido con alineación propia, estilo de lista y lista de tramos
 export interface RichTextParagraph {
   align?: TextAlign;
+  listStyle?: ParagraphListStyle;
   runs: TextRun[];
 }
 

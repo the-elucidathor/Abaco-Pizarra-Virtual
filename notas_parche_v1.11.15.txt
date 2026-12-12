@@ -1,0 +1,37 @@
+Ábaco Pizarra Virtual — Notas de parche v1.11.15
+================================================
+
+Primera parte: Formato enriquecido integral en recuadros de texto
+-----------------------------------------------------------------
+1. Listas con viñetas y listas numeradas por párrafo:
+   - Soporte real de viñetas (disc) y numeración (decimal) con sangría proporcional al tamaño de fuente tanto en modo edición (RichTextEditor) como en el lienzo estático (RichTextViewer), bloques personalizados y exportación vectorial a PDF.
+   - Aplicación precisa sobre selecciones parciales (una o varias líneas/párrafos) o sobre todo el recuadro, conservando familia tipográfica, tamaño y color en los marcadores.
+
+2. Alineación horizontal y justificado consistente:
+   - Soporte completo para izquierda, centro, derecha y justificado (text-align: justify con text-align-last: left para no estirar la última línea de cada párrafo).
+   - Paridad visual 1:1 entre edición activa, vista estática del lienzo y exportación a PDF.
+
+3. Sincronización de barra superior de texto e inspector:
+   - Detección fiel de estados uniformes o mixtos sobre selecciones parciales o recuadros completos (fuente, tamaño, negrita, cursiva, subrayado, alineación, justificado y tipo de lista) sin perder el foco ni la selección activa.
+
+Segunda parte: Contorno acoplado al contenido y pegado directo en el lienzo
+---------------------------------------------------------------------------
+1. Sincronización automática de altura, contorno y manejadores en recuadros de texto:
+   - Al estrechar o ensanchar horizontalmente un recuadro con sus manejadores laterales/esquinas, el recuadro azul de selección, sus 8 puntos de control y el pivote de rotación recalculan su altura en tiempo real (pointermove y pointerup) para acompañar exactamente las líneas resultantes.
+   - Al escribir, borrar líneas, cambiar fuente o tamaño (A-/A+), alternar viñetas/numeración o justificar texto, la caja crece o se contrae automáticamente hasta el mínimo de contenido sin dejar espacio muerto ni recortar párrafos.
+   - Mantenimiento coherente de hitbox, límites ajustados, grupos, bloques personalizados y cotas asociativas vinculadas.
+
+2. Pegado directo inteligente de texto sobre el lienzo:
+   - Al presionar Ctrl+V / Cmd+V sobre la pizarra sin un cuadro de texto activo (priorizando copias internas recientes de Ábaco, tablas e imágenes cuando corresponda), se crea automáticamente un nuevo cuadro de texto en la coordenada del último clic/cursor o en el centro visible.
+   - Nuevo menú contextual de clic derecho sobre zonas vacías de la pizarra con acceso directo a "Pegar texto", "Pegar sin formato" e inserción rápida exactamente en la coordenada del puntero (adaptado dinámicamente a los 9 temas de la aplicación).
+   - Limpieza inteligente de HTML externo (eliminando fondos blancos, fuentes externas y estilos basura) conservando saltos de línea, estructura de listas y caracteres especiales técnicos/matemáticos (Δ, α, β, γ, θ, λ, μ, σ, Ø, ±, ≈, ≤, ≥, °, ×, ·, m², kN/m).
+   - Ancho inicial equilibrado: mínimo legible (~216 px) para textos cortos y máximo equilibrado (~520 px o ancho útil de hoja fija Carta/A4), respetando márgenes del formato de página cuando aplica.
+
+Lista de verificación final (v1.11.15)
+--------------------------------------
+- [x] Viñetas y enumeración visibles con sangría correcta en editor, lienzo estático, bloques y PDF.
+- [x] Justificado y alineaciones por párrafo consistentes en selecciones parciales y recuadro completo.
+- [x] Caja de selección, 8 manejadores y altura acoplados en tiempo real al ancho y contenido (crece y encoge sin espacio muerto).
+- [x] Pegado directo con Ctrl+V / Cmd+V y clic derecho ("Pegar texto" / "Pegar sin formato") en zona vacía del lienzo.
+- [x] Preservación integral de símbolos técnicos/matemáticos y reajuste dentro de hojas de tamaño limitado (Carta/A4).
+- [x] Versión actualizada a 1.11.15 en package.json (conservando main: electron/main.cjs) y src/version.ts.

@@ -1615,7 +1615,8 @@ export function scaleCanvasObjectInBox(
     const paragraphs = normalizarContenidoTexto(
       Array.isArray(txt.paragraphs) && txt.paragraphs.length > 0 ? txt.paragraphs : txt.content,
       defaults,
-      safeAlign
+      safeAlign,
+      txt.listStyle || 'none'
     );
     const nextParagraphs = scaleTextFontSizes
       ? paragraphs.map((p) => ({

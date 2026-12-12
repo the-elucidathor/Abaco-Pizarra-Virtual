@@ -204,6 +204,71 @@ export function measureTextHostTightLocalBox(
       }
     }
 
+    // Incluir el margen izquierdo visual del marcador ::marker en elementos de lista (<li>)
+    const listItems = Array.from(hostEl.querySelectorAll<HTMLElement>('li[data-rt-p]'));
+    for (let i = 0; i < listItems.length; i++) {
+      const li = listItems[i];
+      const liAlign = (li.getAttribute('data-rt-align') || li.style.textAlign || 'left').toLowerCase();
+      const parentList = li.parentElement;
+      const listKind = li.getAttribute('data-list-style') || (parentList?.tagName === 'OL' ? 'numbered' : 'bullet');
+      const fsRaw = Number.parseFloat(li.style.fontSize || '') || obj.fontSize || 16;
+      const markerExtent =
+        liAlign === 'center' || liAlign === 'right'
+          ? 0
+          : Math.max(10, Math.min(36, fsRaw * (listKind === 'numbered' ? 1.45 : 1.1)));
+      if (!isRotated && hostRect && hostRect.width > 0.5 && hostRect.height > 0.5) {
+        const liRect = li.getBoundingClientRect();
+        if (liRect.height > 0.5) {
+          const lx1 = Math.max(0, (liRect.left - hostRect.left) / measuredZoom - markerExtent);
+          const ly1 = (liRect.top - hostRect.top) / measuredZoom;
+          const ly2 = (liRect.bottom - hostRect.top) / measuredZoom;
+          if (lx1 < minX) minX = lx1;
+          if (ly1 < minY) minY = ly1;
+          if (ly2 > maxY) maxY = ly2;
+          if (parentList) {
+            const ulRect = parentList.getBoundingClientRect();
+            const ulLeft = Math.max(0, (ulRect.left - hostRect.left) / measuredZoom);
+            if (ulLeft < minX && ulLeft >= 0) {
+              minX = Math.max(ulLeft, lx1);
+            }
+          }
+          foundAny = true;
+        }
+      } else {
+        const lr = getLocalOffsetRectRelativeToHost(li, hostEl);
+        if (lr) {
+          const lx1 = Math.max(0, lr.left - markerExtent);
+          if (lx1 < minX) minX = lx1;
+          if (lr.top < minY) minY = lr.top;
+          if (lr.bottom > maxY) maxY = lr.bottom;
+          foundAny = true;
+        }
+      }
+    }
+
+    // Incluir verticalmente líneas vacías explícitas (p. ej. párrafos vacíos tras Enter) sin ensanchar el ancho ceñido
+    if (foundAny) {
+      const emptySpans = Array.from(hostEl.querySelectorAll<HTMLElement>('[data-rt-empty="1"]'));
+      for (let i = 0; i < emptySpans.length; i++) {
+        const es = emptySpans[i];
+        if (!isRotated && hostRect && hostRect.width > 0.5 && hostRect.height > 0.5) {
+          const er = es.getBoundingClientRect();
+          if (er.height > 0.5) {
+            const ely1 = (er.top - hostRect.top) / measuredZoom;
+            const ely2 = (er.bottom - hostRect.top) / measuredZoom;
+            if (ely1 < minY) minY = ely1;
+            if (ely2 > maxY) maxY = ely2;
+          }
+        } else {
+          const lr = getLocalOffsetRectRelativeToHost(es, hostEl);
+          if (lr) {
+            if (lr.top < minY) minY = lr.top;
+            if (lr.bottom > maxY) maxY = lr.bottom;
+          }
+        }
+      }
+    }
+
     if (!foundAny) {
       const emptySpan = hostEl.querySelector<HTMLElement>('[data-rt-empty="1"]');
       if (emptySpan) {

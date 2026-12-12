@@ -62,6 +62,7 @@ import {
 import { TextObjectErrorBoundary } from './TextObjectErrorBoundary';
 import {
   type SelectionStyleSummary,
+  applyListStyleToAllParagraphs,
   createParagraphsFromPlainText,
   getDefaultRunStyle,
   normalizarContenidoTexto,
@@ -389,6 +390,7 @@ interface CanvasStageProps {
   onFirstFixedSheetWheel?: () => void;
   // V1.11.8-9 / V1.11.8-1: Coordenada de puntero por ref para pegado en cursor y pegado en menú contextual
   onCursorWorldChange?: (worldPos: Point2D | null) => void;
+  onCanvasClickWorldPos?: (worldPos: Point2D) => void;
   onContextMenuWorldPos?: (worldPos: Point2D | null) => void;
   canPaste?: boolean;
   clearTableCellSelectionVersion?: number;
@@ -581,6 +583,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   hasOpenModal = false,
   onFirstFixedSheetWheel,
   onCursorWorldChange,
+  onCanvasClickWorldPos,
   onContextMenuWorldPos,
   canPaste = false,
   clearTableCellSelectionVersion = 0,
@@ -601,6 +604,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const [isBlockDragOver, setIsBlockDragOver] = useState(false);
   const [dimOverrideDraft, setDimOverrideDraft] = useState('');
   const [elementMenuAnchor, setElementMenuAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [boardContextAnchor, setBoardContextAnchor] = useState<{ x: number; y: number } | null>(null);
   const [areaDrag, setAreaDrag] = useState<{
     startClient: Point2D;
     currentClient: Point2D;
@@ -611,6 +615,20 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const [, setTextTightVersion] = useState(0);
   const handleTextTightBoundsMeasured = useCallback(() => {
     setTextTightVersion((v) => v + 1);
+  }, []);
+  // V1.11.15: Sincroniza la altura persistida del TextObject con su altura real de contenido fuera de edición
+  const onUpdateObjectsRef = useRef(onUpdateObjects);
+  onUpdateObjectsRef.current = onUpdateObjects;
+  const stableSyncTextHeight = useCallback((id: string, nextHeight: number) => {
+    const safeH = Math.max(28, Math.ceil(nextHeight));
+    onUpdateObjectsRef.current(
+      [id],
+      (o) =>
+        o.type === 'text' && Math.abs((Number.isFinite(o.height) ? o.height : 0) - safeH) > 1
+          ? { ...o, height: safeH }
+          : o,
+      false
+    );
   }, []);
   const hasInlineEditorOpen = Boolean(
     editingTextId || editingEquationId || editingDimensionId || (editingTableId && editingTableCell)
@@ -948,9 +966,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     };
   }, [forceResetInteraction]);
 
-  // Cierra menú contextual de elemento si cambia selección, herramienta, modo de edición o interacción
+  // Cierra menú contextual de elemento o pizarra si cambia selección, herramienta, modo de edición o interacción
   useEffect(() => {
     setElementMenuAnchor(null);
+    setBoardContextAnchor(null);
   }, [
     selectedIds,
     activeTool,
@@ -967,6 +986,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     onInteractionActiveChange?.(interaction.mode !== 'none');
     if (interaction.mode !== 'none') {
       setElementMenuAnchor(null);
+      setBoardContextAnchor(null);
     }
   }, [interaction.mode, onInteractionActiveChange]);
 
@@ -1094,6 +1114,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setElementMenuAnchor(null);
+        setBoardContextAnchor(null);
       }
 
       if (e.key === 'Escape' && areaExportMode) {
@@ -1584,6 +1605,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     setElementMenuAnchor(null);
+    setBoardContextAnchor(null);
     // V1.11.9-17: Limpieza defensiva si quedó una interacción huérfana previa sin soltar
     if (interactionModeRef.current !== 'none') {
       forceResetInteraction();
@@ -1634,6 +1656,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     if (e.button !== 0) return;
+
+    onCanvasClickWorldPos?.(world);
 
     // Colocación interactiva de tabla donde el usuario haga clic
     if (pendingTableSize && onPlacePendingTable) {
@@ -2413,6 +2437,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }
 
       let enforcedMinTextHeight = resizeTextMinHeightRef.current;
+      let liveMeasuredTextHeight: number | null = null;
       const objHost = stageRef.current?.querySelector(
         `[data-canvas-obj-id="${interaction.targetId}"]`
       ) as HTMLElement | null;
@@ -2420,8 +2445,38 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         '[data-rt-content-measure="true"]'
       ) as HTMLElement | null;
       if (measureEl) {
-        // V1.11.10-2: Evita inflar +4 px la altura mínima al redimensionar texto
-        enforcedMinTextHeight = Math.max(28, Math.ceil(measureEl.offsetHeight));
+        const clampedPreviewW = Math.max(24, nextW);
+        const prevHostW = objHost ? objHost.style.width : '';
+        const prevHostMinW = objHost ? objHost.style.minWidth : '';
+        const prevHostMaxW = objHost ? objHost.style.maxWidth : '';
+        const prevHostMinH = objHost ? objHost.style.minHeight : '';
+        const prevMeasureW = measureEl.style.width;
+        const prevMeasureMinW = measureEl.style.minWidth;
+        const prevMeasureMaxW = measureEl.style.maxWidth;
+        try {
+          const wPx = `${clampedPreviewW}px`;
+          if (objHost) {
+            objHost.style.width = wPx;
+            objHost.style.minWidth = '0px';
+            objHost.style.maxWidth = 'none';
+            objHost.style.minHeight = '28px';
+          }
+          measureEl.style.width = wPx;
+          measureEl.style.minWidth = '0px';
+          measureEl.style.maxWidth = 'none';
+          liveMeasuredTextHeight = Math.max(28, Math.ceil(measureEl.offsetHeight));
+          enforcedMinTextHeight = liveMeasuredTextHeight;
+        } finally {
+          if (objHost) {
+            objHost.style.width = prevHostW;
+            objHost.style.minWidth = prevHostMinW;
+            objHost.style.maxWidth = prevHostMaxW;
+            objHost.style.minHeight = prevHostMinH;
+          }
+          measureEl.style.width = prevMeasureW;
+          measureEl.style.minWidth = prevMeasureMinW;
+          measureEl.style.maxWidth = prevMeasureMaxW;
+        }
       }
 
       onUpdateObjects(
@@ -2460,23 +2515,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             };
           }
           if (updatedBase.type === 'text') {
-            // V1.11.10-2: Permite ajustar ancho hasta 24 px para etiquetas o ecuaciones compactas
-            const clampedW = Math.max(24, nextW);
-            const clampedH = Math.max(enforcedMinTextHeight, nextH);
-            const adjustedY =
-              dir.includes('n') && clampedH > nextH
-                ? init.y + (init.height - clampedH)
-                : nextY;
-            const adjustedX =
-              dir.includes('w') && clampedW > nextW
-                ? init.x + (init.width - clampedW)
-                : nextX;
+            // V1.11.15: Altura acoplada en tiempo real al contenido real al ensanchar/estrechar (crece y encoge sin espacio muerto)
             const touchedWidth = dir.includes('e') || dir.includes('w');
+            const clampedW = Math.max(24, nextW);
+            const clampedH = liveMeasuredTextHeight ?? Math.max(28, enforcedMinTextHeight);
+            const adjustedX = dir.includes('w')
+              ? snapValue(init.x + (init.width - clampedW), gSize, board.snapToGrid, snapOffsetX)
+              : init.x;
+            const adjustedY = dir.includes('n')
+              ? init.y + (init.height - clampedH)
+              : init.y;
             const nextMode = touchedWidth ? 'fixed' : resolveTextWidthMode(updatedBase);
             return {
               ...updatedBase,
-              x: snapValue(adjustedX, gSize, board.snapToGrid, snapOffsetX),
-              y: snapValue(adjustedY, gSize, board.snapToGrid, getSnapOffsetYForWorld(adjustedY)),
+              x: adjustedX,
+              y: adjustedY,
               width: clampedW,
               height: clampedH,
               widthMode: nextMode,
@@ -3428,14 +3481,25 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           '[data-rt-content-measure="true"]'
         ) as HTMLElement | null;
         if (measureEl) {
-          // V1.11.10-2: Evita inflar +4 px la altura mínima al finalizar redimensionamiento de texto
-          const finalMinH = Math.max(28, Math.ceil(measureEl.offsetHeight));
+          const finalH = Math.max(28, Math.ceil(measureEl.offsetHeight));
+          const resizeDir = interaction.handleDir || '';
+          const initSnap = interaction.initialObjects?.[targetId];
           onUpdateObjects(
             [targetId],
-            (o) =>
-              o.type === 'text' && o.height < finalMinH
-                ? { ...o, height: finalMinH }
-                : o,
+            (o) => {
+              if (o.type !== 'text') return o;
+              if (Math.abs((Number.isFinite(o.height) ? o.height : 0) - finalH) <= 1) {
+                return o;
+              }
+              return {
+                ...o,
+                height: finalH,
+                y:
+                  resizeDir.includes('n') && initSnap
+                    ? initSnap.y + (initSnap.height - finalH)
+                    : o.y,
+              };
+            },
             false
           );
         }
@@ -3582,6 +3646,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (e.button !== 0) return;
 
     setElementMenuAnchor(null);
+    setBoardContextAnchor(null);
     e.stopPropagation();
 
     let nextSelected: string[];
@@ -3828,8 +3893,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         ? Math.max(64, hostEl?.offsetWidth ?? obj.width)
         : obj.width;
     const measuredHeight =
-      obj.type === 'text'
-        ? Math.max(obj.height, hostEl?.offsetHeight ?? obj.height)
+      obj.type === 'text' && measureEl
+        ? Math.max(28, Math.ceil(measureEl.offsetHeight))
+        : obj.type === 'text'
+        ? Math.max(28, hostEl?.offsetHeight ?? obj.height)
         : obj.height;
 
     const normalizedTbl = obj.type === 'table' ? normalizarTabla(obj) : null;
@@ -3889,6 +3956,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (e.button !== 0) return;
     e.stopPropagation();
     setElementMenuAnchor(null);
+    setBoardContextAnchor(null);
     if (isObjLocked(obj)) return;
     const world = screenToWorld(e.clientX, e.clientY);
     stageRef.current?.setPointerCapture(e.pointerId);
@@ -3923,6 +3991,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (e.button !== 0) return;
     e.stopPropagation();
     setElementMenuAnchor(null);
+    setBoardContextAnchor(null);
     const unlockedMembers = selectedVisibleObjects.filter((o) => !isObjLocked(o));
     if (unlockedMembers.length === 0) return;
     const world = screenToWorld(e.clientX, e.clientY);
@@ -3951,6 +4020,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (e.button !== 0) return;
     e.stopPropagation();
     setElementMenuAnchor(null);
+    setBoardContextAnchor(null);
     const unlockedMembers = selectedVisibleObjects.filter((o) => !isObjLocked(o));
     if (unlockedMembers.length === 0) return;
     const world = screenToWorld(e.clientX, e.clientY);
@@ -4124,6 +4194,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     e.stopPropagation();
     if (isObjLocked(obj)) return;
     setElementMenuAnchor(null);
+    setBoardContextAnchor(null);
     const world = screenToWorld(e.clientX, e.clientY);
     stageRef.current?.setPointerCapture(e.pointerId);
     hasMovedRef.current = false;
@@ -4640,7 +4711,48 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     e.stopPropagation();
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return false;
+    setBoardContextAnchor(null);
     setElementMenuAnchor({
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+    });
+    return true;
+  };
+
+  const tryOpenEmptyBoardContextMenu = (e: React.MouseEvent): boolean => {
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('[contenteditable="true"], textarea, input, select')) {
+      return false;
+    }
+    const world = screenToWorld(e.clientX, e.clientY);
+    onContextMenuWorldPos?.(world);
+    const isPointCommandActive = Boolean(
+      cadSession.activeCommand ||
+        cadSession.pickingOrigin ||
+        arrayPickMode ||
+        pendingTableSize ||
+        pendingMarkerKind ||
+        areaExportMode ||
+        activeTool !== 'select'
+    );
+    if (isPointCommandActive || interaction.mode !== 'none') {
+      return false;
+    }
+    const tightHit = findTopTightHitDomAware(
+      e.clientX,
+      e.clientY,
+      world,
+      e.shiftKey
+    );
+    if (tightHit) {
+      return false;
+    }
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    setElementMenuAnchor(null);
+    setBoardContextAnchor({
       x: e.clientX - rect.left,
       y: e.clientY - rect.top,
     });
@@ -4654,8 +4766,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       if (targetEl?.closest('[contenteditable="true"], textarea, input, select')) {
         return;
       }
+      if (tryOpenEmptyBoardContextMenu(e)) {
+        return;
+      }
       e.preventDefault();
       setElementMenuAnchor(null);
+      setBoardContextAnchor(null);
     }
   };
 
@@ -4720,7 +4836,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         ? obj.paragraphs
         : obj?.content,
       defaults,
-      safeAlign
+      safeAlign,
+      obj.listStyle || 'none'
     );
     const resolveTextColor = (color: string) =>
       obj.backgroundColor === 'transparent' ? resolveDisplayStrokeColor(color) : color;
@@ -4757,7 +4874,20 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             onChangeListStyle={(nextListStyle) => {
               onUpdateObjects(
                 [obj.id],
-                (o) => ({ ...(o as TextObject), listStyle: nextListStyle }),
+                (o) => {
+                  const t = o as TextObject;
+                  const tDefaults = getDefaultRunStyle(t);
+                  const baseParas = normalizarContenidoTexto(
+                    Array.isArray(t.paragraphs) && t.paragraphs.length > 0 ? t.paragraphs : t.content,
+                    tDefaults,
+                    normalizeTextAlign(t.align, 'left'),
+                    t.listStyle || 'none'
+                  );
+                  return syncTextObjectFromParagraphs(
+                    t,
+                    applyListStyleToAllParagraphs(baseParas, nextListStyle, tDefaults)
+                  );
+                },
                 true
               );
               requestAnimationFrame(() => activeRichTextEditorRef?.current?.focus());
@@ -4775,9 +4905,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             onAutoSizeChange={({ width, height }) => {
               const curHeight = Number.isFinite(obj.height) ? obj.height : 40;
               const curWidth = Number.isFinite(obj.width) ? obj.width : 160;
-              const nextHeight = isAuto
-                ? Math.max(40, height)
-                : Math.max(curHeight, height);
+              const nextHeight = Math.max(28, height);
               const nextWidth =
                 isAuto && width !== undefined ? Math.max(64, width) : curWidth;
 
@@ -5115,9 +5243,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         if (tryOpenSelectionContextMenu(e)) {
           return;
         }
+        if (tryOpenEmptyBoardContextMenu(e)) {
+          return;
+        }
         e.preventDefault();
         onContextMenuWorldPos?.(screenToWorld(e.clientX, e.clientY));
         setElementMenuAnchor(null);
+        setBoardContextAnchor(null);
       }}
       onPointerEnter={() => onCanvasPointerActivity?.(true)}
       onPointerLeave={() => {
@@ -5682,6 +5814,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                   equationEditorRef={equationEditorRef}
                   activeRichTextEditorRef={activeRichTextEditorRef}
                   onTextTightBoundsMeasured={handleTextTightBoundsMeasured}
+                  onSyncTextHeight={stableSyncTextHeight}
                   onObjectPointerDown={stableObjectPointerDown}
                   onObjectDoubleClick={stableObjectDoubleClick}
                   onObjectContextMenu={stableObjectContextMenu}
@@ -5771,6 +5904,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                       equationEditorRef={equationEditorRef}
                       activeRichTextEditorRef={activeRichTextEditorRef}
                       onTextTightBoundsMeasured={handleTextTightBoundsMeasured}
+                      onSyncTextHeight={stableSyncTextHeight}
                       onObjectPointerDown={stableObjectPointerDown}
                       onObjectDoubleClick={stableObjectDoubleClick}
                       onObjectContextMenu={stableObjectContextMenu}
@@ -5922,6 +6056,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           equationEditorRef={equationEditorRef}
           activeRichTextEditorRef={activeRichTextEditorRef}
           onTextTightBoundsMeasured={handleTextTightBoundsMeasured}
+          onSyncTextHeight={stableSyncTextHeight}
           onObjectPointerDown={stableObjectPointerDown}
           onObjectDoubleClick={stableObjectDoubleClick}
           onObjectContextMenu={stableObjectContextMenu}
@@ -6966,7 +7101,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       <CanvasContextMenu
         selectedObjects={selectedVisibleObjects}
         elementMenuAnchor={elementMenuAnchor}
+        boardContextAnchor={boardContextAnchor}
         onCloseElementMenu={() => setElementMenuAnchor(null)}
+        onCloseBoardMenu={() => setBoardContextAnchor(null)}
         stageSize={stageSize}
         hidden={
           interaction.mode !== 'none' ||

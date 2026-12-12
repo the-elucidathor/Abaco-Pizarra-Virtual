@@ -224,7 +224,8 @@ const ReadOnlyTablePreview: React.FC<{
                     ? cell.paragraphs
                     : cell?.content || '',
                   defaults,
-                  cellAlign
+                  cellAlign,
+                  cell?.listStyle || 'none'
                 );
                 return (
                   <td
@@ -720,7 +721,8 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
           ? txt.paragraphs
           : txt?.content,
         defaults,
-        safeAlign
+        safeAlign,
+        txt.listStyle || 'none'
       );
       const resolveTextColor = (color: string) =>
         txt.backgroundColor === 'transparent' ? resolveDisplayColor(color) : color;

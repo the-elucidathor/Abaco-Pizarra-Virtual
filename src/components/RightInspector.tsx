@@ -128,6 +128,7 @@ import type { SpellcheckLanguage, TextAlign } from '../types/whiteboard';
 import {
   type SelectionStyleSummary,
   applyAlignToAllParagraphs,
+  applyListStyleToAllParagraphs,
   applyStyleToAllParagraphs,
   clampTextFontSize,
   createParagraphsFromPlainText,
@@ -2363,7 +2364,8 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       ? single.paragraphs
                       : single.content,
                     textDefaults,
-                    single.align || 'left'
+                    single.align || 'left',
+                    single.listStyle || 'none'
                   );
                   const safeContent =
                     typeof single.content === 'string'
@@ -2440,6 +2442,32 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       const nextP = applyAlignToAllParagraphs(
                         ensureTextParagraphs(t),
                         al,
+                        getDefaultRunStyle(t)
+                      );
+                      return syncTextObjectFromParagraphs(t, nextP);
+                    });
+                  };
+
+                  const applyTextListStyle = (
+                    target: 'toggle-bullet' | 'toggle-numbered',
+                    restoreFocus = false
+                  ) => {
+                    if (isEditingThisText && props.activeRichTextEditorRef?.current) {
+                      props.activeRichTextEditorRef.current.applyListStyle(target, {
+                        restoreFocus,
+                      });
+                      return;
+                    }
+                    const targetKind = target === 'toggle-bullet' ? 'bullet' : 'numbered';
+                    props.onUpdateObjects([single.id], (o) => {
+                      const t = o as TextObject;
+                      const paras = ensureTextParagraphs(t);
+                      const allMatch =
+                        paras.length > 0 &&
+                        paras.every((p) => (p.listStyle || 'none') === targetKind);
+                      const nextP = applyListStyleToAllParagraphs(
+                        paras,
+                        allMatch ? 'none' : targetKind,
                         getDefaultRunStyle(t)
                       );
                       return syncTextObjectFromParagraphs(t, nextP);
@@ -2613,39 +2641,39 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() =>
-                              props.onUpdateObjects([single.id], (o) => ({
-                                ...(o as TextObject),
-                                listStyle:
-                                  (o as TextObject).listStyle === 'bullet' ? 'none' : 'bullet',
-                              }))
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => applyTextListStyle('toggle-bullet', isEditingThisText)}
+                            className={`p-1.5 rounded border ${styleBtnCls(
+                              textSummary.listStyle === 'bullet'
+                                ? true
+                                : textSummary.listStyle === 'mixed'
+                                ? 'mixed'
+                                : false
+                            )}`}
+                            title={
+                              textSummary.listStyle === 'mixed'
+                                ? 'Viñetas mixtas — clic para aplicar'
+                                : 'Viñetas'
                             }
-                            className={`p-1.5 rounded border ${
-                              single.listStyle === 'bullet'
-                                ? 'bg-blue-600 text-white border-blue-600'
-                                : 'border-slate-300 dark:border-slate-700'
-                            }`}
-                            title="Viñetas"
                           >
                             <List className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
-                              props.onUpdateObjects([single.id], (o) => ({
-                                ...(o as TextObject),
-                                listStyle:
-                                  (o as TextObject).listStyle === 'numbered'
-                                    ? 'none'
-                                    : 'numbered',
-                              }))
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => applyTextListStyle('toggle-numbered', isEditingThisText)}
+                            className={`p-1.5 rounded border ${styleBtnCls(
+                              textSummary.listStyle === 'numbered'
+                                ? true
+                                : textSummary.listStyle === 'mixed'
+                                ? 'mixed'
+                                : false
+                            )}`}
+                            title={
+                              textSummary.listStyle === 'mixed'
+                                ? 'Lista numerada mixta — clic para aplicar'
+                                : 'Lista numerada'
                             }
-                            className={`p-1.5 rounded border ${
-                              single.listStyle === 'numbered'
-                                ? 'bg-blue-600 text-white border-blue-600'
-                                : 'border-slate-300 dark:border-slate-700'
-                            }`}
-                            title="Lista numerada"
                           >
                             <ListOrdered className="w-3.5 h-3.5" />
                           </button>
@@ -2668,11 +2696,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                               type="button"
                               onMouseDown={(e) => e.preventDefault()}
                               onClick={() => applyTextAlign(al, isEditingThisText)}
-                              title={
-                                al === 'justify' && resolveTextWidthMode(single) === 'auto'
-                                  ? 'Justificar (Ctrl+J) — desactiva ancho automático para ver efecto'
-                                  : label
-                              }
+                              title={label}
                               className={`p-1.5 rounded border ${
                                 textSummary.align === al
                                   ? 'bg-blue-600 text-white border-blue-600'
@@ -2834,6 +2858,8 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                   const displayCellUnderline =
                     liveSummary?.underline ?? batchSummary?.underline ?? false;
                   const displayCellAlign = liveSummary?.align ?? batchSummary?.align ?? 'left';
+                  const displayCellListStyle =
+                    liveSummary?.listStyle ?? batchSummary?.listStyle ?? 'none';
                   const displayCellColor =
                     liveSummary?.color ?? batchSummary?.color ?? safeTable.color;
 
@@ -3238,6 +3264,58 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                                       ? 'theme-accent-btn border-transparent'
                                       : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
                                   }`}
+                                  title={tip}
+                                >
+                                  <Icon className="w-3.5 h-3.5" />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="opacity-75 text-[11px]">Listas</span>
+                            <div className="flex items-center gap-1">
+                              {(
+                                [
+                                  ['bullet', 'toggle-bullet', List, 'Lista con viñetas'],
+                                  ['numbered', 'toggle-numbered', ListOrdered, 'Lista numerada'],
+                                ] as const
+                              ).map(([mode, toggleMode, Icon, tip]) => (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => {
+                                    if (
+                                      isEditingSingleCell &&
+                                      props.activeRichTextEditorRef?.current
+                                    ) {
+                                      props.activeRichTextEditorRef.current.applyListStyle(
+                                        toggleMode,
+                                        { restoreFocus: true }
+                                      );
+                                    } else {
+                                      const nextListStyle =
+                                        displayCellListStyle === mode ? 'none' : mode;
+                                      props.onUpdateObjects(
+                                        [single.id],
+                                        (o) =>
+                                          applyFormattingToTableCells(
+                                            normalizarTabla(o as TableObject),
+                                            validSelectedCells,
+                                            { listStyle: nextListStyle }
+                                          ),
+                                        true
+                                      );
+                                    }
+                                  }}
+                                  className={`p-1 rounded border ${toggleBtnCls(
+                                    displayCellListStyle === mode
+                                      ? true
+                                      : displayCellListStyle === 'mixed'
+                                      ? 'mixed'
+                                      : false
+                                  )}`}
                                   title={tip}
                                 >
                                   <Icon className="w-3.5 h-3.5" />

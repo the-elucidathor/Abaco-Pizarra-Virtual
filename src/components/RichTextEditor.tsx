@@ -21,6 +21,7 @@ import {
   Underline,
 } from 'lucide-react';
 import type {
+  ParagraphListStyle,
   RichTextParagraph,
   SpellcheckLanguage,
   TextAlign,
@@ -37,6 +38,7 @@ import {
   type TextSelectionRange,
   applyInlineStyleToRange,
   applyParagraphAlignToRange,
+  applyParagraphListStyleToRange,
   flatOffsetToParagraphPos,
   getCaretRunStyle,
   getSelectionStyleSummary,
@@ -44,6 +46,7 @@ import {
   insertTextAtRange,
   isMathRun,
   normalizarContenidoTexto,
+  normalizeListStyle,
   normalizeParagraphs,
   normalizeTextAlign,
   paragraphsToPlainText,
@@ -56,6 +59,7 @@ import {
   sanitizeStoredFontSize,
   stepFontSizeInRange,
   stepFontSizeValue,
+  toggleParagraphListStyleInRange,
 } from '../utils/richText';
 // V1.11.10-1: Historial interno de editores para Deshacer/Rehacer local sin afectar el historial global del lienzo
 import {
@@ -166,6 +170,10 @@ export interface RichTextEditorHandle {
   ) => void;
   stepFontSize: (delta: number, options?: { restoreFocus?: boolean }) => void;
   applyAlign: (align: TextAlign, options?: { restoreFocus?: boolean }) => void;
+  applyListStyle: (
+    listStyle: ParagraphListStyle | 'toggle-bullet' | 'toggle-numbered',
+    options?: { restoreFocus?: boolean }
+  ) => void;
   insertOrUpdateMath: (
     math: TextRunMath,
     options?: {
@@ -214,6 +222,49 @@ export interface RichTextViewerProps {
   className?: string;
 }
 
+interface ParagraphRenderGroup {
+  kind: ParagraphListStyle;
+  items: Array<{ p: RichTextParagraph; pIdx: number }>;
+}
+
+function groupParagraphsForRender(
+  paragraphs: RichTextParagraph[],
+  fallbackListStyle: ParagraphListStyle
+): ParagraphRenderGroup[] {
+  const groups: ParagraphRenderGroup[] = [];
+  paragraphs.forEach((p, pIdx) => {
+    const kind = normalizeListStyle(p?.listStyle, fallbackListStyle);
+    const prev = groups[groups.length - 1];
+    if (prev && prev.kind === kind && kind !== 'none') {
+      prev.items.push({ p, pIdx });
+    } else {
+      groups.push({ kind, items: [{ p, pIdx }] });
+    }
+  });
+  return groups;
+}
+
+function computeListPaddingPx(
+  kind: 'bullet' | 'numbered',
+  items: Array<{ p: RichTextParagraph }>,
+  defaults: ResolvedTextRunStyle,
+  scale = 1
+): number {
+  let maxFs = defaults.fontSize;
+  for (const { p } of items) {
+    const firstRun = Array.isArray(p?.runs) && p.runs.length > 0 ? p.runs[0] : { text: '' };
+    const st = resolveRunStyle(firstRun, defaults);
+    if (st.fontSize > maxFs) maxFs = st.fontSize;
+  }
+  const scaledFs = maxFs * scale;
+  if (kind === 'bullet') {
+    return Math.max(12, Math.round(scaledFs * 1.45 * 10) / 10);
+  }
+  const digits = String(Math.max(1, items.length)).length;
+  const mult = digits >= 3 ? 2.45 : digits === 2 ? 2.05 : 1.65;
+  return Math.max(14, Math.round(scaledFs * mult * 10) / 10);
+}
+
 // OPT: 2.6 — Visor memorizado de texto enriquecido por párrafos y tramos (sin edición)
 export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
   paragraphs,
@@ -237,8 +288,8 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
   // V1.11.9-15: Tamaño mínimo 5 px también al escalar visor de celda
   const scaledPx = (px: number) => `${Math.max(5, Math.round(px * safeScale * 10) / 10)}px`;
   const normalized = useMemo(
-    () => normalizarContenidoTexto(paragraphs, defaults, defaultAlign),
-    [paragraphs, defaults, defaultAlign]
+    () => normalizarContenidoTexto(paragraphs, defaults, defaultAlign, listStyle),
+    [paragraphs, defaults, defaultAlign, listStyle]
   );
 
   const mapColor = useCallback(
@@ -277,6 +328,72 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
     isMathRun(normalized[0].runs[0]) &&
     Boolean(normalized[0].runs[0].math?.displayMode);
 
+  const renderParagraphInner = (p: RichTextParagraph) => {
+    const safeRuns = Array.isArray(p?.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
+    const isEmpty =
+      safeRuns.length === 1 && safeRuns[0].text.length === 0 && !isMathRun(safeRuns[0]);
+    const firstStyle = resolveRunStyle(safeRuns[0], defaults);
+    if (isEmpty) {
+      return (
+        <span
+          data-rt-empty="1"
+          style={{
+            fontFamily: getTextFontCss(firstStyle.fontFamily),
+            fontSize: scaledPx(firstStyle.fontSize),
+          }}
+        >
+          {'\u200B'}
+        </span>
+      );
+    }
+    return safeRuns.map((run, rIdx) => {
+      const st = resolveRunStyle(run, defaults);
+      if (isMathRun(run) && run.math) {
+        const isBlockMath = Boolean(run.math.displayMode);
+        return (
+          <span
+            key={rIdx}
+            data-rt-math="1"
+            className={`katex-canvas-node ${
+              isBlockMath
+                ? `flex justify-center w-full ${isSingleBlockMathOnly ? 'my-0' : 'my-0.5'}`
+                : 'inline-flex align-middle mx-0.5'
+            }`}
+            style={{
+              fontFamily: getTextFontCss(st.fontFamily),
+              fontSize: scaledPx(st.fontSize),
+              color: mapColor(st.color),
+            }}
+            dangerouslySetInnerHTML={{
+              __html: renderMathHtml(run.math.latex, isBlockMath),
+            }}
+          />
+        );
+      }
+      return (
+        <span
+          key={rIdx}
+          data-rt-r={rIdx}
+          style={{
+            fontFamily: getTextFontCss(st.fontFamily),
+            fontSize: scaledPx(st.fontSize),
+            fontWeight: st.bold ? 700 : 400,
+            fontStyle: st.italic ? 'italic' : 'normal',
+            textDecoration: st.underline ? 'underline' : 'none',
+            color: mapColor(st.color),
+          }}
+        >
+          {run.text}
+        </span>
+      );
+    });
+  };
+
+  const renderGroups = useMemo(
+    () => groupParagraphsForRender(normalized, normalizeListStyle(listStyle, 'none')),
+    [normalized, listStyle]
+  );
+
   return (
     <div
       className={`w-full ${compactCell ? 'min-h-0' : 'min-h-full rounded'} ${className}`}
@@ -287,7 +404,7 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
       {/* El borde transparente de 2px iguala exactamente la caja del RichTextEditor para evitar saltos al entrar/salir de edición */}
       <div
         data-rt-content-measure="true"
-        className={`box-border ${
+        className={`rt-viewer-surface box-border ${
           compactTight
             ? 'border border-transparent px-0.5 py-0 leading-none'
             : `border-2 border-transparent ${
@@ -307,21 +424,63 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
             : {}),
         }}
       >
-        {normalized.map((p, pIdx) => {
-          const storedAlign = normalizeTextAlign(p?.align, defaultAlign);
-          // Si el ancho es automático y el texto aún no ocupa todo el ancho máximo, la justificación no se aprecia hasta fijar ancho
-          const visualAlign: TextAlign =
-            autoWidth && storedAlign === 'justify' ? 'left' : storedAlign;
-          const safeRuns = Array.isArray(p?.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
-          const isEmpty =
-            safeRuns.length === 1 && safeRuns[0].text.length === 0 && !isMathRun(safeRuns[0]);
-          const firstStyle = resolveRunStyle(safeRuns[0], defaults);
-          const prefix =
-            listStyle === 'bullet' ? '• ' : listStyle === 'numbered' ? `${pIdx + 1}. ` : '';
+        {renderGroups.map((group, gIdx) => {
+          if (group.kind === 'bullet' || group.kind === 'numbered') {
+            const ListTag = group.kind === 'numbered' ? 'ol' : 'ul';
+            const padLeft = computeListPaddingPx(group.kind, group.items, defaults, safeScale);
+            return (
+              <ListTag
+                key={`g-${gIdx}`}
+                className={group.kind === 'numbered' ? 'rt-list-ol' : 'rt-list-ul'}
+                style={{ paddingLeft: `${padLeft}px` }}
+              >
+                {group.items.map(({ p, pIdx }) => {
+                  const visualAlign = normalizeTextAlign(p?.align, defaultAlign);
+                  const safeRuns =
+                    Array.isArray(p?.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
+                  const firstStyle = resolveRunStyle(safeRuns[0], defaults);
+                  const firstTextRun = safeRuns.find((r) => !isMathRun(r));
+                  const markerStyle = firstTextRun
+                    ? resolveRunStyle(firstTextRun, defaults)
+                    : firstStyle;
+                  return (
+                    <li
+                      key={pIdx}
+                      data-rt-p={pIdx}
+                      data-list-style={group.kind}
+                      data-rt-align={visualAlign}
+                      style={
+                        {
+                          margin: 0,
+                          padding: 0,
+                          textAlign: visualAlign,
+                          textAlignLast: visualAlign === 'justify' ? 'left' : undefined,
+                          minHeight: compactTight ? '1em' : '1.35em',
+                          color: mapColor(markerStyle.color),
+                          fontFamily: getTextFontCss(firstStyle.fontFamily),
+                          fontSize: scaledPx(firstStyle.fontSize),
+                          '--rt-prefix-font': getTextFontCss(markerStyle.fontFamily),
+                          '--rt-prefix-size': scaledPx(markerStyle.fontSize),
+                          '--rt-prefix-color': mapColor(markerStyle.color),
+                        } as React.CSSProperties
+                      }
+                    >
+                      {renderParagraphInner(p)}
+                    </li>
+                  );
+                })}
+              </ListTag>
+            );
+          }
 
+          const { p, pIdx } = group.items[0];
+          const visualAlign = normalizeTextAlign(p?.align, defaultAlign);
           return (
             <div
               key={pIdx}
+              data-rt-p={pIdx}
+              data-list-style="none"
+              data-rt-align={visualAlign}
               style={{
                 margin: 0,
                 padding: 0,
@@ -330,71 +489,7 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
                 minHeight: compactTight ? '1em' : '1.35em',
               }}
             >
-              {prefix && (
-                <span
-                  data-rt-prefix="1"
-                  style={{
-                    fontFamily: getTextFontCss(firstStyle.fontFamily),
-                    fontSize: scaledPx(firstStyle.fontSize),
-                    color: mapColor(firstStyle.color),
-                  }}
-                >
-                  {prefix}
-                </span>
-              )}
-              {isEmpty ? (
-                <span
-                  data-rt-empty="1"
-                  style={{
-                    fontFamily: getTextFontCss(firstStyle.fontFamily),
-                    fontSize: scaledPx(firstStyle.fontSize),
-                  }}
-                >
-                  {'\u200B'}
-                </span>
-              ) : (
-                safeRuns.map((run, rIdx) => {
-                  const st = resolveRunStyle(run, defaults);
-                  if (isMathRun(run) && run.math) {
-                    const isBlockMath = Boolean(run.math.displayMode);
-                    return (
-                      <span
-                        key={rIdx}
-                        data-rt-math="1"
-                        className={`katex-canvas-node ${
-                          isBlockMath
-                            ? `flex justify-center w-full ${isSingleBlockMathOnly ? 'my-0' : 'my-0.5'}`
-                            : 'inline-flex align-middle mx-0.5'
-                        }`}
-                        style={{
-                          fontFamily: getTextFontCss(st.fontFamily),
-                          fontSize: scaledPx(st.fontSize),
-                          color: mapColor(st.color),
-                        }}
-                        dangerouslySetInnerHTML={{
-                          __html: renderMathHtml(run.math.latex, isBlockMath),
-                        }}
-                      />
-                    );
-                  }
-                  return (
-                    <span
-                      key={rIdx}
-                      data-rt-r={rIdx}
-                      style={{
-                        fontFamily: getTextFontCss(st.fontFamily),
-                        fontSize: scaledPx(st.fontSize),
-                        fontWeight: st.bold ? 700 : 400,
-                        fontStyle: st.italic ? 'italic' : 'normal',
-                        textDecoration: st.underline ? 'underline' : 'none',
-                        color: mapColor(st.color),
-                      }}
-                    >
-                      {run.text}
-                    </span>
-                  );
-                })
-              )}
+              {renderParagraphInner(p)}
             </div>
           );
         })}
@@ -458,8 +553,44 @@ function summariesEqual(a: SelectionStyleSummary | null, b: SelectionStyleSummar
     String(a.color).toLowerCase() === String(b.color).toLowerCase() &&
     a.fontFamily === b.fontFamily &&
     a.align === b.align &&
+    a.listStyle === b.listStyle &&
     a.isCollapsed === b.isCollapsed
   );
+}
+
+// Obtiene en orden de documento los bloques de párrafo (incluyendo <li> dentro de <ul>/<ol>)
+function getEditableBlockElements(container: HTMLElement): HTMLElement[] {
+  const blocks: HTMLElement[] = [];
+  for (let i = 0; i < container.childNodes.length; i++) {
+    const ch = container.childNodes[i];
+    if (ch.nodeType !== 1) continue;
+    const el = ch as HTMLElement;
+    const tag = el.tagName.toUpperCase();
+    if (tag === 'UL' || tag === 'OL') {
+      for (let j = 0; j < el.childNodes.length; j++) {
+        const sub = el.childNodes[j];
+        if (sub.nodeType !== 1) continue;
+        const subEl = sub as HTMLElement;
+        const subTag = subEl.tagName.toUpperCase();
+        if (
+          subEl.hasAttribute('data-rt-p') ||
+          subTag === 'LI' ||
+          subTag === 'DIV' ||
+          subTag === 'P'
+        ) {
+          blocks.push(subEl);
+        }
+      }
+    } else if (
+      el.hasAttribute('data-rt-p') ||
+      tag === 'DIV' ||
+      tag === 'P' ||
+      tag === 'LI'
+    ) {
+      blocks.push(el);
+    }
+  }
+  return blocks;
 }
 
 // Genera firma estable para comparar si el contenido o formato visual cambió externamente
@@ -501,18 +632,7 @@ function collectSpellcheckRangesFromDom(
   lang: SpellcheckLanguage
 ): MisspelledDomEntry[] {
   const entries: MisspelledDomEntry[] = [];
-  const children = Array.from(container.childNodes);
-  const blockNodes: HTMLElement[] = [];
-
-  for (const ch of children) {
-    if (ch.nodeType === 1) {
-      const el = ch as HTMLElement;
-      const tag = el.tagName.toUpperCase();
-      if (el.hasAttribute('data-rt-p') || tag === 'DIV' || tag === 'P') {
-        blockNodes.push(el);
-      }
-    }
-  }
+  const blockNodes = getEditableBlockElements(container);
 
   const blocks = blockNodes.length > 0 ? blockNodes : [container];
   let flatCursor = 0;
@@ -660,20 +780,30 @@ function readStyleFromElement(
   );
 }
 
-// Lee párrafos y tramos directamente del DOM no controlado sin perder estilo ni alineación
+// Lee párrafos y tramos directamente del DOM no controlado sin perder estilo, alineación ni tipo de lista
 function readParagraphsFromEditableDom(
   container: HTMLElement,
   defaults: ResolvedTextRunStyle,
   defaultAlign: TextAlign,
-  emptyFallbackStyle?: ResolvedTextRunStyle
+  emptyFallbackStyle?: ResolvedTextRunStyle,
+  defaultListStyle: ParagraphListStyle = 'none'
 ): RichTextParagraph[] {
   const safeDefaults = resolveRunStyle(defaults, defaults);
   const safeEmptyStyle = emptyFallbackStyle
     ? resolveRunStyle(emptyFallbackStyle, safeDefaults)
     : safeDefaults;
   const safeDefaultAlign = normalizeTextAlign(defaultAlign, 'left');
-  const blockNodes: HTMLElement[] = [];
+  const safeDefaultList = normalizeListStyle(defaultListStyle, 'none');
+  const blockEntries: Array<{ el: HTMLElement; listStyle: ParagraphListStyle }> = [];
   let looseNodes: Node[] = [];
+
+  const flushLooseNodes = () => {
+    if (looseNodes.length === 0) return;
+    const wrapper = document.createElement('div');
+    looseNodes.forEach((n) => wrapper.appendChild(n.cloneNode(true)));
+    blockEntries.push({ el: wrapper, listStyle: 'none' });
+    looseNodes = [];
+  };
 
   const collectRunsFromNode = (
     node: Node,
@@ -717,14 +847,38 @@ function readParagraphsFromEditableDom(
     if (child.nodeType === 1) {
       const el = child as HTMLElement;
       const tag = el.tagName.toUpperCase();
-      if (el.hasAttribute('data-rt-p') || tag === 'DIV' || tag === 'P') {
-        if (looseNodes.length > 0) {
-          const wrapper = document.createElement('div');
-          looseNodes.forEach((n) => wrapper.appendChild(n.cloneNode(true)));
-          blockNodes.push(wrapper);
-          looseNodes = [];
+      if (tag === 'UL' || tag === 'OL') {
+        flushLooseNodes();
+        const containerList: ParagraphListStyle = tag === 'OL' ? 'numbered' : 'bullet';
+        for (let j = 0; j < el.childNodes.length; j++) {
+          const sub = el.childNodes[j];
+          if (sub.nodeType !== 1) continue;
+          const subEl = sub as HTMLElement;
+          const subTag = subEl.tagName.toUpperCase();
+          if (
+            subEl.hasAttribute('data-rt-p') ||
+            subTag === 'LI' ||
+            subTag === 'DIV' ||
+            subTag === 'P'
+          ) {
+            const lsAttr = subEl.getAttribute('data-list-style');
+            const ls = lsAttr
+              ? normalizeListStyle(lsAttr, containerList)
+              : containerList;
+            blockEntries.push({ el: subEl, listStyle: ls });
+          }
         }
-        blockNodes.push(el);
+        continue;
+      }
+      if (el.hasAttribute('data-rt-p') || tag === 'DIV' || tag === 'P' || tag === 'LI') {
+        flushLooseNodes();
+        const lsAttr = el.getAttribute('data-list-style');
+        const ls = lsAttr
+          ? normalizeListStyle(lsAttr, 'none')
+          : tag === 'LI'
+          ? 'bullet'
+          : 'none';
+        blockEntries.push({ el, listStyle: ls });
         continue;
       }
     }
@@ -733,7 +887,7 @@ function readParagraphsFromEditableDom(
 
   const parsed: RichTextParagraph[] = [];
 
-  for (const block of blockNodes) {
+  for (const { el: block, listStyle: blkListStyle } of blockEntries) {
     const alignAttr =
       block.getAttribute('data-rt-align') || block.style.textAlign || safeDefaultAlign;
     const align = normalizeTextAlign(alignAttr, safeDefaultAlign);
@@ -746,7 +900,7 @@ function readParagraphsFromEditableDom(
         : safeEmptyStyle;
       runs.push({ text: '', ...emptyStyle });
     }
-    parsed.push({ align, runs });
+    parsed.push({ align, listStyle: blkListStyle, runs });
   }
 
   if (looseNodes.length > 0) {
@@ -756,11 +910,12 @@ function readParagraphsFromEditableDom(
     }
     parsed.push({
       align: safeDefaultAlign,
+      listStyle: 'none',
       runs: runs.length > 0 ? runs : [{ text: '', ...safeEmptyStyle }],
     });
   }
 
-  return normalizeParagraphs(parsed, safeEmptyStyle, safeDefaultAlign);
+  return normalizeParagraphs(parsed, safeEmptyStyle, safeDefaultAlign, safeDefaultList);
 }
 
 // Mide la longitud lógica en el modelo de un nodo DOM (tratando cada ecuación embebida como 1 carácter atómico)
@@ -853,23 +1008,36 @@ function readDomSelectionRange(
     }
 
     const getOffsetForPoint = (targetNode: Node, targetOffset: number): number => {
-      const children = Array.from(container.childNodes);
-      if (targetNode === container) {
-        let acc = 0;
-        const limit = Math.min(targetOffset, children.length);
-        for (let i = 0; i < limit; i++) {
-          acc += measureDomNodeLength(children[i]) + (i < limit - 1 ? 1 : 0);
+      const pBlocks = getEditableBlockElements(container);
+      const activeBlocks = pBlocks.length > 0 ? pBlocks : [container];
+
+      if (
+        targetNode === container ||
+        (targetNode.nodeType === 1 &&
+          ((targetNode as HTMLElement).tagName.toUpperCase() === 'UL' ||
+            (targetNode as HTMLElement).tagName.toUpperCase() === 'OL'))
+      ) {
+        const parentEl = targetNode as HTMLElement;
+        const limit = Math.min(targetOffset, parentEl.childNodes.length);
+        let targetChild: Node | null =
+          limit < parentEl.childNodes.length ? parentEl.childNodes[limit] : null;
+        if (!targetChild && parentEl !== container) {
+          const nextSibling = parentEl.nextSibling;
+          targetChild = nextSibling;
         }
-        if (limit > 0 && limit < children.length) acc += 1;
-        return acc;
+        let totalBefore = 0;
+        for (let i = 0; i < activeBlocks.length; i++) {
+          const blk = activeBlocks[i];
+          if (targetChild && (blk === targetChild || blk.contains(targetChild) || targetChild.contains(blk))) {
+            return totalBefore;
+          }
+          if (i > 0) totalBefore += 1;
+          totalBefore += measureDomNodeLength(blk);
+        }
+        return totalBefore;
       }
 
       let total = 0;
-      const pBlocks = Array.from(
-        container.querySelectorAll(':scope > [data-rt-p], :scope > div, :scope > p')
-      );
-      const activeBlocks = pBlocks.length > 0 ? pBlocks : [container];
-
       for (let i = 0; i < activeBlocks.length; i++) {
         const blk = activeBlocks[i];
         if (i > 0) total += 1;
@@ -912,23 +1080,35 @@ function readDomDirectionalSelection(
     }
 
     const getOffsetForPoint = (targetNode: Node, targetOffset: number): number => {
-      const children = Array.from(container.childNodes);
-      if (targetNode === container) {
-        let acc = 0;
-        const limit = Math.min(targetOffset, children.length);
-        for (let i = 0; i < limit; i++) {
-          acc += measureDomNodeLength(children[i]) + (i < limit - 1 ? 1 : 0);
+      const pBlocks = getEditableBlockElements(container);
+      const activeBlocks = pBlocks.length > 0 ? pBlocks : [container];
+
+      if (
+        targetNode === container ||
+        (targetNode.nodeType === 1 &&
+          ((targetNode as HTMLElement).tagName.toUpperCase() === 'UL' ||
+            (targetNode as HTMLElement).tagName.toUpperCase() === 'OL'))
+      ) {
+        const parentEl = targetNode as HTMLElement;
+        const limit = Math.min(targetOffset, parentEl.childNodes.length);
+        let targetChild: Node | null =
+          limit < parentEl.childNodes.length ? parentEl.childNodes[limit] : null;
+        if (!targetChild && parentEl !== container) {
+          targetChild = parentEl.nextSibling;
         }
-        if (limit > 0 && limit < children.length) acc += 1;
-        return acc;
+        let totalBefore = 0;
+        for (let i = 0; i < activeBlocks.length; i++) {
+          const blk = activeBlocks[i];
+          if (targetChild && (blk === targetChild || blk.contains(targetChild) || targetChild.contains(blk))) {
+            return totalBefore;
+          }
+          if (i > 0) totalBefore += 1;
+          totalBefore += measureDomNodeLength(blk);
+        }
+        return totalBefore;
       }
 
       let total = 0;
-      const pBlocks = Array.from(
-        container.querySelectorAll(':scope > [data-rt-p], :scope > div, :scope > p')
-      );
-      const activeBlocks = pBlocks.length > 0 ? pBlocks : [container];
-
       for (let i = 0; i < activeBlocks.length; i++) {
         const blk = activeBlocks[i];
         if (i > 0) total += 1;
@@ -1322,7 +1502,7 @@ function syncEditableDom(
   defaults: ResolvedTextRunStyle,
   defaultAlign: TextAlign,
   listStyle: 'none' | 'bullet' | 'numbered',
-  autoWidth: boolean,
+  _autoWidth: boolean,
   resolveColor?: (c: string) => string,
   activeInlineMath?: ActiveInlineEquationSession | null
 ): void {
@@ -1334,16 +1514,23 @@ function syncEditableDom(
     isMathRun(paragraphs[0].runs[0]) &&
     Boolean(paragraphs[0].runs[0].math?.displayMode);
   const frag = document.createDocumentFragment();
+  const renderGroups = groupParagraphsForRender(
+    paragraphs,
+    normalizeListStyle(listStyle, 'none')
+  );
   let flatOffset = 0;
 
-  paragraphs.forEach((p, pIdx) => {
+  const buildParagraphBlockElement = (
+    p: RichTextParagraph,
+    pIdx: number,
+    blockKind: ParagraphListStyle
+  ): HTMLElement => {
     if (pIdx > 0) flatOffset += 1;
-    const pDiv = document.createElement('div');
-    pDiv.setAttribute('data-rt-p', String(pIdx));
-    const storedAlign = normalizeTextAlign(p.align, defaultAlign);
-    pDiv.setAttribute('data-rt-align', storedAlign);
-    const visualAlign: TextAlign =
-      autoWidth && storedAlign === 'justify' ? 'left' : storedAlign;
+    const pEl = document.createElement(blockKind === 'none' ? 'div' : 'li');
+    pEl.setAttribute('data-rt-p', String(pIdx));
+    pEl.setAttribute('data-list-style', blockKind);
+    const visualAlign = normalizeTextAlign(p.align, defaultAlign);
+    pEl.setAttribute('data-rt-align', visualAlign);
 
     const runs = Array.isArray(p.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
     const isEmptyLine =
@@ -1354,31 +1541,24 @@ function syncEditableDom(
       ? resolveRunStyle(firstTextRun, defaults).color
       : defaults.color;
 
-    pDiv.style.margin = '0';
-    pDiv.style.padding = '0';
-    pDiv.style.textAlign = visualAlign;
-    pDiv.style.textAlignLast = visualAlign === 'justify' ? 'left' : '';
-    pDiv.style.minHeight = '1.35em';
+    pEl.style.margin = '0';
+    pEl.style.padding = '0';
+    pEl.style.textAlign = visualAlign;
+    pEl.style.textAlignLast = visualAlign === 'justify' ? 'left' : '';
+    pEl.style.minHeight = '1.35em';
     // V1.11.11: Color explícito en cada bloque de párrafo para nunca heredar --ui-text blanco en tema oscuro
-    pDiv.style.color = mapColor(paraTextColor);
+    pEl.style.color = mapColor(paraTextColor);
 
-    // V1.11.11: Prefijo de lista estilizado con CSS vars para no alterar el strut tipográfico base del párrafo
-    if (listStyle === 'bullet') {
-      pDiv.setAttribute('data-list-prefix', '• ');
-      pDiv.className = 'rt-list-prefix';
-      pDiv.style.setProperty('--rt-prefix-font', getTextFontCss(firstStyle.fontFamily));
-      pDiv.style.setProperty('--rt-prefix-size', `${firstStyle.fontSize}px`);
-      pDiv.style.setProperty('--rt-prefix-color', mapColor(firstStyle.color));
-    } else if (listStyle === 'numbered') {
-      pDiv.setAttribute('data-list-prefix', `${pIdx + 1}. `);
-      pDiv.className = 'rt-list-prefix';
-      pDiv.style.setProperty('--rt-prefix-font', getTextFontCss(firstStyle.fontFamily));
-      pDiv.style.setProperty('--rt-prefix-size', `${firstStyle.fontSize}px`);
-      pDiv.style.setProperty('--rt-prefix-color', mapColor(firstStyle.color));
-    }
-    if (isEmptyLine) {
-      pDiv.style.fontFamily = getTextFontCss(firstStyle.fontFamily);
-      pDiv.style.fontSize = `${firstStyle.fontSize}px`;
+    if (blockKind !== 'none') {
+      const markerStyle = firstTextRun ? resolveRunStyle(firstTextRun, defaults) : firstStyle;
+      pEl.style.setProperty('--rt-prefix-font', getTextFontCss(markerStyle.fontFamily));
+      pEl.style.setProperty('--rt-prefix-size', `${markerStyle.fontSize}px`);
+      pEl.style.setProperty('--rt-prefix-color', mapColor(markerStyle.color));
+      pEl.style.fontFamily = getTextFontCss(firstStyle.fontFamily);
+      pEl.style.fontSize = `${firstStyle.fontSize}px`;
+    } else if (isEmptyLine) {
+      pEl.style.fontFamily = getTextFontCss(firstStyle.fontFamily);
+      pEl.style.fontSize = `${firstStyle.fontSize}px`;
     }
 
     runs.forEach((run, rIdx) => {
@@ -1441,11 +1621,27 @@ function syncEditableDom(
         span.appendChild(document.createTextNode(run.text));
         flatOffset += run.text.length;
       }
-      pDiv.appendChild(span);
+      pEl.appendChild(span);
     });
 
-    frag.appendChild(pDiv);
-  });
+    return pEl;
+  };
+
+  for (const group of renderGroups) {
+    if (group.kind === 'bullet' || group.kind === 'numbered') {
+      const listEl = document.createElement(group.kind === 'numbered' ? 'ol' : 'ul');
+      listEl.className = group.kind === 'numbered' ? 'rt-list-ol' : 'rt-list-ul';
+      const padLeft = computeListPaddingPx(group.kind, group.items, defaults, 1);
+      listEl.style.paddingLeft = `${padLeft}px`;
+      for (const { p, pIdx } of group.items) {
+        listEl.appendChild(buildParagraphBlockElement(p, pIdx, group.kind));
+      }
+      frag.appendChild(listEl);
+    } else {
+      const { p, pIdx } = group.items[0];
+      frag.appendChild(buildParagraphBlockElement(p, pIdx, 'none'));
+    }
+  }
 
   container.replaceChildren(frag);
 }
@@ -1471,7 +1667,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       resolveColor,
       onChangeParagraphs,
       onPushParagraphsSnapshot,
-      onChangeListStyle,
+      onChangeListStyle: _onChangeListStyle,
       onChangeLang,
       onSelectionSummaryChange,
       onAutoHeightChange,
@@ -1490,8 +1686,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
   ) => {
     const katexReady = useKatexReady();
     const normalizedParagraphs = useMemo(
-      () => normalizarContenidoTexto(paragraphs, defaults, defaultAlign),
-      [paragraphs, defaults, defaultAlign]
+      () => normalizarContenidoTexto(paragraphs, defaults, defaultAlign, listStyle),
+      [paragraphs, defaults, defaultAlign, listStyle]
     );
     const plainText = useMemo(
       () => paragraphsToPlainText(normalizedParagraphs),
@@ -1898,7 +2094,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           el,
           defaultsRef.current,
           defaultAlignRef.current,
-          emptyFallback
+          emptyFallback,
+          normalizeListStyle(listStyle, 'none')
         );
         // V1.11.9-21: Si el usuario vació todo el texto, retener estilo pendiente para la siguiente tecla
         if (paragraphsToPlainText(domParagraphs).length === 0 && !pendingStyleRef.current) {
@@ -2106,6 +2303,17 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       scheduleSpellcheck,
     ]);
 
+    // V1.11.15: Observa cambios de ancho/altura del área editable (redimensionamiento lateral, fuentes o KaTeX) para mantener obj.height sincronizado
+    useEffect(() => {
+      const el = editableRef.current;
+      if (!el || typeof ResizeObserver === 'undefined') return;
+      const ro = new ResizeObserver(() => {
+        notifyMeasuredSize(el);
+      });
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, [notifyMeasuredSize]);
+
     // Sincroniza el cursor vivo de la ecuación activa dentro del DOM sin reconstruir todo el cuadro
     useLayoutEffect(() => {
       const el = editableRef.current;
@@ -2113,9 +2321,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       const mathSpans = Array.from(el.querySelectorAll<HTMLElement>('[data-rt-math="1"]'));
       if (mathSpans.length === 0) return;
 
-      const pBlocks = Array.from(
-        el.querySelectorAll(':scope > [data-rt-p], :scope > div, :scope > p')
-      );
+      const pBlocks = getEditableBlockElements(el);
       const activeBlocks = pBlocks.length > 0 ? pBlocks : [el];
 
       for (const span of mathSpans) {
@@ -2403,6 +2609,35 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           align,
           defaultsRef.current
         );
+        pendingExternalSyncRef.current = true;
+        desiredSelectionRef.current = { start: sel.start, end: sel.end };
+        restoreFocusAfterSyncRef.current = restoreFocus;
+        onChangeParagraphsRef.current(next, false);
+      },
+      [captureCurrentSelection, flushDomInput, pushInternalCheckpoint]
+    );
+
+    const applyListStyle = useCallback(
+      (
+        targetStyle: ParagraphListStyle | 'toggle-bullet' | 'toggle-numbered',
+        options?: { restoreFocus?: boolean }
+      ) => {
+        const latestParagraphs = flushDomInput(false);
+        const sel = captureCurrentSelection(latestParagraphs);
+        const restoreFocus = options?.restoreFocus ?? true;
+        pushInternalCheckpoint('discrete', latestParagraphs, sel);
+        typingBurstRef.current = false;
+        const next =
+          targetStyle === 'toggle-bullet'
+            ? toggleParagraphListStyleInRange(latestParagraphs, sel, 'bullet', defaultsRef.current)
+            : targetStyle === 'toggle-numbered'
+            ? toggleParagraphListStyleInRange(latestParagraphs, sel, 'numbered', defaultsRef.current)
+            : applyParagraphListStyleToRange(
+                latestParagraphs,
+                sel,
+                targetStyle,
+                defaultsRef.current
+              );
         pendingExternalSyncRef.current = true;
         desiredSelectionRef.current = { start: sel.start, end: sel.end };
         restoreFocusAfterSyncRef.current = restoreFocus;
@@ -2756,6 +2991,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         applyStyle,
         stepFontSize,
         applyAlign,
+        applyListStyle,
         insertOrUpdateMath,
         openInlineEquation: () => openEquationForCurrentSelection(),
         insertInlineEquationSnippet,
@@ -2806,6 +3042,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       }),
       [
         applyAlign,
+        applyListStyle,
         applyStyle,
         captureCurrentSelection,
         computeSummary,
@@ -3151,6 +3388,32 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             onChangeParagraphsRef.current(next, false);
             return;
           }
+
+          // Al pulsar Backspace al inicio (offset 0) de un elemento de lista, salir de la lista en ese párrafo antes de fusionar
+          if (e.key === 'Backspace') {
+            const pos = flatOffsetToParagraphPos(latestParagraphs, curSel.start);
+            const curP = latestParagraphs[pos.paragraphIndex];
+            if (
+              pos.localOffset === 0 &&
+              curP &&
+              normalizeListStyle(curP.listStyle, 'none') !== 'none'
+            ) {
+              e.preventDefault();
+              pushInternalCheckpoint('discrete', latestParagraphs, curSel);
+              const next = applyParagraphListStyleToRange(
+                latestParagraphs,
+                curSel,
+                'none',
+                defaultsRef.current
+              );
+              typingBurstRef.current = false;
+              pendingExternalSyncRef.current = true;
+              desiredSelectionRef.current = { start: curSel.start, end: curSel.end };
+              restoreFocusAfterSyncRef.current = true;
+              onChangeParagraphsRef.current(next, false);
+              return;
+            }
+          }
         }
       }
 
@@ -3203,6 +3466,60 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           flush: () => flushDomInput(false),
         });
         if (handled) {
+          return;
+        }
+      }
+
+      // En cuadros de texto normales, Enter dentro de una lista crea un nuevo <li> limpio o sale de la lista si el ítem está vacío
+      if (!onTableCellKeyDown && e.key === 'Enter' && !e.shiftKey && !ctrl && !e.altKey) {
+        const latestParagraphs = flushDomInput(false);
+        const sel = captureCurrentSelection(latestParagraphs);
+        const pos = flatOffsetToParagraphPos(latestParagraphs, sel.start);
+        const curP = latestParagraphs[pos.paragraphIndex];
+        const curListStyle = normalizeListStyle(curP?.listStyle, 'none');
+        if (curP && curListStyle !== 'none') {
+          e.preventDefault();
+          const isCurEmpty =
+            sel.start === sel.end &&
+            (curP.runs || []).every((r) => !isMathRun(r) && (r.text || '').length === 0);
+          pushInternalCheckpoint('discrete', latestParagraphs, sel);
+          if (isCurEmpty) {
+            const next = applyParagraphListStyleToRange(
+              latestParagraphs,
+              sel,
+              'none',
+              defaultsRef.current
+            );
+            typingBurstRef.current = false;
+            pendingExternalSyncRef.current = true;
+            desiredSelectionRef.current = { start: sel.start, end: sel.end };
+            restoreFocusAfterSyncRef.current = true;
+            onChangeParagraphsRef.current(next, false);
+            return;
+          }
+          const caretBase = getTextStyleForMathBoundary(
+            latestParagraphs,
+            sel.start,
+            defaultsRef.current,
+            lastKnownActiveStyleRef.current
+          );
+          const activeStyle = resolveRunStyle(
+            { ...caretBase, ...(pendingStyleRef.current || {}) },
+            defaultsRef.current
+          );
+          const { paragraphs: next, caretOffset } = insertTextAtRange(
+            latestParagraphs,
+            sel,
+            '\n',
+            activeStyle,
+            defaultsRef.current
+          );
+          pendingStyleRef.current = { ...activeStyle };
+          typingBurstRef.current = false;
+          pendingExternalSyncRef.current = true;
+          desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
+          restoreFocusAfterSyncRef.current = true;
+          onChangeParagraphsRef.current(next, false);
           return;
         }
       }
@@ -3725,9 +4042,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       }
 
       flushDomInput(false);
-      const pBlocks = Array.from(
-        container.querySelectorAll(':scope > [data-rt-p], :scope > div, :scope > p')
-      );
+      const pBlocks = getEditableBlockElements(container);
       const activeBlocks = pBlocks.length > 0 ? pBlocks : [container];
       let flatStart = 0;
       let found = false;
@@ -4184,6 +4499,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() =>
                 applyStyle(
                   { bold: summary.bold === true ? false : true },
@@ -4201,6 +4517,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             </button>
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() =>
                 applyStyle(
                   { italic: summary.italic === true ? false : true },
@@ -4218,6 +4535,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             </button>
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() =>
                 applyStyle(
                   { underline: summary.underline === true ? false : true },
@@ -4238,6 +4556,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => applyAlign('left', { restoreFocus: true })}
               className={`p-1 rounded ${alignButtonClass('left')}`}
               title="Alinear a la izquierda"
@@ -4246,6 +4565,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             </button>
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => applyAlign('center', { restoreFocus: true })}
               className={`p-1 rounded ${alignButtonClass('center')}`}
               title="Centrar"
@@ -4254,6 +4574,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             </button>
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => applyAlign('right', { restoreFocus: true })}
               className={`p-1 rounded ${alignButtonClass('right')}`}
               title="Alinear a la derecha"
@@ -4262,51 +4583,56 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             </button>
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => applyAlign('justify', { restoreFocus: true })}
               className={`p-1 rounded ${alignButtonClass('justify')}`}
               title={
                 autoWidth
-                  ? 'Justificar (Ctrl+J) — desactiva ancho automático para ver efecto'
+                  ? 'Justificar (Ctrl+J) — aplica a párrafos con salto de línea'
                   : 'Justificar (Ctrl+J)'
               }
             >
               <AlignJustify className="w-3.5 h-3.5" />
             </button>
 
-            {showListControls && onChangeListStyle && (
+            {showListControls && (
               <>
                 <span className="w-px h-4 bg-slate-200 dark:bg-slate-700 mx-0.5" />
                 <button
                   type="button"
-                  onClick={() => {
-                    const latestParagraphs = flushDomInput(false);
-                    pushInternalCheckpoint('discrete', latestParagraphs);
-                    pendingExternalSyncRef.current = true;
-                    onChangeListStyle(listStyle === 'bullet' ? 'none' : 'bullet');
-                  }}
-                  className={`p-1 rounded ${
-                    listStyle === 'bullet'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                  title="Viñetas"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyListStyle('toggle-bullet', { restoreFocus: true })}
+                  className={`p-1 rounded ${toggleStyleButtonClass(
+                    summary.listStyle === 'bullet'
+                      ? true
+                      : summary.listStyle === 'mixed'
+                      ? 'mixed'
+                      : false
+                  )}`}
+                  title={
+                    summary.listStyle === 'mixed'
+                      ? 'Viñetas mixtas — clic para aplicar a la selección'
+                      : 'Viñetas'
+                  }
                 >
                   <List className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const latestParagraphs = flushDomInput(false);
-                    pushInternalCheckpoint('discrete', latestParagraphs);
-                    pendingExternalSyncRef.current = true;
-                    onChangeListStyle(listStyle === 'numbered' ? 'none' : 'numbered');
-                  }}
-                  className={`p-1 rounded ${
-                    listStyle === 'numbered'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                  title="Lista numerada"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyListStyle('toggle-numbered', { restoreFocus: true })}
+                  className={`p-1 rounded ${toggleStyleButtonClass(
+                    summary.listStyle === 'numbered'
+                      ? true
+                      : summary.listStyle === 'mixed'
+                      ? 'mixed'
+                      : false
+                  )}`}
+                  title={
+                    summary.listStyle === 'mixed'
+                      ? 'Lista numerada mixta — clic para aplicar a la selección'
+                      : 'Lista numerada'
+                  }
                 >
                   <ListOrdered className="w-3.5 h-3.5" />
                 </button>
@@ -4353,6 +4679,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
                 <span className="w-px h-4 bg-slate-200 dark:bg-slate-700 mx-0.5" />
                 <button
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={openEquationForCurrentSelection}
                   title="Insertar ecuación matemática en tiempo real dentro del texto"
                   className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium transition-colors ${
@@ -4386,6 +4713,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
                       key={code}
                       type="button"
                       title={fullTitle}
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
                         setRememberedTextLang(code);
                         onChangeLang(code);
@@ -4476,6 +4804,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         {/* Área editable con fondo transparente para alinear el texto respecto al patrón del lienzo */}
         <div
           ref={editableRef}
+          data-rt-content-measure="true"
           contentEditable
           suppressContentEditableWarning
           spellCheck={false}

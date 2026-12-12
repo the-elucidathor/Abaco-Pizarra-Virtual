@@ -129,7 +129,8 @@ const BlockTableThumb: React.FC<{
                     ? cell.paragraphs
                     : cell?.content || '',
                   defaults,
-                  cellAlign
+                  cellAlign,
+                  cell?.listStyle || 'none'
                 );
                 return (
                   <td
@@ -418,7 +419,8 @@ export const BlockThumbPreview: React.FC<BlockThumbPreviewProps> = React.memo(
           ? txt.paragraphs
           : txt?.content,
         defaults,
-        safeAlign
+        safeAlign,
+        txt.listStyle || 'none'
       );
       const resolveTextColor = (color: string) =>
         txt.backgroundColor === 'transparent' ? resolveDisplayColor(color) : color;

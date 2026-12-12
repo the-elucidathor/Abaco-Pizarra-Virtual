@@ -157,6 +157,10 @@ import {
   updateTableCellParagraphs,
 } from './utils/tableUtils';
 import { getRememberedTextLang } from './utils/spellcheck/personalDictionary';
+import {
+  createPastedTextObject,
+  extractCleanTextFromClipboard,
+} from './utils/clipboardTextPaste';
 import { clamp, formatDateTime, getObjectsBoundingBox, uid } from './utils/id';
 import {
   type MathCursor,
@@ -338,9 +342,13 @@ export default function App() {
     return hasInternalClipboard();
   }, [clipboardRevision]);
   const lastCanvasCursorWorldRef = useRef<Point2D | null>(null);
+  const lastCanvasClickWorldRef = useRef<Point2D | null>(null);
   const contextMenuWorldRef = useRef<Point2D | null>(null);
   const handleCursorWorldChange = useCallback((pt: Point2D | null) => {
     lastCanvasCursorWorldRef.current = pt;
+  }, []);
+  const handleCanvasClickWorldPos = useCallback((pt: Point2D) => {
+    lastCanvasClickWorldRef.current = pt;
   }, []);
   const handleContextMenuWorldPos = useCallback((pt: Point2D | null) => {
     contextMenuWorldRef.current = pt;
@@ -475,6 +483,9 @@ export default function App() {
   >(null);
   const processIncomingFilesRef = useRef<
     ((files: FileList | File[], worldX?: number, worldY?: number, options?: { preferTable?: boolean }) => Promise<void>) | null
+  >(null);
+  const insertPastedClipboardTextRef = useRef<
+    ((rawPlainText: string, rawHtmlText: string, options?: { plainOnly?: boolean; targetWorld?: Point2D | null }) => boolean) | null
   >(null);
   const lastPointerStageRef = useRef<Point2D | null>(null);
   const lastResolvedCursorRef = useRef<CadResolvedCursor | null>(null);
@@ -1979,11 +1990,12 @@ export default function App() {
           return;
         }
 
-        // V1.11.10-12: Cuando se pulsa "Pegar aquí" o Editar -> Pegar tras copiar desde Excel/sistema, lee Async Clipboard API
+        // V1.11.10-12 / V1.11.15: Cuando se pulsa "Pegar aquí" o Editar -> Pegar tras copiar desde Excel/web/sistema, lee Async Clipboard API
         const rect = stageRef.current?.getBoundingClientRect();
         const targetPt: Point2D =
           options?.targetWorld ??
           contextMenuWorldRef.current ??
+          lastCanvasClickWorldRef.current ??
           lastCanvasCursorWorldRef.current ?? {
             x: ((rect?.width ?? 900) / 2 - activeBoard.viewport.panX) / activeBoard.viewport.zoom,
             y: ((rect?.height ?? 600) / 2 - activeBoard.viewport.panY) / activeBoard.viewport.zoom,
@@ -2029,6 +2041,15 @@ export default function App() {
                   await processIncomingFilesRef.current(imgFiles, targetPt.x, targetPt.y);
                   return;
                 }
+                if (
+                  (plainText.trim() || htmlText.trim()) &&
+                  insertPastedClipboardTextRef.current?.(plainText, htmlText, {
+                    targetWorld: targetPt,
+                  })
+                ) {
+                  markSystemClipboardPreferred();
+                  return;
+                }
               } else if (typeof navigator.clipboard.readText === 'function') {
                 const plainText = await navigator.clipboard.readText();
                 const tabularMatrix = parseClipboardTabularMatrix(plainText, undefined, {
@@ -2040,6 +2061,15 @@ export default function App() {
                   insertTableFromMatrixRef.current(tabularMatrix, targetPt);
                   return;
                 }
+                if (
+                  plainText.trim() &&
+                  insertPastedClipboardTextRef.current?.(plainText, '', {
+                    targetWorld: targetPt,
+                  })
+                ) {
+                  markSystemClipboardPreferred();
+                  return;
+                }
               }
             } catch {
               clipboardPermissionDenied = true;
@@ -2049,7 +2079,7 @@ export default function App() {
               pasteInternalSnapshot(internalClip);
             } else if (clipboardPermissionDenied) {
               setNoticeToast(
-                'El navegador bloqueó el acceso directo al portapapeles; usa Ctrl+V para pegar desde Excel u otra aplicación.'
+                'El navegador bloqueó el acceso directo al portapapeles; usa Ctrl+V para pegar desde otra aplicación.'
               );
             }
           })();
@@ -3780,6 +3810,127 @@ export default function App() {
   );
   processIncomingFilesRef.current = processIncomingFiles;
 
+  // V1.11.15: Crea e inserta un cuadro de texto limpio directamente desde texto/HTML del portapapeles en la coordenada indicada
+  const insertPastedClipboardText = useCallback(
+    (
+      rawPlainText: string,
+      rawHtmlText: string,
+      options?: { plainOnly?: boolean; targetWorld?: Point2D | null }
+    ): boolean => {
+      const cleaned = extractCleanTextFromClipboard(rawPlainText, rawHtmlText, {
+        plainOnly: Boolean(options?.plainOnly),
+      });
+      if (!cleaned.hasContent) return false;
+      const rect = stageRef.current?.getBoundingClientRect();
+      const fallbackCenter: Point2D = {
+        x: ((rect?.width ?? 900) / 2 - activeBoard.viewport.panX) / activeBoard.viewport.zoom,
+        y: ((rect?.height ?? 600) / 2 - activeBoard.viewport.panY) / activeBoard.viewport.zoom,
+      };
+      const targetPt =
+        options?.targetWorld ??
+        contextMenuWorldRef.current ??
+        lastCanvasClickWorldRef.current ??
+        lastCanvasCursorWorldRef.current ??
+        fallbackCenter;
+      contextMenuWorldRef.current = null;
+      lastCanvasClickWorldRef.current = null;
+
+      const pastedObj = createPastedTextObject({
+        id: uid('txt'),
+        board: activeBoard,
+        cleaned,
+        targetWorld: targetPt,
+        fontSize: toolOptions.textFontSize,
+        fontFamily: 'times',
+        color: toolOptions.textColor,
+        lang: getRememberedTextLang(settings.spellcheckDefaultLang),
+      });
+      handleSetEditingEquationId(null);
+      handleSetEditingTableCell(null, null);
+      handleSetEditingTextId(null);
+      setPendingMarkerKind(null);
+      handleAddObject(pastedObj);
+      setSelectedIds([pastedObj.id]);
+      setActiveTool('select');
+      return true;
+    },
+    [
+      activeBoard,
+      handleAddObject,
+      handleSetEditingEquationId,
+      handleSetEditingTableCell,
+      handleSetEditingTextId,
+      settings.spellcheckDefaultLang,
+      toolOptions.textColor,
+      toolOptions.textFontSize,
+    ]
+  );
+  insertPastedClipboardTextRef.current = insertPastedClipboardText;
+
+  const handlePasteExternalText = useCallback((plainOnly: boolean) => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    const fallbackCenter: Point2D = {
+      x: ((rect?.width ?? 900) / 2 - activeBoard.viewport.panX) / activeBoard.viewport.zoom,
+      y: ((rect?.height ?? 600) / 2 - activeBoard.viewport.panY) / activeBoard.viewport.zoom,
+    };
+    const capturedTarget =
+      contextMenuWorldRef.current ??
+      lastCanvasClickWorldRef.current ??
+      lastCanvasCursorWorldRef.current ??
+      fallbackCenter;
+    contextMenuWorldRef.current = null;
+
+    if (typeof navigator === 'undefined' || !navigator.clipboard) {
+      setNoticeToast('El portapapeles directo no está disponible; usa Ctrl+V sobre el lienzo.');
+      return;
+    }
+
+    void (async () => {
+      try {
+        let plainText = '';
+        let htmlText = '';
+        if (!plainOnly && typeof navigator.clipboard.read === 'function') {
+          const clipItems = await navigator.clipboard.read();
+          for (const item of clipItems) {
+            if (!htmlText && item.types.includes('text/html')) {
+              const blob = await item.getType('text/html');
+              htmlText = await blob.text();
+            }
+            if (!plainText && item.types.includes('text/plain')) {
+              const blob = await item.getType('text/plain');
+              plainText = await blob.text();
+            }
+          }
+        } else if (typeof navigator.clipboard.readText === 'function') {
+          plainText = await navigator.clipboard.readText();
+        } else if (typeof navigator.clipboard.read === 'function') {
+          const clipItems = await navigator.clipboard.read();
+          for (const item of clipItems) {
+            if (!plainText && item.types.includes('text/plain')) {
+              const blob = await item.getType('text/plain');
+              plainText = await blob.text();
+            }
+          }
+        }
+
+        const inserted = insertPastedClipboardTextRef.current?.(
+          plainText,
+          plainOnly ? '' : htmlText,
+          { plainOnly, targetWorld: capturedTarget }
+        );
+        if (inserted) {
+          markSystemClipboardPreferred();
+        } else {
+          setNoticeToast('No se encontró texto legible en el portapapeles.');
+        }
+      } catch {
+        setNoticeToast(
+          'El navegador bloqueó el acceso directo al portapapeles; usa Ctrl+V sobre la pizarra.'
+        );
+      }
+    })();
+  }, [activeBoard.viewport.panX, activeBoard.viewport.panY, activeBoard.viewport.zoom]);
+
   // V1.11.8-1: Sincronización de eventos externos del portapapeles (capturas PNG internas o cambio de ventana)
   useEffect(() => {
     const onWindowBlur = () => {
@@ -3796,14 +3947,17 @@ export default function App() {
     };
   }, []);
 
-  // Paste Excel tables, images/screenshots, or internal whiteboard elements prioritizing the most recent copy source
+  // Paste Excel tables, images/screenshots, plain/rich text, or internal whiteboard elements prioritizing the most recent copy source
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
         editingTableCell ||
         (target &&
-          (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable))
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.isContentEditable ||
+            Boolean(target.closest('[role="dialog"], [aria-modal="true"]'))))
       ) {
         return;
       }
@@ -3827,7 +3981,7 @@ export default function App() {
       if (!shouldPreferInternal && tabularMatrix) {
         e.preventDefault();
         markSystemClipboardPreferred();
-        const targetPt = lastCanvasCursorWorldRef.current;
+        const targetPt = lastCanvasClickWorldRef.current ?? lastCanvasCursorWorldRef.current;
         insertTableFromMatrix(tabularMatrix, targetPt);
         return;
       }
@@ -3865,14 +4019,32 @@ export default function App() {
 
         lastSeenImageDigestRef.current = { digest, seenAt: Date.now() };
         markSystemClipboardPreferred();
-        const targetPt = lastCanvasCursorWorldRef.current;
+        const targetPt = lastCanvasClickWorldRef.current ?? lastCanvasCursorWorldRef.current;
         await processIncomingFiles(imageFiles, targetPt?.x, targetPt?.y);
         return;
       }
 
-      if (internalClip && internalClip.objects.length > 0 && (meta.preferInternal || !plainText)) {
+      if (
+        (shouldPreferInternal ||
+          (internalClip && internalClip.objects.length > 0 && !plainText && !htmlText.trim())) &&
+        internalClip
+      ) {
         e.preventDefault();
         handlePaste(internalClip, { mode: 'paste' });
+        return;
+      }
+
+      // V1.11.15: Pegado directo de texto externo desde portapapeles sobre la pizarra sin recuadro previo
+      if (plainText || htmlText.trim()) {
+        const targetPt = lastCanvasClickWorldRef.current ?? lastCanvasCursorWorldRef.current;
+        if (
+          insertPastedClipboardTextRef.current?.(rawPlainText, htmlText, {
+            targetWorld: targetPt,
+          })
+        ) {
+          e.preventDefault();
+          markSystemClipboardPreferred();
+        }
       }
     };
     window.addEventListener('paste', onPaste);
@@ -4417,6 +4589,8 @@ export default function App() {
     () => ({
       onCopy: handleCopy,
       onPaste: () => handlePaste(undefined, { mode: 'paste' }),
+      onPasteText: () => handlePasteExternalText(false),
+      onPastePlainText: () => handlePasteExternalText(true),
       onDuplicate: handleDuplicate,
       onCut: handleCut,
       onDelete: () => handleDeleteObjects(selectedIds),
@@ -5167,12 +5341,9 @@ export default function App() {
                         activeRichTextEditorRef.current?.applyAlign(align, { restoreFocus: true })
                       }
                       onChangeListStyle={(nextListStyle) => {
-                        handleUpdateObjects(
-                          [editingText.id],
-                          (o) => ({ ...(o as TextObject), listStyle: nextListStyle }),
-                          false
-                        );
-                        requestAnimationFrame(() => activeRichTextEditorRef.current?.focus());
+                        activeRichTextEditorRef.current?.applyListStyle(nextListStyle, {
+                          restoreFocus: true,
+                        });
                       }}
                       onChangeLang={(nextLang) => {
                         handleUpdateObjects(
@@ -5238,27 +5409,9 @@ export default function App() {
                         activeRichTextEditorRef.current?.applyAlign(align, { restoreFocus: true })
                       }
                       onChangeListStyle={(nextListStyle) => {
-                        activeRichTextEditorRef.current?.pushCheckpoint('discrete');
-                        const { table: tblMeta, r: rowI, c: colI, defaults: cellDefs } =
-                          editingTableMeta;
-                        handleUpdateObjects(
-                          [tblMeta.id],
-                          (o) => {
-                            const curTbl = normalizarTabla(o as TableObject);
-                            const curCell = curTbl.cells[rowI]?.[colI];
-                            if (!curCell) return curTbl;
-                            return updateTableCellParagraphs(
-                              curTbl,
-                              rowI,
-                              colI,
-                              curCell.paragraphs,
-                              cellDefs,
-                              nextListStyle
-                            );
-                          },
-                          false
-                        );
-                        requestAnimationFrame(() => activeRichTextEditorRef.current?.focus());
+                        activeRichTextEditorRef.current?.applyListStyle(nextListStyle, {
+                          restoreFocus: true,
+                        });
                       }}
                       onChangeLang={(nextLang) => {
                         handleUpdateObjects(
@@ -5469,6 +5622,7 @@ export default function App() {
               }
             }}
             onCursorWorldChange={handleCursorWorldChange}
+            onCanvasClickWorldPos={handleCanvasClickWorldPos}
             onContextMenuWorldPos={handleContextMenuWorldPos}
             canPaste={
               canPasteInternal ||

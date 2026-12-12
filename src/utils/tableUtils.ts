@@ -1,4 +1,5 @@
 import type {
+  ParagraphListStyle,
   RichTextParagraph,
   SpellcheckLanguage,
   TableBorderEdge,
@@ -15,9 +16,11 @@ import { uid } from './id';
 import {
   type ResolvedTextRunStyle,
   applyAlignToAllParagraphs,
+  applyListStyleToAllParagraphs,
   applyStyleToAllParagraphs,
   clampTextFontSize,
   createParagraphsFromPlainText,
+  deriveAggregateListStyle,
   getSelectionStyleSummary,
   isMathRun,
   normalizarContenidoTexto,
@@ -109,19 +112,21 @@ export function normalizeTableCell(
   const rec =
     rawCell && typeof rawCell === 'object' ? (rawCell as Partial<TableCellData>) : {};
   const align = normalizeTextAlign(rec.align, 'left');
+  const legacyListStyle = normalizeTableCellListStyle(rec.listStyle);
   const source =
     Array.isArray(rec.paragraphs) && rec.paragraphs.length > 0
       ? rec.paragraphs
       : typeof rec.content === 'string'
       ? rec.content
       : '';
-  const paragraphs = normalizarContenidoTexto(source, defaults, align);
+  const paragraphs = normalizarContenidoTexto(source, defaults, align, legacyListStyle || 'none');
   const content = paragraphsToPlainText(paragraphs);
   const verticalAlign =
     rec.verticalAlign === 'middle' || rec.verticalAlign === 'bottom'
       ? rec.verticalAlign
       : undefined;
-  const listStyle = normalizeTableCellListStyle(rec.listStyle);
+  const aggregateList = deriveAggregateListStyle(paragraphs, 'none');
+  const listStyle = aggregateList !== 'none' ? aggregateList : undefined;
   const backgroundColor =
     typeof rec.backgroundColor === 'string' && rec.backgroundColor.trim()
       ? rec.backgroundColor.trim()
@@ -632,15 +637,24 @@ export function updateTableCellParagraphs(
   const defaults =
     cellDefaults || getTableDefaultRunStyle(table, table.hasHeaderRow && r === 0);
   const existing = table.cells[r][c];
-  const normalized = normalizeParagraphs(
+  let normalized = normalizeParagraphs(
     paragraphs,
     defaults,
-    existing?.align || 'left'
+    existing?.align || 'left',
+    existing?.listStyle || 'none'
   );
+  if (listStyle !== undefined) {
+    normalized = applyListStyleToAllParagraphs(normalized, listStyle, defaults);
+  }
   const plain = paragraphsToPlainText(normalized);
   const nextAlign = normalizeTextAlign(normalized[0]?.align, existing?.align || 'left');
+  const aggregateList = deriveAggregateListStyle(normalized, 'none');
   const resolvedListStyle =
-    listStyle !== undefined ? normalizeTableCellListStyle(listStyle) : existing?.listStyle;
+    listStyle !== undefined
+      ? normalizeTableCellListStyle(listStyle)
+      : aggregateList !== 'none'
+      ? aggregateList
+      : undefined;
 
   const nextCells = table.cells.map((row, rIdx) =>
     rIdx !== r
@@ -701,6 +715,7 @@ export interface TableCellsBatchSummary {
   italic: boolean | 'mixed';
   underline: boolean | 'mixed';
   align: TextAlign | 'mixed';
+  listStyle: ParagraphListStyle | 'mixed';
   verticalAlign: TableVerticalAlign | 'mixed';
   color: string | 'mixed';
   backgroundColor: string | 'mixed';
@@ -722,6 +737,7 @@ export function getTableCellsBatchSummary(
   const italics = new Set<boolean>();
   const underlines = new Set<boolean>();
   const aligns = new Set<TextAlign>();
+  const listStyles = new Set<ParagraphListStyle>();
   const vAligns = new Set<TableVerticalAlign>();
   const colors = new Set<string>();
   const bgColors = new Set<string>();
@@ -730,7 +746,12 @@ export function getTableCellsBatchSummary(
     const cell = table.cells[r][c];
     const defaults = getTableDefaultRunStyle(table, table.hasHeaderRow && r === 0);
     const align = normalizeTextAlign(cell?.align, 'left');
-    const paras = normalizarContenidoTexto(cell?.paragraphs, defaults, align);
+    const paras = normalizarContenidoTexto(
+      cell?.paragraphs,
+      defaults,
+      align,
+      cell?.listStyle || 'none'
+    );
     const plain = paragraphsToPlainText(paras);
     const cellSum = getSelectionStyleSummary(
       paras,
@@ -780,6 +801,14 @@ export function getTableCellsBatchSummary(
     } else {
       aligns.add(cellSum.align);
     }
+
+    if (cellSum.listStyle === 'mixed') {
+      listStyles.add('none');
+      listStyles.add('bullet');
+    } else {
+      listStyles.add(cellSum.listStyle);
+    }
+
     vAligns.add(normalizeTableVerticalAlign(cell?.verticalAlign, 'top'));
 
     if (cellSum.color === 'mixed') {
@@ -800,13 +829,14 @@ export function getTableCellsBatchSummary(
     italic: italics.size === 1 ? Array.from(italics)[0] : 'mixed',
     underline: underlines.size === 1 ? Array.from(underlines)[0] : 'mixed',
     align: aligns.size === 1 ? Array.from(aligns)[0] : 'mixed',
+    listStyle: listStyles.size === 1 ? Array.from(listStyles)[0] : 'mixed',
     verticalAlign: vAligns.size === 1 ? Array.from(vAligns)[0] : 'mixed',
     color: colors.size === 1 ? Array.from(colors)[0] : 'mixed',
     backgroundColor: bgColors.size === 1 ? Array.from(bgColors)[0] : 'mixed',
   };
 }
 
-// Aplica estilo en línea, alineación horizontal/vertical y/o color de fondo sobre un conjunto de celdas seleccionadas
+// Aplica estilo en línea, alineación horizontal/vertical, listas y/o color de fondo sobre un conjunto de celdas seleccionadas
 export function applyFormattingToTableCells(
   tableInput: TableObject,
   coords: TableCellCoord[],
@@ -814,6 +844,7 @@ export function applyFormattingToTableCells(
     stylePatch?: Partial<TextRunStyle>;
     stepFontSizeDelta?: number;
     align?: TextAlign;
+    listStyle?: ParagraphListStyle;
     verticalAlign?: TableVerticalAlign;
     backgroundColor?: string | null;
   }
@@ -826,7 +857,12 @@ export function applyFormattingToTableCells(
     row.map((cell, c) => {
       if (!keySet.has(`${r}:${c}`)) return cell;
       const defaults = getTableDefaultRunStyle(table, table.hasHeaderRow && r === 0);
-      let paras = normalizarContenidoTexto(cell.paragraphs, defaults, cell.align || 'left');
+      let paras = normalizarContenidoTexto(
+        cell.paragraphs,
+        defaults,
+        cell.align || 'left',
+        cell.listStyle || 'none'
+      );
       if (opts.stylePatch) {
         paras = applyStyleToAllParagraphs(paras, opts.stylePatch, defaults);
       }
@@ -858,6 +894,9 @@ export function applyFormattingToTableCells(
       if (opts.align) {
         paras = applyAlignToAllParagraphs(paras, opts.align, defaults);
       }
+      if (opts.listStyle !== undefined) {
+        paras = applyListStyleToAllParagraphs(paras, opts.listStyle, defaults);
+      }
       const nextVerticalAlign =
         opts.verticalAlign !== undefined
           ? opts.verticalAlign === 'top'
@@ -878,12 +917,25 @@ export function applyFormattingToTableCells(
         }
       }
 
+      const aggregateList = deriveAggregateListStyle(paras, 'none');
+      const nextCellListStyle =
+        opts.listStyle !== undefined
+          ? normalizeTableCellListStyle(opts.listStyle)
+          : aggregateList !== 'none'
+          ? aggregateList
+          : undefined;
+
       const updated: TableCellData = {
         ...cell,
         content: paragraphsToPlainText(paras),
         paragraphs: paras,
         align: opts.align || normalizeTextAlign(paras[0]?.align, cell.align || 'left'),
       };
+      if (nextCellListStyle) {
+        updated.listStyle = nextCellListStyle;
+      } else {
+        delete updated.listStyle;
+      }
       if (nextVerticalAlign) {
         updated.verticalAlign = nextVerticalAlign;
       } else {
@@ -1163,7 +1215,12 @@ export function estimateTableRowMinHeights(tableInput: TableObject): number[] {
     for (let c = 0; c < row.length; c++) {
       const cell = row[c];
       const defaults = getTableDefaultRunStyle(table, table.hasHeaderRow && r === 0);
-      const paras = normalizarContenidoTexto(cell?.paragraphs, defaults, cell?.align || 'left');
+      const paras = normalizarContenidoTexto(
+        cell?.paragraphs,
+        defaults,
+        cell?.align || 'left',
+        cell?.listStyle || 'none'
+      );
       let maxFs = defaults.fontSize;
       for (const p of paras) {
         for (const run of p.runs || []) {

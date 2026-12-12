@@ -40,6 +40,7 @@ import {
 import {
   getDefaultRunStyle,
   normalizarContenidoTexto,
+  normalizeListStyle,
   normalizeTextAlign,
   resolveRunStyle,
   resolveTextWidthMode,
@@ -547,10 +548,12 @@ function toWinAnsiPreservingSpaces(raw: string): string {
 export function needsTextRasterFallback(obj: TextObject): boolean {
   const defaults = getDefaultRunStyle(obj);
   if (DECORATIVE_FONTS.has(defaults.fontFamily)) return true;
+  const defaultListStyle = normalizeListStyle(obj.listStyle, 'none');
   const paragraphs = normalizarContenidoTexto(
     Array.isArray(obj.paragraphs) && obj.paragraphs.length > 0 ? obj.paragraphs : obj.content,
     defaults,
-    normalizeTextAlign(obj.align, 'left')
+    normalizeTextAlign(obj.align, 'left'),
+    defaultListStyle
   );
   for (const p of paragraphs) {
     for (const run of p.runs || []) {
@@ -1099,6 +1102,26 @@ interface StyledTokenSegment {
   style: ResolvedTextRunStyle;
 }
 
+interface WrappedStyledLine {
+  segs: StyledTokenSegment[];
+  isHardBreakOrLast: boolean;
+}
+
+function trimTrailingSpacesOnSoftLine(line: StyledTokenSegment[]): StyledTokenSegment[] {
+  const out = line.map((s) => ({ ...s }));
+  while (out.length > 0) {
+    const last = out[out.length - 1];
+    const trimmed = last.text.replace(/ +$/, '');
+    if (trimmed.length === 0) {
+      out.pop();
+    } else {
+      last.text = trimmed;
+      break;
+    }
+  }
+  return out;
+}
+
 function wrapStyledRunsToLines(
   doc: jsPDF,
   runs: TextRun[],
@@ -1106,7 +1129,7 @@ function wrapStyledRunsToLines(
   defaults: ResolvedTextRunStyle,
   maxWidthWorld: number,
   scalePxToMm: number
-): StyledTokenSegment[][] {
+): WrappedStyledLine[] {
   const maxWidthMm = Math.max(4, maxWidthWorld * scalePxToMm);
   const firstStyle = resolveRunStyle(runs[0] || { text: '' }, defaults);
 
@@ -1118,7 +1141,9 @@ function wrapStyledRunsToLines(
   for (const run of runs) {
     if (run.math) continue;
     const style = resolveRunStyle(run, defaults);
-    const normalized = toWinAnsiPreservingSpaces((run.text || '').replace(/\r\n?/g, '\n').replace(/\t/g, '    '));
+    const normalized = toWinAnsiPreservingSpaces(
+      (run.text || '').replace(/\r\n?/g, '\n').replace(/\t/g, '    ')
+    );
     const parts = normalized.split(/(\n|[ ]+)/);
     for (const part of parts) {
       if (part.length > 0) {
@@ -1127,7 +1152,7 @@ function wrapStyledRunsToLines(
     }
   }
 
-  if (tokens.length === 0) return [[]];
+  if (tokens.length === 0) return [{ segs: [], isHardBreakOrLast: true }];
 
   // V1.11.10-perf: Caché de ancho de tokens y seguimiento de fuente activa para evitar llamadas repetidas a setFont/getTextWidth
   const widthCache = new Map<string, number>();
@@ -1154,14 +1179,14 @@ function wrapStyledRunsToLines(
     return measured;
   };
 
-  const lines: StyledTokenSegment[][] = [];
+  const lines: WrappedStyledLine[] = [];
   let curLine: StyledTokenSegment[] = [];
   let curWidthMm = 0;
   let atExplicitLineStart = true;
 
   for (const tok of tokens) {
     if (tok.text === '\n') {
-      lines.push(curLine);
+      lines.push({ segs: curLine, isHardBreakOrLast: true });
       curLine = [];
       curWidthMm = 0;
       atExplicitLineStart = true;
@@ -1172,7 +1197,10 @@ function wrapStyledRunsToLines(
     const isSpace = /^[ ]+$/.test(tok.text);
 
     if (curLine.length > 0 && curWidthMm + wMm > maxWidthMm && !isSpace) {
-      lines.push(curLine);
+      lines.push({
+        segs: trimTrailingSpacesOnSoftLine(curLine),
+        isHardBreakOrLast: false,
+      });
       curLine = [tok];
       curWidthMm = wMm;
       atExplicitLineStart = false;
@@ -1199,7 +1227,7 @@ function wrapStyledRunsToLines(
     }
   }
   if (curLine.length > 0 || lines.length === 0 || atExplicitLineStart) {
-    lines.push(curLine);
+    lines.push({ segs: curLine, isHardBreakOrLast: true });
   }
   return lines;
 }
@@ -1256,50 +1284,144 @@ function renderTextObjectVector(
 
   const defaults = getDefaultRunStyle(obj);
   const safeAlign = normalizeTextAlign(obj.align, 'left');
+  const defaultListStyle = normalizeListStyle(obj.listStyle, 'none');
   const paragraphs = normalizarContenidoTexto(
     Array.isArray(obj.paragraphs) && obj.paragraphs.length > 0 ? obj.paragraphs : obj.content,
     defaults,
-    safeAlign
+    safeAlign,
+    defaultListStyle
   );
 
   // RichTextViewer usa border-2 (2px) + p-1.5 (6px) = 8 px de relleno
   const padPx = 8;
   const contentMaxW = Math.max(12, boxW - padPx * 2);
-  // V1.11.9-16: Tolerancia de +2 px en cajas auto ajustadas por DOM para evitar saltos espurios entre métricas web y Type1
-  const wrapMaxW = isAuto && domMeasure && boxW < TEXT_AUTO_MAX_WIDTH - 4 ? contentMaxW + 2 : contentMaxW;
   let cursorYWorld = obj.y + padPx;
+  let numberedCounter = 0;
 
-  paragraphs.forEach((p, pIdx) => {
-    const prefix =
-      obj.listStyle === 'bullet' ? '• ' : obj.listStyle === 'numbered' ? `${pIdx + 1}. ` : '';
+  paragraphs.forEach((p) => {
+    const pListStyle = normalizeListStyle(p.listStyle, defaultListStyle);
+    if (pListStyle === 'numbered') {
+      numberedCounter += 1;
+    } else {
+      numberedCounter = 0;
+    }
+
+    const visualAlign = normalizeTextAlign(p.align, safeAlign);
     const runs = Array.isArray(p.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
+    const firstStyle = resolveRunStyle(runs[0] || { text: '' }, defaults);
+
+    const useInsideMarker =
+      pListStyle !== 'none' && (visualAlign === 'center' || visualAlign === 'right');
+    const inlinePrefix = useInsideMarker
+      ? pListStyle === 'bullet'
+        ? '• '
+        : `${numberedCounter}. `
+      : '';
+    const pIndentWorld =
+      pListStyle === 'none' || useInsideMarker
+        ? 0
+        : pListStyle === 'bullet'
+        ? Math.max(12, Math.round(firstStyle.fontSize * 1.45 * 10) / 10)
+        : Math.max(
+            14,
+            Math.round(firstStyle.fontSize * (numberedCounter >= 10 ? 2.05 : 1.65) * 10) / 10
+          );
+    const availLineW = Math.max(12, contentMaxW - pIndentWorld);
+    // V1.11.9-16: Tolerancia de +2 px en cajas auto ajustadas por DOM para evitar saltos espurios entre métricas web y Type1
+    const wrapMaxW =
+      isAuto && domMeasure && boxW < TEXT_AUTO_MAX_WIDTH - 4 ? availLineW + 2 : availLineW;
+
     const wrappedLines = wrapStyledRunsToLines(
       doc,
       runs,
-      prefix,
+      inlinePrefix,
       defaults,
       wrapMaxW,
       vp.scalePxToMm
     );
 
-    const storedAlign = normalizeTextAlign(p.align, safeAlign);
-    const visualAlign = isAuto && storedAlign === 'justify' ? 'left' : storedAlign;
-
-    for (const lineSegs of wrappedLines) {
+    wrappedLines.forEach((wrappedLine, lineIdx) => {
+      const lineSegs = wrappedLine.segs;
       const maxFsPx = lineSegs.reduce(
         (m, s) => Math.max(m, s.style.fontSize),
         defaults.fontSize
       );
       const lineHeightPx = maxFsPx * 1.375;
 
-      if (lineSegs.length === 0) {
-        cursorYWorld += maxFsPx * 1.35;
-        continue;
+      // Dibuja la viñeta o número en el margen izquierdo (sangría francesa) de la primera línea
+      if (lineIdx === 0 && pListStyle !== 'none' && !useInsideMarker) {
+        const markerColRaw = hasBg ? firstStyle.color : resolveColor(firstStyle.color);
+        const markerCol = parseColorRgb(markerColRaw, sheetBgRgb);
+        const markerBaselineYWorld =
+          cursorYWorld + (lineSegs.length > 0 ? maxFsPx : defaults.fontSize) * 0.92;
+
+        if (pListStyle === 'bullet') {
+          const bulletRadiusWorld = Math.max(1.3, Math.min(3.4, firstStyle.fontSize * 0.145));
+          const bulletCenterXWorld =
+            obj.x +
+            padPx +
+            Math.max(
+              bulletRadiusWorld + 1,
+              pIndentWorld - Math.max(6, firstStyle.fontSize * 0.55)
+            );
+          const bulletCenterYWorld = markerBaselineYWorld - firstStyle.fontSize * 0.3;
+          const [bx, by] =
+            Math.abs(rotDeg) > 0.25
+              ? rotatePointAround(
+                  bulletCenterXWorld,
+                  bulletCenterYWorld,
+                  cxWorld,
+                  cyWorld,
+                  rotDeg
+                )
+              : [bulletCenterXWorld, bulletCenterYWorld];
+          doc.setFillColor(...markerCol.rgb);
+          doc.circle(toX(bx), toY(by), bulletRadiusWorld * vp.scalePxToMm, 'F');
+        } else {
+          const markerText = `${numberedCounter}.`;
+          const pt = Math.max(1.5, firstStyle.fontSize * vp.scalePxToMm * 2.83465);
+          doc.setFont(
+            mapFontToPdf(firstStyle.fontFamily),
+            pdfFontStyle(firstStyle.bold, firstStyle.italic)
+          );
+          doc.setFontSize(pt);
+          doc.setTextColor(...markerCol.rgb);
+          const markerWWorld = doc.getTextWidth(markerText) / vp.scalePxToMm;
+          const markerXWorld =
+            obj.x +
+            padPx +
+            Math.max(0, pIndentWorld - Math.max(4, firstStyle.fontSize * 0.3) - markerWWorld);
+          const [mx, my] =
+            Math.abs(rotDeg) > 0.25
+              ? rotatePointAround(markerXWorld, markerBaselineYWorld, cxWorld, cyWorld, rotDeg)
+              : [markerXWorld, markerBaselineYWorld];
+          if (Math.abs(rotDeg) > 0.25) {
+            doc.text(markerText, toX(mx), toY(my), { angle: -rotDeg });
+          } else {
+            doc.text(markerText, toX(mx), toY(my));
+          }
+        }
       }
 
-      // Medición total de la línea en mm para aplicar alineación (izquierda, centro, derecha)
+      if (lineSegs.length === 0) {
+        cursorYWorld += maxFsPx * 1.35;
+        return;
+      }
+
+      const isActiveJustifyLine =
+        visualAlign === 'justify' && !wrappedLine.isHardBreakOrLast;
+      const renderSegs: StyledTokenSegment[] = isActiveJustifyLine
+        ? lineSegs.flatMap((seg) =>
+            seg.text
+              .split(/([ ]+)/)
+              .filter((part) => part.length > 0)
+              .map((part) => ({ text: part, style: seg.style }))
+          )
+        : lineSegs;
+
+      // Medición de segmentos en mm para alinear o distribuir espacios en modo justificado
       let totalLineWidthMm = 0;
-      const segWidthsMm = lineSegs.map((seg) => {
+      const segWidthsMm = renderSegs.map((seg) => {
         const pt = Math.max(1.5, seg.style.fontSize * vp.scalePxToMm * 2.83465);
         doc.setFont(
           mapFontToPdf(seg.style.fontFamily),
@@ -1312,18 +1434,36 @@ function renderTextObjectVector(
       });
 
       const totalLineWidthWorld = totalLineWidthMm / vp.scalePxToMm;
-      let startXWorld = obj.x + padPx;
-      if (visualAlign === 'center') {
-        startXWorld = obj.x + padPx + Math.max(0, (contentMaxW - totalLineWidthWorld) / 2);
+      const baseLineXWorld = obj.x + padPx + pIndentWorld;
+      let startXWorld = baseLineXWorld;
+      let extraPerGapWorld = 0;
+      let firstContentIdx = 0;
+
+      if (isActiveJustifyLine) {
+        firstContentIdx = renderSegs.findIndex((seg) => !/^[ ]+$/.test(seg.text));
+        if (firstContentIdx >= 0) {
+          let justifyGapCount = 0;
+          for (let i = firstContentIdx + 1; i < renderSegs.length - 1; i += 1) {
+            if (/^[ ]+$/.test(renderSegs[i].text)) {
+              justifyGapCount += 1;
+            }
+          }
+          const extraWorld = availLineW - totalLineWidthWorld;
+          if (extraWorld > 0.2 && justifyGapCount > 0 && extraWorld < availLineW * 0.65) {
+            extraPerGapWorld = extraWorld / justifyGapCount;
+          }
+        }
+      } else if (visualAlign === 'center') {
+        startXWorld = baseLineXWorld + Math.max(0, (availLineW - totalLineWidthWorld) / 2);
       } else if (visualAlign === 'right') {
-        startXWorld = obj.x + padPx + Math.max(0, contentMaxW - totalLineWidthWorld);
+        startXWorld = baseLineXWorld + Math.max(0, availLineW - totalLineWidthWorld);
       }
 
       // Línea base dentro del renglón (~80% del tamaño de fuente desde el tope de línea)
       const baselineYWorld = cursorYWorld + maxFsPx * 0.92;
       let xRunWorld = startXWorld;
 
-      lineSegs.forEach((seg, sIdx) => {
+      renderSegs.forEach((seg, sIdx) => {
         const pt = Math.max(1.5, seg.style.fontSize * vp.scalePxToMm * 2.83465);
         const rawCol = hasBg ? seg.style.color : resolveColor(seg.style.color);
         const col = parseColorRgb(rawCol, sheetBgRgb);
@@ -1335,37 +1475,55 @@ function renderTextObjectVector(
         doc.setTextColor(...col.rgb);
 
         const segWidthWorld = segWidthsMm[sIdx] / vp.scalePxToMm;
-        const [rx, ry] =
-          Math.abs(rotDeg) > 0.25
-            ? rotatePointAround(xRunWorld, baselineYWorld, cxWorld, cyWorld, rotDeg)
-            : [xRunWorld, baselineYWorld];
+        const isSpaceSeg = /^[ ]+$/.test(seg.text);
+        const isJustifyGap =
+          isActiveJustifyLine &&
+          isSpaceSeg &&
+          sIdx > firstContentIdx &&
+          sIdx < renderSegs.length - 1;
+        const advanceWorld = segWidthWorld + (isJustifyGap ? extraPerGapWorld : 0);
 
-        if (Math.abs(rotDeg) > 0.25) {
-          doc.text(seg.text, toX(rx), toY(ry), { angle: -rotDeg });
-        } else {
-          doc.text(seg.text, toX(rx), toY(ry));
+        if (!isSpaceSeg || !isActiveJustifyLine) {
+          const [rx, ry] =
+            Math.abs(rotDeg) > 0.25
+              ? rotatePointAround(xRunWorld, baselineYWorld, cxWorld, cyWorld, rotDeg)
+              : [xRunWorld, baselineYWorld];
+
+          if (Math.abs(rotDeg) > 0.25) {
+            doc.text(seg.text, toX(rx), toY(ry), { angle: -rotDeg });
+          } else {
+            doc.text(seg.text, toX(rx), toY(ry));
+          }
         }
 
-        if (seg.style.underline && seg.text.trim().length > 0) {
+        const prevUnderline = sIdx > 0 && Boolean(renderSegs[sIdx - 1].style.underline);
+        const nextUnderline =
+          sIdx + 1 < renderSegs.length && Boolean(renderSegs[sIdx + 1].style.underline);
+        const shouldDrawUnderline =
+          seg.style.underline &&
+          (!isSpaceSeg || (prevUnderline && nextUnderline));
+
+        if (shouldDrawUnderline) {
           const uy = baselineYWorld + Math.max(1, seg.style.fontSize * 0.12);
+          const spanEndWorld = xRunWorld + advanceWorld;
           const [ux1, uy1] =
             Math.abs(rotDeg) > 0.25
               ? rotatePointAround(xRunWorld, uy, cxWorld, cyWorld, rotDeg)
               : [xRunWorld, uy];
           const [ux2, uy2] =
             Math.abs(rotDeg) > 0.25
-              ? rotatePointAround(xRunWorld + segWidthWorld, uy, cxWorld, cyWorld, rotDeg)
-              : [xRunWorld + segWidthWorld, uy];
+              ? rotatePointAround(spanEndWorld, uy, cxWorld, cyWorld, rotDeg)
+              : [spanEndWorld, uy];
           doc.setDrawColor(...col.rgb);
           doc.setLineWidth(Math.max(0.14, seg.style.fontSize * 0.06 * vp.scalePxToMm));
           doc.line(toX(ux1), toY(uy1), toX(ux2), toY(uy2));
         }
 
-        xRunWorld += segWidthWorld;
+        xRunWorld += advanceWorld;
       });
 
       cursorYWorld += lineHeightPx;
-    }
+    });
   });
 }
 
@@ -1665,10 +1823,12 @@ function renderTextSearchableFallbackLayer(
   const boxH = domMeasure ? domMeasure.height : Math.max(20, obj.height);
   const defaults = getDefaultRunStyle(obj);
   const safeAlign = normalizeTextAlign(obj.align, 'left');
+  const defaultListStyle = normalizeListStyle(obj.listStyle, 'none');
   const paragraphs = normalizarContenidoTexto(
     Array.isArray(obj.paragraphs) && obj.paragraphs.length > 0 ? obj.paragraphs : obj.content,
     defaults,
-    safeAlign
+    safeAlign,
+    defaultListStyle
   );
   const padPx = 8;
   const maxWidthMm = Math.max(8, (boxW - padPx * 2) * vp.scalePxToMm);
@@ -1676,10 +1836,17 @@ function renderTextSearchableFallbackLayer(
   const cxWorld = obj.x + boxW / 2;
   const cyWorld = obj.y + boxH / 2;
   let cursorYWorld = obj.y + padPx;
+  let numberedCounter = 0;
 
-  paragraphs.forEach((p, pIdx) => {
+  paragraphs.forEach((p) => {
+    const pListStyle = normalizeListStyle(p.listStyle, defaultListStyle);
+    if (pListStyle === 'numbered') {
+      numberedCounter += 1;
+    } else {
+      numberedCounter = 0;
+    }
     const prefix =
-      obj.listStyle === 'bullet' ? '- ' : obj.listStyle === 'numbered' ? `${pIdx + 1}. ` : '';
+      pListStyle === 'bullet' ? '- ' : pListStyle === 'numbered' ? `${numberedCounter}. ` : '';
     const runs = Array.isArray(p.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
     const plain =
       prefix +
@@ -1746,10 +1913,12 @@ function renderTableSearchableTextLayer(
       const maxWidthMm = Math.max(4, (colW - padX * 2) * vp.scalePxToMm);
       const cellAlign = normalizeTextAlign(cell.align, 'left');
       const vAlign = cell.verticalAlign || 'top';
+      const cellListDefault = normalizeListStyle(cell.listStyle, 'none');
       const paragraphs = normalizarContenidoTexto(
         Array.isArray(cell.paragraphs) && cell.paragraphs.length > 0 ? cell.paragraphs : cell.content,
         cellDefaults,
-        cellAlign
+        cellAlign,
+        cellListDefault
       );
 
       const preparedLines: Array<{
@@ -1760,13 +1929,20 @@ function renderTableSearchableTextLayer(
         italic: boolean;
       }> = [];
       let totalBlockHeight = 0;
+      let cellNumberedCounter = 0;
 
-      paragraphs.forEach((p, pIdx) => {
+      paragraphs.forEach((p) => {
+        const pListStyle = normalizeListStyle(p.listStyle, cellListDefault);
+        if (pListStyle === 'numbered') {
+          cellNumberedCounter += 1;
+        } else {
+          cellNumberedCounter = 0;
+        }
         const prefix =
-          cell.listStyle === 'bullet'
+          pListStyle === 'bullet'
             ? '- '
-            : cell.listStyle === 'numbered'
-            ? `${pIdx + 1}. `
+            : pListStyle === 'numbered'
+            ? `${cellNumberedCounter}. `
             : '';
         const runs = Array.isArray(p.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }];
         const leadStyle = resolveRunStyle(runs[0], cellDefaults);

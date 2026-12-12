@@ -68,6 +68,8 @@ export interface SelectionScreenRect {
 export interface CanvasContextActions {
   onCopy: () => void;
   onPaste?: () => void;
+  onPasteText?: () => void;
+  onPastePlainText?: () => void;
   onDuplicate: () => void;
   onCut: () => void;
   onDelete: () => void;
@@ -109,7 +111,9 @@ export interface CanvasContextActions {
 interface CanvasContextMenuProps {
   selectedObjects: CanvasObject[];
   elementMenuAnchor: { x: number; y: number } | null;
+  boardContextAnchor?: { x: number; y: number } | null;
   onCloseElementMenu?: () => void;
+  onCloseBoardMenu?: () => void;
   stageSize: { width: number; height: number };
   hidden: boolean;
   backgroundPattern: BackgroundPattern;
@@ -364,7 +368,9 @@ export function computeSelectionBarPlacement(
 export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
   selectedObjects,
   elementMenuAnchor,
+  boardContextAnchor = null,
   onCloseElementMenu,
+  onCloseBoardMenu,
   stageSize,
   hidden,
   backgroundPattern,
@@ -423,18 +429,20 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
 
   useEffect(() => {
     setActiveSubmenu(null);
-  }, [elementMenuAnchor]);
+  }, [elementMenuAnchor, boardContextAnchor]);
 
   const isElementContextOpen = selectedObjects.length > 0 && Boolean(elementMenuAnchor);
+  const isBoardContextOpen = Boolean(boardContextAnchor);
 
   // Outside pointerdown & Escape close
   useEffect(() => {
-    if (!menuOpen && !isElementContextOpen) return;
+    if (!menuOpen && !isElementContextOpen && !isBoardContextOpen) return;
     const onOutside = (e: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
         setActiveSubmenu(null);
         onCloseElementMenu?.();
+        onCloseBoardMenu?.();
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -442,6 +450,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
         setMenuOpen(false);
         setActiveSubmenu(null);
         onCloseElementMenu?.();
+        onCloseBoardMenu?.();
       }
     };
     document.addEventListener('pointerdown', onOutside, true);
@@ -450,7 +459,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
       document.removeEventListener('pointerdown', onOutside, true);
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [menuOpen, isElementContextOpen, onCloseElementMenu]);
+  }, [menuOpen, isElementContextOpen, isBoardContextOpen, onCloseElementMenu, onCloseBoardMenu]);
 
   const caps = useMemo(
     () => getSelectionContextCapabilities(selectedObjects),
@@ -463,6 +472,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
     setMenuOpen(false);
     setActiveSubmenu(null);
     onCloseElementMenu?.();
+    onCloseBoardMenu?.();
   };
 
   const runAction = (fn: () => void) => {
@@ -525,6 +535,139 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
     );
     return createPortal(panel, submenuHostEl);
   };
+
+  // =====================================================================
+  // MODE C: CLIC DERECHO EN ZONA VACÍA DE LA PIZARRA -> Pegado directo e inserción
+  // =====================================================================
+  if (boardContextAnchor) {
+    const menuW = 232;
+    const estMenuH = 260;
+    const pad = 8;
+    const bottomReserved = 54;
+    const stageW = Math.max(320, stageSize.width || 800);
+    const stageH = Math.max(240, stageSize.height || 600);
+    const maxAllowedH = Math.max(150, stageH - pad - bottomReserved);
+    const menuLeft = Math.max(
+      pad,
+      Math.min(Math.round(boardContextAnchor.x), Math.max(pad, stageW - menuW - pad))
+    );
+    const menuTop = Math.max(
+      pad,
+      Math.min(
+        Math.round(boardContextAnchor.y),
+        Math.max(pad, stageH - bottomReserved - Math.min(estMenuH, maxAllowedH))
+      )
+    );
+    const modeCMaxHeight = Math.max(150, stageH - menuTop - bottomReserved);
+
+    return (
+      <div
+        ref={rootRef}
+        data-export-ignore="true"
+        onContextMenu={(e) => e.preventDefault()}
+        className="no-print absolute inset-0 pointer-events-none z-40"
+      >
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          style={{ left: menuLeft, top: menuTop, width: menuW }}
+          className="pointer-events-auto absolute"
+        >
+          <div
+            data-scrollable-content="true"
+            onWheel={(e) => e.stopPropagation()}
+            style={{ maxHeight: modeCMaxHeight, overscrollBehavior: 'contain' }}
+            className="w-full p-1.5 rounded-xl border theme-surface shadow-2xl backdrop-blur-md select-none space-y-0.5 overflow-y-auto panel-scroll overscroll-contain"
+          >
+            {actions.onPasteText && (
+              <button
+                type="button"
+                onClick={() => runAction(() => actions.onPasteText?.())}
+                title="Pegar texto del portapapeles en este punto"
+                className={itemBtnCls}
+              >
+                <span className="flex items-center gap-2">
+                  <ClipboardPaste className="w-3.5 h-3.5 opacity-75" />
+                  <span>Pegar texto</span>
+                </span>
+                <span className="text-[10px] text-slate-400">Ctrl+V</span>
+              </button>
+            )}
+            {actions.onPastePlainText && (
+              <button
+                type="button"
+                onClick={() => runAction(() => actions.onPastePlainText?.())}
+                title="Pegar texto plano sin estilos externos en este punto"
+                className={itemBtnCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Type className="w-3.5 h-3.5 opacity-75" />
+                  <span>Pegar sin formato</span>
+                </span>
+              </button>
+            )}
+            {canPaste && actions.onPaste && (
+              <button
+                type="button"
+                onClick={() => runAction(() => actions.onPaste?.())}
+                title="Pegar elementos copiados o tabla en este punto"
+                className={itemBtnCls}
+              >
+                <span className="flex items-center gap-2">
+                  <CopyPlus className="w-3.5 h-3.5 opacity-75" />
+                  <span>Pegar aquí</span>
+                </span>
+              </button>
+            )}
+
+            <div className="my-1 border-t theme-border" />
+
+            <button
+              type="button"
+              onClick={() => runAction(actions.onInsertText)}
+              className={itemBtnCls}
+            >
+              <span className="flex items-center gap-2">
+                <Type className="w-3.5 h-3.5 opacity-75" />
+                <span>Nuevo cuadro de texto</span>
+              </span>
+              <span className="text-[10px] text-slate-400">T</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => runAction(actions.onInsertEquation)}
+              className={itemBtnCls}
+            >
+              <span className="flex items-center gap-2">
+                <Sigma className="w-3.5 h-3.5 opacity-75" />
+                <span>Ecuación</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => runAction(actions.onInsertSticky)}
+              className={itemBtnCls}
+            >
+              <span className="flex items-center gap-2">
+                <StickyNote className="w-3.5 h-3.5 opacity-75" />
+                <span>Nota rápida</span>
+              </span>
+              <span className="text-[10px] text-slate-400">N</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => runAction(actions.onImportExternalFile)}
+              className={itemBtnCls}
+            >
+              <span className="flex items-center gap-2">
+                <FileUp className="w-3.5 h-3.5 opacity-75" />
+                <span>Imagen / Archivo...</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // =====================================================================
   // MODE A: ELEMENTO(S) SELECCIONADO(S) -> Menú contextual ÚNICAMENTE con clic derecho
@@ -1448,20 +1591,48 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
               }}
               className="w-full p-1.5 rounded-xl border theme-surface shadow-2xl backdrop-blur-md space-y-0.5 overflow-y-auto panel-scroll overscroll-contain"
             >
-              {canPaste && actions.onPaste && (
+              {(canPaste && (actions.onPaste || actions.onPasteText || actions.onPastePlainText)) && (
                 <>
-                  <button
-                    type="button"
-                    onMouseEnter={() => setActiveSubmenu(null)}
-                    onClick={() => runAction(() => actions.onPaste?.())}
-                    className={itemBtnCls}
-                  >
-                    <span className="flex items-center gap-2">
-                      <ClipboardPaste className="w-3.5 h-3.5 opacity-75" />
-                      <span>Pegar aquí</span>
-                    </span>
-                    <span className="text-[10px] text-slate-400">Ctrl+V</span>
-                  </button>
+                  {actions.onPaste && (
+                    <button
+                      type="button"
+                      onMouseEnter={() => setActiveSubmenu(null)}
+                      onClick={() => runAction(() => actions.onPaste?.())}
+                      className={itemBtnCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <ClipboardPaste className="w-3.5 h-3.5 opacity-75" />
+                        <span>Pegar aquí</span>
+                      </span>
+                      <span className="text-[10px] text-slate-400">Ctrl+V</span>
+                    </button>
+                  )}
+                  {actions.onPasteText && (
+                    <button
+                      type="button"
+                      onMouseEnter={() => setActiveSubmenu(null)}
+                      onClick={() => runAction(() => actions.onPasteText?.())}
+                      className={itemBtnCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Type className="w-3.5 h-3.5 opacity-75" />
+                        <span>Pegar texto</span>
+                      </span>
+                    </button>
+                  )}
+                  {actions.onPastePlainText && (
+                    <button
+                      type="button"
+                      onMouseEnter={() => setActiveSubmenu(null)}
+                      onClick={() => runAction(() => actions.onPastePlainText?.())}
+                      className={itemBtnCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Type className="w-3.5 h-3.5 opacity-75" />
+                        <span>Pegar sin formato</span>
+                      </span>
+                    </button>
+                  )}
                   <div className="my-1 border-t theme-border" />
                 </>
               )}

@@ -27,6 +27,7 @@ import { getTextFontCss } from '../utils/textFonts';
 import { isOptEnabled } from '../utils/optFlags';
 import {
   type SelectionStyleSummary,
+  applyListStyleToAllParagraphs,
   getDefaultRunStyle,
   normalizarContenidoTexto,
   normalizeTextAlign,
@@ -320,6 +321,7 @@ interface CanvasObjectItemProps {
   // V1.11.10-2: Medición ceñida de texto usando ref de zoom para no invalidar React.memo durante zoom/pan
   measureZoomRef?: React.RefObject<number>;
   onTextTightBoundsMeasured?: () => void;
+  onSyncTextHeight?: (id: string, height: number) => void;
   onObjectPointerDown: (
     e: React.PointerEvent,
     obj: CanvasObject,
@@ -394,6 +396,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
     activeRichTextEditorRef,
     measureZoomRef,
     onTextTightBoundsMeasured,
+    onSyncTextHeight,
     onObjectPointerDown,
     onObjectDoubleClick,
     onObjectContextMenu,
@@ -448,13 +451,23 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
     const isRefBg =
       (obj.type === 'image' || obj.type === 'document') && obj.isReferenceBackground;
 
-    // V1.11.10-2: Mide y memoriza el área ajustada de cuadros de texto solo cuando cambia su texto, formato o ancho
+    // V1.11.10-2 / V1.11.15: Mide límites ceñidos y sincroniza la altura real del cuadro de texto con su contenido
     const textTightKey =
       obj.type === 'text' && !isEditingText ? buildTextTightMeasureKey(obj, katexReady) : '';
     React.useLayoutEffect(() => {
       if (obj.type !== 'text' || isEditingText || isDragging) return;
       const host = itemRef.current;
       if (!host) return;
+      const measureEl = host.querySelector<HTMLElement>('[data-rt-content-measure="true"]');
+      if (measureEl && !locked && onSyncTextHeight) {
+        const measuredH = Math.max(28, Math.ceil(measureEl.offsetHeight));
+        if (
+          Number.isFinite(measuredH) &&
+          Math.abs(measuredH - (Number.isFinite(obj.height) ? obj.height : 0)) > 1
+        ) {
+          onSyncTextHeight(obj.id, measuredH);
+        }
+      }
       const curZoom = measureZoomRef?.current ?? 1;
       const prev = getCachedTextTightLocalBox(obj, katexReady);
       const measured = measureTextHostTightLocalBox(host, obj, curZoom);
@@ -469,10 +482,12 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       isEditingText,
       isDragging,
       isSelected,
+      locked,
       katexReady,
       obj,
       measureZoomRef,
       onTextTightBoundsMeasured,
+      onSyncTextHeight,
     ]);
 
     const renderShapeSvg = (shape: ShapeObject) => {
@@ -719,7 +734,8 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
           ? txt.paragraphs
           : txt?.content,
         defaults,
-        safeAlign
+        safeAlign,
+        txt.listStyle || 'none'
       );
       const resolveTextColor = (color: string) =>
         txt.backgroundColor === 'transparent' ? resolveDisplayStrokeColor(color) : color;
@@ -761,7 +777,20 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 // V1.11.10-1: El cambio de viñetas/numeración se deshace localmente dentro del editor sin fragmentar la pizarra
                 onUpdateObjects(
                   [txt.id],
-                  (o) => ({ ...(o as TextObject), listStyle: nextListStyle }),
+                  (o) => {
+                    const t = o as TextObject;
+                    const tDefaults = getDefaultRunStyle(t);
+                    const baseParas = normalizarContenidoTexto(
+                      Array.isArray(t.paragraphs) && t.paragraphs.length > 0 ? t.paragraphs : t.content,
+                      tDefaults,
+                      normalizeTextAlign(t.align, 'left'),
+                      t.listStyle || 'none'
+                    );
+                    return syncTextObjectFromParagraphs(
+                      t,
+                      applyListStyleToAllParagraphs(baseParas, nextListStyle, tDefaults)
+                    );
+                  },
                   false
                 );
                 requestAnimationFrame(() => activeRichTextEditorRef?.current?.focus());
@@ -793,10 +822,8 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                   (p.runs || []).some((r) => Boolean(r.math) || (r.text || '').length > 0)
                 );
                 const minAutoW = hasTextOrMath ? 24 : 64;
-                // V1.11.10-2: Evita inflar la altura mínima por encima de 28 px en cuadros automáticos
-                const nextHeight = isAuto
-                  ? Math.max(28, height)
-                  : Math.max(curHeight, height);
+                // V1.11.15: Altura acoplada al contenido real tanto al crecer como al encoger
+                const nextHeight = Math.max(28, height);
                 const nextWidth =
                   isAuto && width !== undefined ? Math.max(minAutoW, width) : curWidth;
 
@@ -866,9 +893,9 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 ? Math.max(TEXT_AUTO_MAX_WIDTH, obj.width || TEXT_AUTO_MAX_WIDTH)
                 : TEXT_AUTO_MAX_WIDTH
               : undefined,
-          // V1.11.8-16: Tablas conservan altura exacta para permitir compactación libre hasta ~40 px
+          // V1.11.15: Los cuadros de texto ajustan su altura libremente al contenido real (permite crecer y encoger)
           ...(obj.type === 'text'
-            ? { minHeight: obj.height, height: 'auto' }
+            ? { minHeight: 28, height: 'auto' }
             : { height: obj.height }),
           opacity: obj.opacity,
           transform: obj.rotation ? `rotate(${obj.rotation}deg)` : undefined,
@@ -1154,6 +1181,7 @@ export interface StaticObjectsLayerProps {
   equationEditorRef?: React.RefObject<EquationNodeEditorHandle | null>;
   activeRichTextEditorRef?: React.RefObject<RichTextEditorHandle | null>;
   onTextTightBoundsMeasured?: () => void;
+  onSyncTextHeight?: (id: string, height: number) => void;
   onObjectPointerDown: (
     e: React.PointerEvent,
     obj: CanvasObject,
@@ -1230,6 +1258,7 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
     equationEditorRef,
     activeRichTextEditorRef,
     onTextTightBoundsMeasured,
+    onSyncTextHeight,
     onObjectPointerDown,
     onObjectDoubleClick,
     onObjectContextMenu,
@@ -1304,6 +1333,7 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
               onTextTightBoundsMeasured={
                 obj.type === 'text' ? onTextTightBoundsMeasured : undefined
               }
+              onSyncTextHeight={obj.type === 'text' ? onSyncTextHeight : undefined}
               onObjectPointerDown={onObjectPointerDown}
               onObjectDoubleClick={onObjectDoubleClick}
               onObjectContextMenu={onObjectContextMenu}

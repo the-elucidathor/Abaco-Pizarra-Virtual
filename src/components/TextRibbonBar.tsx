@@ -14,6 +14,7 @@ import {
   Underline,
 } from 'lucide-react';
 import type {
+  ParagraphListStyle,
   SpellcheckLanguage,
   TextAlign,
   TextFontFamily,
@@ -37,7 +38,9 @@ interface TextRibbonBarProps {
   ) => void;
   onStepFontSize: (delta: number) => void;
   onApplyAlign: (align: TextAlign) => void;
-  onChangeListStyle: (next: 'none' | 'bullet' | 'numbered') => void;
+  onChangeListStyle: (
+    next: ParagraphListStyle | 'toggle-bullet' | 'toggle-numbered'
+  ) => void;
   onChangeLang: (next: SpellcheckLanguage) => void;
   onStartColorPreview: () => void;
   onPreviewColor: (hex: string) => void;
@@ -85,9 +88,9 @@ export const TextRibbonBar: React.FC<TextRibbonBarProps> = React.memo(({
   const italicState = summary ? summary.italic : textObject.italic;
   const underlineState = summary ? summary.underline : textObject.underline;
   const alignState = summary ? summary.align : textObject.align;
-  const isAutoWidth =
-    textObject.widthMode === 'auto' ||
-    (textObject.widthMode === undefined && Boolean(textObject.autoWidth ?? true));
+  const listState: ParagraphListStyle | 'mixed' = summary
+    ? summary.listStyle
+    : textObject.listStyle ?? 'none';
 
   const toggleBtnCls = (val: boolean | 'mixed') => {
     if (val === true) return 'theme-accent-btn border-transparent';
@@ -261,11 +264,7 @@ export const TextRibbonBar: React.FC<TextRibbonBarProps> = React.memo(({
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => onApplyAlign('justify')}
             className={`p-1.5 rounded border h-8 w-8 flex items-center justify-center transition-colors ${alignBtnCls('justify')}`}
-            title={
-              isAutoWidth
-                ? 'Justificar (Ctrl+J) — desactiva ancho automático para ver efecto'
-                : 'Justificar (Ctrl+J)'
-            }
+            title="Justificar (Ctrl+J)"
           >
             <AlignJustify className="w-3.5 h-3.5" />
           </button>
@@ -273,30 +272,38 @@ export const TextRibbonBar: React.FC<TextRibbonBarProps> = React.memo(({
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() =>
-              onChangeListStyle(textObject.listStyle === 'bullet' ? 'none' : 'bullet')
+            onClick={() => onChangeListStyle('toggle-bullet')}
+            className={`p-1.5 rounded border h-8 w-8 flex items-center justify-center transition-colors ${toggleBtnCls(
+              listState === 'bullet'
+                ? true
+                : listState === 'mixed'
+                ? 'mixed'
+                : false
+            )}`}
+            title={
+              listState === 'mixed'
+                ? 'Viñetas mixtas — clic para aplicar a la selección'
+                : 'Viñetas'
             }
-            className={`p-1.5 rounded border h-8 w-8 flex items-center justify-center transition-colors ${
-              textObject.listStyle === 'bullet'
-                ? 'theme-accent-btn border-transparent'
-                : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
-            }`}
-            title="Viñetas"
           >
             <List className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() =>
-              onChangeListStyle(textObject.listStyle === 'numbered' ? 'none' : 'numbered')
+            onClick={() => onChangeListStyle('toggle-numbered')}
+            className={`p-1.5 rounded border h-8 w-8 flex items-center justify-center transition-colors ${toggleBtnCls(
+              listState === 'numbered'
+                ? true
+                : listState === 'mixed'
+                ? 'mixed'
+                : false
+            )}`}
+            title={
+              listState === 'mixed'
+                ? 'Lista numerada mixta — clic para aplicar a la selección'
+                : 'Lista numerada'
             }
-            className={`p-1.5 rounded border h-8 w-8 flex items-center justify-center transition-colors ${
-              textObject.listStyle === 'numbered'
-                ? 'theme-accent-btn border-transparent'
-                : 'theme-border theme-surface hover:bg-black/5 dark:hover:bg-white/10'
-            }`}
-            title="Lista numerada"
           >
             <ListOrdered className="w-3.5 h-3.5" />
           </button>
