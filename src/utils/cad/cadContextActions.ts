@@ -52,6 +52,7 @@ export interface SelectionContextCapabilities {
   hasGroup: boolean;
   canGroup: boolean;
   canUngroup: boolean;
+  canSaveBlock: boolean;
   canRotate: boolean;
   canMirror: boolean;
   canArray: boolean;
@@ -82,6 +83,7 @@ export function getSelectionContextCapabilities(
   const distinctGroupUnits = new Set(selectedObjects.map((o) => o.groupId || o.id));
   const canGroup = count >= 2 && distinctGroupUnits.size >= 2;
   const canUngroup = hasGroup;
+  const canSaveBlock = count >= 2 || hasGroup;
 
   const canRotate = unlocked.some((o) => o.type !== 'dimension');
   const canMirror = unlocked.length > 0;
@@ -114,6 +116,7 @@ export function getSelectionContextCapabilities(
     hasGroup,
     canGroup,
     canUngroup,
+    canSaveBlock,
     canRotate,
     canMirror,
     canArray,

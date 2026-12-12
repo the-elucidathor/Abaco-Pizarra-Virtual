@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  CustomBlockRecord,
   CustomThemeColors,
   FolderRecord,
   ProjectSnapshotMeta,
@@ -12,15 +13,17 @@ import { APP_VERSION } from '../version';
 export const MAX_PROJECT_VERSIONS = 5;
 
 const DB_NAME = 'abaco-pizarra-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_PROJECTS = 'projects';
 const STORE_FOLDERS = 'folders';
 const STORE_SNAPSHOTS = 'snapshots';
+const STORE_CUSTOM_BLOCKS = 'custom_blocks';
 const SETTINGS_KEY = 'abaco_settings_v1';
 const LAST_PROJECT_KEY = 'abaco_last_project_id_v1';
 const RECENT_PROJECTS_KEY = 'abaco_recent_projects_v1';
 const LAST_BACKUP_AT_KEY = 'abaco_last_backup_at_v1';
 const VIEWPORT_CACHE_KEY = 'abaco_viewport_cache_v1';
+const CUSTOM_BLOCKS_FALLBACK_KEY = 'abaco_custom_blocks_v1';
 const MAX_CACHED_VIEWPORT_PROJECTS = 50;
 
 interface StoredSnapshot {
@@ -46,8 +49,17 @@ function openDb(): Promise<IDBDatabase> {
         const snapStore = db.createObjectStore(STORE_SNAPSHOTS, { keyPath: 'snapshotId' });
         snapStore.createIndex('projectId', 'projectId', { unique: false });
       }
+      if (!db.objectStoreNames.contains(STORE_CUSTOM_BLOCKS)) {
+        db.createObjectStore(STORE_CUSTOM_BLOCKS, { keyPath: 'id' });
+      }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
 }
@@ -1029,3 +1041,65 @@ export async function restoreBackupJson(rawJson: string): Promise<number> {
   setLastBackupTimestamp(Date.now());
   return count;
 }
+
+function readCustomBlocksFallback(): CustomBlockRecord[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_BLOCKS_FALLBACK_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as CustomBlockRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCustomBlocksFallback(blocks: CustomBlockRecord[]): void {
+  try {
+    localStorage.setItem(CUSTOM_BLOCKS_FALLBACK_KEY, JSON.stringify(blocks));
+  } catch {
+    // Ignorar error de cuota en localStorage
+  }
+}
+
+export async function readRawCustomBlocks(): Promise<CustomBlockRecord[]> {
+  try {
+    const list = await idbGetAll<CustomBlockRecord>(STORE_CUSTOM_BLOCKS);
+    if (Array.isArray(list) && list.length > 0) {
+      return list;
+    }
+    const fallback = readCustomBlocksFallback();
+    if (fallback.length > 0) {
+      for (const blk of fallback) {
+        await idbPut(STORE_CUSTOM_BLOCKS, blk).catch(() => {});
+      }
+      return fallback;
+    }
+    return list;
+  } catch {
+    return readCustomBlocksFallback();
+  }
+}
+
+export async function putRawCustomBlock(block: CustomBlockRecord): Promise<void> {
+  try {
+    await idbPut(STORE_CUSTOM_BLOCKS, block);
+    const all = await idbGetAll<CustomBlockRecord>(STORE_CUSTOM_BLOCKS);
+    writeCustomBlocksFallback(all);
+  } catch {
+    const fallback = readCustomBlocksFallback().filter((b) => b.id !== block.id);
+    fallback.push(block);
+    writeCustomBlocksFallback(fallback);
+  }
+}
+
+export async function deleteRawCustomBlock(blockId: string): Promise<void> {
+  try {
+    await idbDelete(STORE_CUSTOM_BLOCKS, blockId);
+    const all = await idbGetAll<CustomBlockRecord>(STORE_CUSTOM_BLOCKS);
+    writeCustomBlocksFallback(all);
+  } catch {
+    const fallback = readCustomBlocksFallback().filter((b) => b.id !== blockId);
+    writeCustomBlocksFallback(fallback);
+  }
+}
+

@@ -314,10 +314,76 @@
 
 @media (prefers-reduced-motion: reduce) {
   .pm-modal-root,
-  .pm-modal-root * {
+  .pm-modal-root *,
+  .blk-theme-scope,
+  .blk-theme-scope * {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }
+}
+
+/* V1.11.14: Tokens de interfaz para Bloques personalizados derivados del tema activo */
+.blk-theme-scope {
+  --blk-surface: var(--ui-surface);
+  --blk-surface-alt: color-mix(in srgb, var(--ui-surface-alt) 58%, var(--ui-surface));
+  --blk-card-bg: color-mix(in srgb, var(--ui-surface-alt) 42%, var(--ui-surface));
+  --blk-input-bg: color-mix(in srgb, var(--ui-bg) 68%, var(--ui-surface));
+  --blk-hover-bg: color-mix(in srgb, var(--ui-text) 7%, transparent);
+  --blk-selected-bg: color-mix(in srgb, var(--ui-accent) 15%, var(--ui-surface));
+  --blk-border: color-mix(in srgb, var(--ui-border) 88%, transparent);
+  --blk-border-subtle: color-mix(in srgb, var(--ui-border) 56%, transparent);
+  --blk-text: var(--ui-text);
+  --blk-muted: color-mix(in srgb, var(--ui-text) 78%, var(--ui-bg));
+  --blk-accent: var(--ui-accent);
+  --blk-accent-text: var(--ui-accent-text, var(--ui-accent));
+  --blk-accent-soft: var(--ui-accent-soft);
+  --blk-accent-btn-text: var(--ui-accent-btn-text, white);
+  --blk-warn-text: color-mix(in srgb, rgb(217, 119, 6) 72%, var(--ui-text));
+  --blk-warn-bg: color-mix(in srgb, rgb(245, 158, 11) 14%, var(--ui-surface));
+  --blk-danger-text: color-mix(in srgb, rgb(220, 38, 38) 70%, var(--ui-text));
+  --blk-danger-bg: color-mix(in srgb, rgb(220, 38, 38) 14%, var(--ui-surface));
+  color: var(--blk-text);
+}
+
+.blk-panel {
+  background-color: var(--blk-surface);
+  border: 1px solid var(--blk-border);
+  color: var(--blk-text);
+}
+
+.blk-card {
+  background-color: var(--blk-card-bg);
+  border: 1px solid var(--blk-border);
+  transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
+}
+
+.blk-card:hover {
+  border-color: color-mix(in srgb, var(--blk-accent) 52%, var(--blk-border));
+  background-color: color-mix(in srgb, var(--blk-surface-alt) 68%, var(--blk-surface));
+}
+
+.blk-input {
+  background-color: var(--blk-input-bg);
+  border: 1px solid var(--blk-border);
+  color: var(--blk-text);
+}
+
+.blk-input::placeholder {
+  color: var(--blk-muted);
+  opacity: 0.82;
+}
+
+.blk-row-btn {
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.blk-row-btn:hover {
+  background-color: var(--blk-hover-bg);
+}
+
+.blk-focus:focus-visible {
+  outline: 2px solid var(--blk-accent);
+  outline-offset: 2px;
 }
 
 .font-mono-tabular {

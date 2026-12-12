@@ -526,6 +526,17 @@ export interface FolderRecord {
   createdAt: number;
 }
 
+export interface CustomBlockRecord {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  width: number;
+  height: number;
+  objects: CanvasObject[];
+  groups: GroupRecord[];
+}
+
 export interface ProjectSnapshotMeta {
   snapshotId: string;
   savedAt: number;

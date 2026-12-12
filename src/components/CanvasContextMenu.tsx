@@ -7,6 +7,7 @@ import {
   AlignEndVertical,
   AlignStartHorizontal,
   AlignStartVertical,
+  Blocks,
   Check,
   ChevronDown,
   ChevronRight,
@@ -76,6 +77,7 @@ export interface CanvasContextActions {
   onSetCommonStrokeWidth: (width: number) => void;
   onGroup: () => void;
   onUngroup: () => void;
+  onSaveAsBlock?: () => void;
   onAlign: (axis: 'left' | 'center-h' | 'right' | 'top' | 'center-v' | 'bottom') => void;
   onDistribute: (dir: 'horizontal' | 'vertical') => void;
   onJoinSegments: () => void;
@@ -603,7 +605,21 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
                 <span className="text-[10px] text-slate-400 font-mono">DES</span>
               </button>
             )}
-            {(caps.canGroup || caps.canUngroup) && (
+            {caps.canSaveBlock && actions.onSaveAsBlock && (
+              <button
+                type="button"
+                onMouseEnter={() => setActiveSubmenu(null)}
+                onClick={() => runAction(() => actions.onSaveAsBlock?.())}
+                title="Guardar la selección o agrupación actual como bloque reutilizable"
+                className={itemBtnCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Blocks className="w-3.5 h-3.5 opacity-75" />
+                  <span>Guardar como bloque...</span>
+                </span>
+              </button>
+            )}
+            {(caps.canGroup || caps.canUngroup || (caps.canSaveBlock && Boolean(actions.onSaveAsBlock))) && (
               <div className="my-1 border-t theme-border" />
             )}
 

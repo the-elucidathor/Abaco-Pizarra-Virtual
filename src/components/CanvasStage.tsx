@@ -342,6 +342,7 @@ interface CanvasStageProps {
   onCanvasPointerActivity?: (overCanvas: boolean) => void;
   onDoubleClickGraph: (obj: GraphObject) => void;
   onDropFiles: (files: FileList, worldX: number, worldY: number) => void;
+  onDropCustomBlock?: (blockId: string, worldX: number, worldY: number) => void;
   onSwitchToSelect: () => void;
   cadConfig: CadDraftingConfig;
   cadSession: CadSessionState;
@@ -540,6 +541,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onCanvasPointerActivity,
   onDoubleClickGraph,
   onDropFiles,
+  onDropCustomBlock,
   onSwitchToSelect,
   cadConfig,
   cadSession,
@@ -596,6 +598,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const [trimPreview, setTrimPreview] = useState<AutoTrimPreview | null>(null);
   const [liveCadCursor, setLiveCadCursor] = useState<CadResolvedCursor | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [isBlockDragOver, setIsBlockDragOver] = useState(false);
   const [dimOverrideDraft, setDimOverrideDraft] = useState('');
   const [elementMenuAnchor, setElementMenuAnchor] = useState<{ x: number; y: number } | null>(null);
   const [areaDrag, setAreaDrag] = useState<{
@@ -5135,12 +5138,28 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }}
       onDragOver={(e) => {
         e.preventDefault();
-        setIsDragOver(true);
+        const types = Array.from(e.dataTransfer.types || []);
+        if (types.includes('text/abaco-block')) {
+          setIsBlockDragOver(true);
+          setIsDragOver(false);
+        } else {
+          setIsDragOver(true);
+        }
       }}
-      onDragLeave={() => setIsDragOver(false)}
+      onDragLeave={() => {
+        setIsDragOver(false);
+        setIsBlockDragOver(false);
+      }}
       onDrop={(e) => {
         e.preventDefault();
         setIsDragOver(false);
+        setIsBlockDragOver(false);
+        const blockId = e.dataTransfer.getData('text/abaco-block');
+        if (blockId) {
+          const w = screenToWorld(e.clientX, e.clientY);
+          onDropCustomBlock?.(blockId, w.x, w.y);
+          return;
+        }
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           const w = screenToWorld(e.clientX, e.clientY);
           onDropFiles(e.dataTransfer.files, w.x, w.y);
@@ -6880,6 +6899,25 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         >
           <div className="bg-white dark:bg-slate-900 px-6 py-4 rounded-xl shadow-xl text-sm font-semibold text-blue-700 dark:text-blue-300">
             Suelta aquí imágenes (PNG, JPG, SVG) o documentos (PDF, DOCX, XLSX, TXT)
+          </div>
+        </div>
+      )}
+
+      {/* Drag & Drop Custom Block Overlay */}
+      {isBlockDragOver && (
+        <div
+          data-export-ignore="true"
+          className="blk-theme-scope absolute inset-0 border-2 border-dashed flex items-center justify-center z-40 pointer-events-none"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--blk-accent) 10%, transparent)',
+            borderColor: 'var(--blk-accent)',
+          }}
+        >
+          <div
+            className="blk-panel px-5 py-3 rounded-xl shadow-xl text-xs font-semibold"
+            style={{ borderColor: 'var(--blk-accent)' }}
+          >
+            Suelta aquí para insertar el bloque en el lienzo
           </div>
         </div>
       )}

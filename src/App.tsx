@@ -50,6 +50,11 @@ const NewBoardModal = lazy(() =>
     default: m.NewBoardModal,
   }))
 );
+const SaveBlockModal = lazy(() =>
+  import('./components/blocks/SaveBlockModal').then((m) => ({
+    default: m.SaveBlockModal,
+  }))
+);
 import {
   DEFAULT_TOOL_OPTIONS,
   createEmptyBoard,
@@ -81,11 +86,22 @@ import {
   saveSettings,
   saveSheetWheelHintDismissed,
 } from './services/storageService';
+import {
+  type PreparedBlockDraft,
+  canSaveSelectionAsBlock,
+  deleteCustomBlock,
+  instantiateCustomBlockForBoard,
+  listCustomBlocks,
+  prepareBlockDraftFromSelection,
+  renameCustomBlock,
+  saveCustomBlock,
+} from './services/customBlocksService';
 import type {
   AppSettings,
   Board,
   BoardSheet,
   CanvasObject,
+  CustomBlockRecord,
   DocumentObject,
   EquationObject,
   GraphObject,
@@ -427,6 +443,11 @@ export default function App() {
     mode: 'board' | 'project';
     folderId?: string;
   }>({ open: false, mode: 'board' });
+  const [customBlocks, setCustomBlocks] = useState<CustomBlockRecord[]>([]);
+  const [saveBlockModal, setSaveBlockModal] = useState<{
+    open: boolean;
+    draft: PreparedBlockDraft | null;
+  }>({ open: false, draft: null });
 
   const [inspectorTab, setInspectorTab] = useState<'props' | 'layers' | 'arrange'>('props');
   const [quickCmdOpen, setQuickCmdOpen] = useState(false);
@@ -547,6 +568,21 @@ export default function App() {
       // ignore storage quota
     }
   }, [cadConfig]);
+
+  // Carga inicial de biblioteca global de bloques personalizados
+  useEffect(() => {
+    let active = true;
+    void listCustomBlocks()
+      .then((list) => {
+        if (active) setCustomBlocks(list);
+      })
+      .catch(() => {
+        // Ignorar fallo inicial de lectura de bloques
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Validación previa al renderizado y recuperación automática en arranque (incluye modo seguro)
   const applyProjectValidation = useCallback((candidate: WhiteboardProject) => {
@@ -1594,6 +1630,184 @@ export default function App() {
       });
     },
     [mutateActiveBoard]
+  );
+
+  const canSaveCurrentSelectionAsBlock = useMemo(
+    () => canSaveSelectionAsBlock(selectedObjects),
+    [selectedObjects]
+  );
+
+  const handleOpenSaveBlockModal = useCallback(() => {
+    const draft = prepareBlockDraftFromSelection(
+      selectedObjects,
+      ensureGroupsArray(activeBoard.groups)
+    );
+    if (!draft) {
+      setNoticeToast('Selecciona una agrupación o al menos 2 elementos válidos para guardar como bloque.');
+      return;
+    }
+    setSaveBlockModal({ open: true, draft });
+  }, [selectedObjects, activeBoard.groups]);
+
+  const handleSaveCustomBlock = useCallback(
+    async (params: {
+      name: string;
+      overwriteBlockId?: string;
+      replaceBlockId?: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      if (!saveBlockModal.draft) {
+        return { ok: false, error: 'No hay elementos seleccionados para guardar.' };
+      }
+      const res = await saveCustomBlock({
+        name: params.name,
+        draft: saveBlockModal.draft,
+        overwriteBlockId: params.overwriteBlockId,
+        replaceBlockId: params.replaceBlockId,
+      });
+      setCustomBlocks(res.blocks);
+      if (!res.ok) {
+        if (res.reason === 'empty-name') {
+          return { ok: false, error: 'Escribe un nombre obligatorio para el bloque.' };
+        }
+        if (res.reason === 'duplicate-name') {
+          return {
+            ok: false,
+            error: `Ya existe un bloque llamado «${res.existingDuplicate?.name || params.name}».`,
+          };
+        }
+        if (res.reason === 'limit-reached') {
+          return {
+            ok: false,
+            error: 'Se alcanzó el límite de 50 bloques. Selecciona uno para reemplazarlo.',
+          };
+        }
+        return { ok: false, error: 'No se pudo guardar el bloque personalizado.' };
+      }
+      setNoticeToast(
+        params.replaceBlockId
+          ? `Bloque «${res.block?.name}» guardado reemplazando al anterior.`
+          : params.overwriteBlockId
+          ? `Bloque «${res.block?.name}» actualizado.`
+          : `Bloque «${res.block?.name}» guardado en tu biblioteca.`
+      );
+      return { ok: true };
+    },
+    [saveBlockModal.draft]
+  );
+
+  const handleRenameCustomBlock = useCallback(
+    async (blockId: string, nextName: string): Promise<{ ok: boolean; error?: string }> => {
+      const res = await renameCustomBlock(blockId, nextName);
+      setCustomBlocks(res.blocks);
+      if (!res.ok) {
+        if (res.reason === 'empty-name') {
+          return { ok: false, error: 'El nombre es obligatorio.' };
+        }
+        if (res.reason === 'duplicate-name') {
+          return { ok: false, error: 'Ya existe un bloque con ese nombre.' };
+        }
+        return { ok: false, error: 'No se pudo renombrar el bloque.' };
+      }
+      return { ok: true };
+    },
+    []
+  );
+
+  const handleDeleteCustomBlock = useCallback(async (blockId: string) => {
+    const next = await deleteCustomBlock(blockId);
+    setCustomBlocks(next);
+  }, []);
+
+  const handleInsertCustomBlock = useCallback(
+    (blockOrId: CustomBlockRecord | string, dropWorld?: Point2D) => {
+      const block =
+        typeof blockOrId === 'string'
+          ? customBlocks.find((b) => b.id === blockOrId)
+          : blockOrId;
+      if (!block || block.objects.length === 0) return;
+
+      const rect = stageRef.current?.getBoundingClientRect();
+      const centerWorld: Point2D = dropWorld ?? {
+        x: ((rect?.width ?? 900) / 2 - activeBoard.viewport.panX) / activeBoard.viewport.zoom,
+        y: ((rect?.height ?? 600) / 2 - activeBoard.viewport.panY) / activeBoard.viewport.zoom,
+      };
+
+      let targetLeft = centerWorld.x - block.width / 2;
+      let targetTop = centerWorld.y - block.height / 2;
+
+      if (
+        isFixedSizeBoard(activeBoard) &&
+        activeBoard.pageWidth &&
+        activeBoard.pageHeight
+      ) {
+        const sheets = normalizarHojas(activeBoard);
+        const sheetIdx = findClosestSheetIndexForWorldY(
+          centerWorld.y,
+          sheets.length,
+          activeBoard.pageHeight
+        );
+        const sheetTop = getSheetY(sheetIdx, activeBoard.pageHeight);
+        const sheetSettings = normalizarAjustesHoja(activeBoard);
+        let minX = 0;
+        let minY = sheetTop;
+        let maxX = activeBoard.pageWidth;
+        let maxY = sheetTop + activeBoard.pageHeight;
+
+        if (sheetSettings.showFrame && sheetSettings.clipToFrame) {
+          const frame = computePageFrameGeometry(
+            activeBoard.pageWidth,
+            activeBoard.pageHeight,
+            activeBoard.gridSize || 28,
+            sheetSettings.frameMarginMm,
+            activeBoard.backgroundPattern
+          );
+          minX = frame.x;
+          minY = sheetTop + frame.y;
+          maxX = frame.x + frame.width;
+          maxY = sheetTop + frame.y + frame.height;
+        }
+
+        if (maxX - minX >= block.width) {
+          targetLeft = clamp(targetLeft, minX, maxX - block.width);
+        } else {
+          targetLeft = minX;
+        }
+        if (maxY - minY >= block.height) {
+          targetTop = clamp(targetTop, minY, maxY - block.height);
+        } else {
+          targetTop = minY;
+        }
+      }
+
+      const maxZ = activeBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0);
+      const { clones, newGroups } = instantiateCustomBlockForBoard(block, {
+        targetLeft,
+        targetTop,
+        layerId: activeBoard.activeLayerId,
+        startZIndex: maxZ + 1,
+      });
+      if (clones.length === 0) return;
+
+      pushHistory(activeBoard.objects, activeBoard.groups);
+      mutateActiveBoard((b) => ({
+        ...b,
+        objects: recomputeAssociativeDimensions([...b.objects, ...clones], cadConfig),
+        groups: [...ensureGroupsArray(b.groups), ...newGroups],
+      }));
+      setSelectedIds(clones.map((c) => c.id));
+      setActiveTool('select');
+      setCadSession((prev) => ({
+        ...prev,
+        statusMessage: `Bloque "${block.name}" insertado`,
+      }));
+    },
+    [
+      activeBoard,
+      cadConfig,
+      customBlocks,
+      mutateActiveBoard,
+      pushHistory,
+    ]
   );
 
   // V1.11.8-1: Copia y corte sobre almacenamiento persistente de módulo (sin escribir en navigator.clipboard)
@@ -3827,6 +4041,7 @@ export default function App() {
         showExportModal ||
         showProjectManager ||
         newBoardModal.open ||
+        saveBlockModal.open ||
         equationModal.open ||
         Boolean(inlineTextEquationModal) ||
         graphModal.open ||
@@ -4132,6 +4347,7 @@ export default function App() {
     showExportModal,
     showProjectManager,
     newBoardModal.open,
+    saveBlockModal.open,
     equationModal.open,
     inlineTextEquationModal,
     graphModal.open,
@@ -4279,6 +4495,7 @@ export default function App() {
       },
       onGroup: handleGroup,
       onUngroup: handleUngroup,
+      onSaveAsBlock: handleOpenSaveBlockModal,
       onAlign: handleAlign,
       onDistribute: handleDistribute,
       onJoinSegments: handleJoinSegments,
@@ -4344,6 +4561,7 @@ export default function App() {
       handleInsertTable,
       handleInsertTextObject,
       handleJoinSegments,
+      handleOpenSaveBlockModal,
       handleUngroup,
       handleUpdateObjects,
       mutateActiveBoard,
@@ -4672,6 +4890,14 @@ export default function App() {
                 tableImportInputRef.current?.click();
               }}
               onInsertTable={(rows, cols, mode) => handleInsertTable(rows, cols, mode)}
+              customBlocks={customBlocks}
+              canSaveSelectionAsBlock={canSaveCurrentSelectionAsBlock}
+              settings={settings}
+              cadConfig={cadConfig}
+              onRequestSaveBlock={handleOpenSaveBlockModal}
+              onInsertCustomBlock={(blk) => handleInsertCustomBlock(blk)}
+              onRenameCustomBlock={handleRenameCustomBlock}
+              onDeleteCustomBlock={handleDeleteCustomBlock}
             />
           </div>
         )}
@@ -5145,6 +5371,9 @@ export default function App() {
             onCanvasPointerActivity={setPointerOverCanvas}
             onDoubleClickGraph={(gr) => setGraphModal({ open: true, editing: gr })}
             onDropFiles={(files, wx, wy) => processIncomingFiles(files, wx, wy)}
+            onDropCustomBlock={(blockId, wx, wy) =>
+              handleInsertCustomBlock(blockId, { x: wx, y: wy })
+            }
             onSwitchToSelect={() => setActiveTool('select')}
             cadConfig={cadConfig}
             cadSession={cadSession}
@@ -5220,6 +5449,7 @@ export default function App() {
                 showExportModal ||
                 showProjectManager ||
                 newBoardModal.open ||
+                saveBlockModal.open ||
                 equationModal.open ||
                 inlineTextEquationModal ||
                 graphModal.open ||
@@ -6017,6 +6247,18 @@ export default function App() {
               setNewBoardModal({ open: false, mode: 'board' });
             }}
             onClose={() => setNewBoardModal({ open: false, mode: 'board' })}
+          />
+        )}
+
+        {saveBlockModal.open && (
+          <SaveBlockModal
+            isOpen={saveBlockModal.open}
+            draft={saveBlockModal.draft}
+            existingBlocks={customBlocks}
+            settings={settings}
+            cadConfig={cadConfig}
+            onSave={handleSaveCustomBlock}
+            onClose={() => setSaveBlockModal({ open: false, draft: null })}
           />
         )}
       </Suspense>

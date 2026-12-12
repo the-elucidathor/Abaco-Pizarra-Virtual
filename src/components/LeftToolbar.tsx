@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  Blocks,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -24,7 +25,15 @@ import {
   Type,
   X,
 } from 'lucide-react';
-import type { LineEndpointCap, LineKind, ShapeKind, ToolId } from '../types/whiteboard';
+import type {
+  AppSettings,
+  CustomBlockRecord,
+  LineEndpointCap,
+  LineKind,
+  ShapeKind,
+  ToolId,
+} from '../types/whiteboard';
+import type { CadDraftingConfig } from '../types/cad';
 import {
   LINE_CATALOG,
   SHAPE_CATALOG_GROUPS,
@@ -37,6 +46,7 @@ import {
   renderQuickLineVariantPreviewSvg,
 } from '../utils/lineCaps';
 import { QUICK_MARKER_CATALOG, type QuickMarkerKind } from '../utils/quickMarkers';
+import { BlocksSidebarPanel } from './blocks/BlocksSidebarPanel';
 
 interface LeftToolbarProps {
   activeTool: ToolId;
@@ -58,6 +68,18 @@ interface LeftToolbarProps {
   // V1.11.10-12: Importación directa de archivos de hoja de cálculo como tabla editable
   onImportTableFileClick?: () => void;
   onInsertTable: (rows: number, cols: number, mode?: 'center' | 'click') => void;
+  // V1.11.14: Biblioteca de bloques personalizados en barra lateral izquierda
+  customBlocks?: CustomBlockRecord[];
+  canSaveSelectionAsBlock?: boolean;
+  settings?: AppSettings;
+  cadConfig?: CadDraftingConfig;
+  onRequestSaveBlock?: () => void;
+  onInsertCustomBlock?: (block: CustomBlockRecord) => void;
+  onRenameCustomBlock?: (
+    blockId: string,
+    nextName: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteCustomBlock?: (blockId: string) => Promise<void>;
 }
 
 // OPT: 2.6 — Evita re-renderizar barra lateral al mover cursor o hacer zoom
@@ -80,8 +102,16 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
   onImportFileClick,
   onImportTableFileClick,
   onInsertTable,
+  customBlocks = [],
+  canSaveSelectionAsBlock = false,
+  settings,
+  cadConfig,
+  onRequestSaveBlock,
+  onInsertCustomBlock,
+  onRenameCustomBlock,
+  onDeleteCustomBlock,
 }) => {
-  const [openFlyout, setOpenFlyout] = useState<'shape' | 'line' | 'insert' | null>(null);
+  const [openFlyout, setOpenFlyout] = useState<'shape' | 'line' | 'insert' | 'blocks' | null>(null);
   const [showTablePicker, setShowTablePicker] = useState(false);
   const [hoverTableGrid, setHoverTableGrid] = useState<{ rows: number; cols: number } | null>(
     null
@@ -706,6 +736,44 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
               </button>
             </div>
           </div>
+        )}
+      </div>
+
+      {/* V1.11.14: Sección y panel de Bloques personalizados */}
+      <div className="relative">
+        <button
+          type="button"
+          onClick={() => setOpenFlyout(openFlyout === 'blocks' ? null : 'blocks')}
+          className={toolBtnCls(openFlyout === 'blocks')}
+          title="Bloques personalizados"
+          aria-label="Bloques personalizados"
+          aria-expanded={openFlyout === 'blocks'}
+        >
+          <Blocks className="w-4.5 h-4.5" />
+          <span className="absolute bottom-0.5 right-0.5 w-1.5 h-1.5 border-r border-b border-current opacity-60" />
+        </button>
+
+        {openFlyout === 'blocks' && (
+          <BlocksSidebarPanel
+            blocks={customBlocks}
+            canSaveSelection={canSaveSelectionAsBlock}
+            settings={settings}
+            cadConfig={cadConfig}
+            onRequestSaveSelection={() => {
+              onRequestSaveBlock?.();
+            }}
+            onInsertBlock={(blk) => {
+              onInsertCustomBlock?.(blk);
+            }}
+            onRenameBlock={async (blockId, nextName) => {
+              if (!onRenameCustomBlock) return { ok: false, error: 'Acción no disponible.' };
+              return onRenameCustomBlock(blockId, nextName);
+            }}
+            onDeleteBlock={async (blockId) => {
+              await onDeleteCustomBlock?.(blockId);
+            }}
+            onClose={() => setOpenFlyout(null)}
+          />
         )}
       </div>
 
