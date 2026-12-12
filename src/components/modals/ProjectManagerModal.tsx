@@ -50,6 +50,7 @@ import {
   saveProjectDetailed,
 } from '../../services/storageService';
 import { createEmptyBoard, createNewProject } from '../../data/defaultTemplates';
+import { getPresetInfo, isFixedSizeBoard } from '../../utils/boardSizes';
 import { formatBytes, formatDateTime, uid } from '../../utils/id';
 import { BoardPreviewCanvas } from './BoardPreviewCanvas';
 
@@ -1949,6 +1950,9 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                             className="text-[11px] tabular-nums shrink-0"
                             style={{ color: 'var(--pm-muted)' }}
                           >
+                            {isFixedSizeBoard(selectedBoard)
+                              ? `${getPresetInfo(selectedBoard.sizePreset).shortLabel} · `
+                              : ''}
                             {selectedBoard.objects.length}{' '}
                             {selectedBoard.objects.length === 1 ? 'elemento' : 'elementos'}
                           </span>

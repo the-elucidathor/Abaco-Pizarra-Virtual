@@ -12,4 +12,5 @@ Rediseño de la ventana "Proyectos locales y recuperación" (organización tipo 
    - Adaptación dinámica completa mediante variables CSS del tema activo (--ui-bg, --ui-surface, --ui-text, --ui-accent, etc.) en Claro, Oscuro, Cálida, Fría, Natura, Plano, Sepia, Neón y Personalizado, sin colores fijos codificados en la interfaz.
    - Retrocompatibilidad garantizada con proyectos y versiones anteriores sin campos opcionales (color, favorito, tipo o tamaño de instantánea).
    - Encabezado con vista previa y selección directa de cualquier proyecto desde Recientes, Favoritos, búsqueda o cualquier carpeta con sincronización y despliegue automático de su carpeta contenedora.
+   - Encuadre optimizado para tableros de tamaño limitado (Carta, Oficio, Doble Carta, Media Carta y Personalizado) en Vista previa —ajustado al ancho útil de la hoja con desplazamiento vertical fluido para múltiples hojas e indicador de formato en cabecera— y en miniaturas del panel central (encuadre de la primera hoja sin compresión horizontal).
    - Navegación con teclado (flechas arriba/abajo, Enter, Ctrl/Cmd+K y Esc), estados vacíos guiados y respeto a prefers-reduced-motion.

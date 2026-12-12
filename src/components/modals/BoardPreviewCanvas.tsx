@@ -36,8 +36,17 @@ import { renderShapeSvgElement } from '../../utils/shapeRenderer';
 import { getStrokeSvgPath } from '../../utils/strokePathCache';
 import { getTextFontCss } from '../../utils/textFonts';
 import {
+  computePageFrameGeometry,
+  getSheetY,
+  getTotalSheetsHeight,
+  isFixedSizeBoard,
+  normalizarAjustesHoja,
+  normalizarHojas,
+} from '../../utils/boardSizes';
+import {
   adaptStrokeColorForCanvasBg,
   getEffectiveBoardColors,
+  getFrameBorderStroke,
 } from '../../utils/themePalette';
 import { RichTextViewer, TEXT_AUTO_MAX_WIDTH } from '../RichTextEditor';
 import { GraphNodeView } from '../nodes/GraphNodeView';
@@ -83,7 +92,7 @@ function computeBoardContentBounds(
     }
   }
 
-  if (board.sizePreset && board.sizePreset !== 'infinite' && board.pageWidth && board.pageHeight) {
+  if (isFixedSizeBoard(board) && board.pageWidth && board.pageHeight) {
     return {
       x: 0,
       y: 0,
@@ -92,6 +101,46 @@ function computeBoardContentBounds(
     };
   }
   return null;
+}
+
+function computeFixedBoardThumbBounds(
+  board: Board,
+  visibleObjects: CanvasObject[]
+): { x: number; y: number; width: number; height: number } {
+  const pageW = board.pageWidth || 816;
+  const pageH = board.pageHeight || 1056;
+  // Encuadra usando el ancho real de la hoja para que la miniatura no colapse a una línea vertical
+  const targetH = pageH > pageW ? Math.min(pageH, Math.round(pageW * 0.85)) : pageH;
+
+  if (visibleObjects.length === 0 || targetH >= pageH) {
+    return { x: 0, y: 0, width: pageW, height: targetH };
+  }
+
+  // Si hay objetos dentro de la parte superior de la Hoja 1, encuadra desde arriba (y = 0)
+  const hasTopSheet1Content = visibleObjects.some(
+    (obj) => obj.y < targetH && obj.y + Math.max(4, obj.height || 0) > 0
+  );
+  if (hasTopSheet1Content) {
+    return { x: 0, y: 0, width: pageW, height: targetH };
+  }
+
+  // Si el contenido empieza más abajo en la hoja o en otra hoja, enfoca esa zona manteniendo el ancho de hoja
+  const sorted = visibleObjects.slice().sort((a, b) => a.y - b.y);
+  const firstObj = sorted[0];
+  const sheets = normalizarHojas(board);
+  const sheetIdx = Math.max(
+    0,
+    Math.min(sheets.length - 1, Math.floor(Math.max(0, firstObj.y) / (pageH + 76)))
+  );
+  const sheetTop = getSheetY(sheetIdx, pageH);
+  const maxLocalTop = Math.max(0, pageH - targetH);
+  const localTop = Math.max(0, Math.min(maxLocalTop, firstObj.y - sheetTop - targetH * 0.15));
+  return {
+    x: 0,
+    y: sheetTop + localTop,
+    width: pageW,
+    height: targetH,
+  };
 }
 
 const ReadOnlyEquationPreview: React.FC<{
@@ -219,21 +268,31 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
       h: variant === 'thumb' ? 34 : 280,
     });
 
+    const isFixedBoard = Boolean(board && isFixedSizeBoard(board));
+
     useEffect(() => {
       if (variant !== 'preview') return;
       const el = containerRef.current;
       if (!el || typeof ResizeObserver === 'undefined') return;
       const update = () => {
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 10 && rect.height > 10) {
-          setBoxSize({ w: rect.width, h: rect.height });
+        const w = el.clientWidth || el.getBoundingClientRect().width;
+        const h = el.clientHeight || el.getBoundingClientRect().height;
+        if (w > 10 && h > 10) {
+          setBoxSize({ w, h });
         }
       };
       update();
       const observer = new ResizeObserver(update);
       observer.observe(el);
       return () => observer.disconnect();
-    }, [variant]);
+    }, [variant, isFixedBoard, board?.id]);
+
+    useEffect(() => {
+      if (variant !== 'preview') return;
+      if (containerRef.current) {
+        containerRef.current.scrollTop = 0;
+      }
+    }, [board?.id, isFixedBoard, variant]);
 
     const boardColors = useMemo(
       () =>
@@ -270,10 +329,38 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
         .sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
     }, [board]);
 
+    const sheets = useMemo(
+      () => (isFixedBoard && board ? normalizarHojas(board) : []),
+      [board, isFixedBoard]
+    );
+    const sheetSettings = useMemo(
+      () => (isFixedBoard && board ? normalizarAjustesHoja(board) : null),
+      [board, isFixedBoard]
+    );
+    const pageW = isFixedBoard && board?.pageWidth ? board.pageWidth : 816;
+    const pageH = isFixedBoard && board?.pageHeight ? board.pageHeight : 1056;
+    const sheetCount = Math.max(1, sheets.length);
+    const totalSheetsH = isFixedBoard ? getTotalSheetsHeight(sheetCount, pageH) : 0;
+    const pageFrame = useMemo(() => {
+      if (!isFixedBoard || !board || !sheetSettings) return null;
+      return computePageFrameGeometry(
+        pageW,
+        pageH,
+        board.gridSize || 28,
+        sheetSettings.frameMarginMm,
+        board.backgroundPattern
+      );
+    }, [board, isFixedBoard, pageH, pageW, sheetSettings]);
+
     const bounds = useMemo(() => {
       if (!board) return null;
+      if (isFixedBoard) {
+        return computeFixedBoardThumbBounds(board, visibleObjects);
+      }
       return computeBoardContentBounds(board, visibleObjects);
-    }, [board, visibleObjects]);
+    }, [board, isFixedBoard, visibleObjects]);
+
+    const frameBorderStroke = useMemo(() => getFrameBorderStroke(boardColors), [boardColors]);
 
     if (!board) {
       return (
@@ -291,6 +378,15 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
 
     if (variant === 'thumb') {
       const vb = bounds || { x: 0, y: 0, width: 120, height: 80 };
+      const thumbObjects = isFixedBoard
+        ? visibleObjects.filter(
+            (obj) =>
+              obj.y + Math.max(4, obj.height || 0) >= vb.y &&
+              obj.y <= vb.y + vb.height &&
+              obj.x + Math.max(4, obj.width || 0) >= 0 &&
+              obj.x <= pageW
+          )
+        : visibleObjects;
       return (
         <svg
           viewBox={`${vb.x} ${vb.y} ${Math.max(1, vb.width)} ${Math.max(1, vb.height)}`}
@@ -299,7 +395,19 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
           style={{ backgroundColor: boardColors.boardBg }}
           aria-hidden="true"
         >
-          {visibleObjects.length === 0 ? (
+          {isFixedBoard && (
+            <rect
+              x={0}
+              y={vb.y}
+              width={pageW}
+              height={vb.height}
+              fill="none"
+              stroke={frameBorderStroke}
+              strokeWidth={Math.max(6, pageW * 0.018)}
+              opacity={0.45}
+            />
+          )}
+          {thumbObjects.length === 0 ? (
             <line
               x1={vb.x + vb.width * 0.22}
               y1={vb.y + vb.height * 0.5}
@@ -311,7 +419,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
               opacity={0.75}
             />
           ) : (
-            visibleObjects.map((obj) => {
+            thumbObjects.map((obj) => {
               const strokeW = Math.max(1.8, Math.min(vb.width, vb.height) * 0.015);
               if (obj.type === 'stroke') {
                 return (
@@ -428,20 +536,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
     }
 
     // variant === 'preview'
-    const contentBounds = bounds || { x: 0, y: 0, width: 800, height: 480 };
-    const availW = Math.max(120, boxSize.w - 28);
-    const availH = Math.max(80, boxSize.h - 28);
-    const scale = Math.min(
-      availW / Math.max(1, contentBounds.width),
-      availH / Math.max(1, contentBounds.height),
-      2.2
-    );
-    const scaledW = contentBounds.width * scale;
-    const scaledH = contentBounds.height * scale;
-    const offsetX = (boxSize.w - scaledW) / 2;
-    const offsetY = (boxSize.h - scaledH) / 2;
     const patternId = `pm-prev-grid-${board.id}`;
-    const gridStep = Math.max(12, Math.min(64, (board.gridSize || 28) * scale));
 
     const renderPreviewShape = (shape: ShapeObject) => {
       const w = Math.max(10, shape.width);
@@ -644,105 +739,102 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
       );
     };
 
-    return (
-      <div
-        ref={containerRef}
-        className={`relative w-full h-full overflow-hidden select-none pointer-events-none ${className}`}
-        style={{ backgroundColor: boardColors.boardBg }}
-      >
-        {board.backgroundPattern !== 'blank' && (
-          <svg className="absolute inset-0 w-full h-full opacity-55" aria-hidden="true">
-            <defs>
-              {board.backgroundPattern === 'grid' && (
-                <pattern id={patternId} width={gridStep} height={gridStep} patternUnits="userSpaceOnUse">
-                  <path
-                    d={`M ${gridStep} 0 L 0 0 0 ${gridStep}`}
-                    fill="none"
-                    stroke={boardColors.gridStroke}
-                    strokeWidth={1}
-                  />
-                </pattern>
-              )}
-              {board.backgroundPattern === 'lined' && (
-                <pattern id={patternId} width={gridStep} height={gridStep} patternUnits="userSpaceOnUse">
-                  <line
-                    x1={0}
-                    y1={gridStep}
-                    x2={gridStep}
-                    y2={gridStep}
-                    stroke={boardColors.linedStroke}
-                    strokeWidth={1}
-                  />
-                </pattern>
-              )}
-              {board.backgroundPattern === 'dotted' && (
-                <pattern id={patternId} width={gridStep} height={gridStep} patternUnits="userSpaceOnUse">
-                  <circle cx={gridStep / 2} cy={gridStep / 2} r={1.1} fill={boardColors.dotFill} />
-                </pattern>
-              )}
-              {board.backgroundPattern === 'isometric' && (
-                <pattern
-                  id={patternId}
-                  width={gridStep * 1.732}
-                  height={gridStep}
-                  patternUnits="userSpaceOnUse"
-                >
-                  <path
-                    d={`M 0 0 L ${gridStep * 1.732} ${gridStep} M ${gridStep * 1.732} 0 L 0 ${gridStep}`}
-                    fill="none"
-                    stroke={boardColors.gridStroke}
-                    strokeWidth={0.85}
-                  />
-                </pattern>
-              )}
-            </defs>
-            <rect width="100%" height="100%" fill={`url(#${patternId})`} />
-          </svg>
-        )}
-
-        {visibleObjects.length === 0 ? (
-          <div className="relative z-10 w-full h-full flex items-center justify-center p-4">
-            <span
-              className="text-xs font-medium px-3 py-1.5 rounded-md border"
-              style={{
-                backgroundColor: 'color-mix(in srgb, var(--pm-card-bg) 88%, transparent)',
-                borderColor: 'var(--pm-border)',
-                color: 'var(--pm-muted)',
-              }}
-            >
-              Tablero sin contenido aún
-            </span>
-          </div>
-        ) : (
-          <div
-            style={{
-              position: 'absolute',
-              left: offsetX,
-              top: offsetY,
-              width: contentBounds.width,
-              height: contentBounds.height,
-              transform: `scale(${scale})`,
-              transformOrigin: 'top left',
-            }}
+    const renderPatternDefs = (
+      id: string,
+      stepX: number,
+      stepY: number,
+      strokeW: number,
+      dotRadius: number,
+      originX = 0,
+      originY = 0
+    ) => (
+      <defs>
+        {board.backgroundPattern === 'grid' && (
+          <pattern
+            id={id}
+            x={originX}
+            y={originY}
+            width={stepX}
+            height={stepY}
+            patternUnits="userSpaceOnUse"
           >
-            {visibleObjects.map((obj) => (
-              <div
-                key={obj.id}
-                style={{
-                  position: 'absolute',
-                  left: obj.x - contentBounds.x,
-                  top: obj.y - contentBounds.y,
-                  width:
-                    obj.type === 'text' && resolveTextWidthMode(obj) === 'auto'
-                      ? 'fit-content'
-                      : obj.width,
-                  height: obj.type === 'text' ? 'auto' : obj.height,
-                  opacity: obj.opacity,
-                  transform: obj.rotation ? `rotate(${obj.rotation}deg)` : undefined,
-                  transformOrigin: 'center center',
-                  zIndex: obj.zIndex,
-                }}
-              >
+            <path
+              d={`M ${stepX} 0 L 0 0 0 ${stepY}`}
+              fill="none"
+              stroke={boardColors.gridStroke}
+              strokeWidth={strokeW}
+            />
+          </pattern>
+        )}
+        {board.backgroundPattern === 'lined' && (
+          <pattern
+            id={id}
+            x={originX}
+            y={originY}
+            width={stepX}
+            height={stepY}
+            patternUnits="userSpaceOnUse"
+          >
+            <line
+              x1={0}
+              y1={stepY}
+              x2={stepX}
+              y2={stepY}
+              stroke={boardColors.linedStroke}
+              strokeWidth={strokeW}
+            />
+          </pattern>
+        )}
+        {board.backgroundPattern === 'dotted' && (
+          <pattern
+            id={id}
+            x={originX}
+            y={originY}
+            width={stepX}
+            height={stepY}
+            patternUnits="userSpaceOnUse"
+          >
+            <circle cx={stepX / 2} cy={stepY / 2} r={dotRadius} fill={boardColors.dotFill} />
+          </pattern>
+        )}
+        {board.backgroundPattern === 'isometric' && (
+          <pattern
+            id={id}
+            x={originX}
+            y={originY}
+            width={stepX}
+            height={stepY}
+            patternUnits="userSpaceOnUse"
+          >
+            <path
+              d={`M 0 0 L ${stepX} ${stepY} M ${stepX} 0 L 0 ${stepY}`}
+              fill="none"
+              stroke={boardColors.gridStroke}
+              strokeWidth={strokeW * 0.85}
+            />
+          </pattern>
+        )}
+      </defs>
+    );
+
+    const renderPreviewObject = (obj: CanvasObject, originX: number, originY: number) => (
+      <div
+        key={obj.id}
+        style={{
+          position: 'absolute',
+          left: obj.x - originX,
+          top: obj.y - originY,
+          width:
+            obj.type === 'text' && resolveTextWidthMode(obj) === 'auto'
+              ? 'fit-content'
+              : obj.width,
+          height: obj.type === 'text' ? 'auto' : obj.height,
+          opacity: obj.opacity,
+          transform: obj.rotation ? `rotate(${obj.rotation}deg)` : undefined,
+          transformOrigin: 'center center',
+          zIndex: obj.zIndex,
+        }}
+      >
                 {obj.type === 'stroke' && (
                   <svg
                     width="100%"
@@ -836,15 +928,226 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                     </div>
                   ))}
 
-                {obj.type === 'table' && (
-                  <ReadOnlyTablePreview
-                    obj={obj}
-                    resolveColor={resolveDisplayColor}
-                    defaultInk={boardColors.defaultInk}
-                  />
+        {obj.type === 'table' && (
+          <ReadOnlyTablePreview
+            obj={obj}
+            resolveColor={resolveDisplayColor}
+            defaultInk={boardColors.defaultInk}
+          />
+        )}
+      </div>
+    );
+
+    if (isFixedBoard) {
+      const availW = Math.max(140, boxSize.w - 32);
+      const fixedScale = Math.min(availW / Math.max(1, pageW), 1.35);
+      const scaledPageW = pageW * fixedScale;
+      const scaledTotalH = totalSheetsH * fixedScale;
+      const vPad =
+        scaledTotalH < boxSize.h - 24
+          ? Math.max(12, Math.floor((boxSize.h - scaledTotalH) / 2))
+          : 16;
+      const worldGridY = Math.max(8, Math.min(100, Math.round(board.gridSize || 28)));
+      const worldGridX =
+        board.backgroundPattern === 'isometric' ? worldGridY * 1.732 : worldGridY;
+      const worldGridStroke = Math.min(1.6, 0.9 / Math.max(0.35, fixedScale));
+      const worldDotR = Math.min(2, 1.1 / Math.max(0.4, fixedScale));
+      const frameStrokeW = Math.max(1, 1 / Math.max(0.4, fixedScale));
+
+      return (
+        <div
+          ref={containerRef}
+          className={`relative w-full h-full overflow-y-auto overflow-x-hidden select-none panel-scroll ${className}`}
+          style={{ backgroundColor: boardColors.surroundingBg }}
+        >
+          <div
+            className="w-full flex justify-center pointer-events-none"
+            style={{
+              paddingTop: vPad,
+              paddingBottom: vPad,
+              paddingLeft: 16,
+              paddingRight: 16,
+            }}
+          >
+            <div
+              style={{
+                position: 'relative',
+                width: scaledPageW,
+                height: scaledTotalH,
+                flexShrink: 0,
+              }}
+            >
+              <div
+                style={{
+                  position: 'absolute',
+                  left: 0,
+                  top: 0,
+                  width: pageW,
+                  height: totalSheetsH,
+                  transform: `scale(${fixedScale})`,
+                  transformOrigin: 'top left',
+                }}
+              >
+                {sheets.map((sheet, idx) => {
+                  const sheetTop = getSheetY(idx, pageH);
+                  const sheetPatternId = `${patternId}-s${idx}`;
+                  return (
+                    <div
+                      key={sheet.id || idx}
+                      style={{
+                        position: 'absolute',
+                        left: 0,
+                        top: sheetTop,
+                        width: pageW,
+                        height: pageH,
+                        backgroundColor: boardColors.boardBg,
+                        border: `1px solid ${frameBorderStroke}`,
+                        borderRadius: 3,
+                        boxShadow:
+                          '0 2px 10px color-mix(in srgb, var(--pm-text) 12%, transparent)',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      {(board.backgroundPattern !== 'blank' ||
+                        (sheetSettings?.showFrame && pageFrame)) && (
+                        <svg
+                          className="absolute inset-0 w-full h-full pointer-events-none"
+                          viewBox={`0 0 ${pageW} ${pageH}`}
+                          aria-hidden="true"
+                        >
+                          {board.backgroundPattern !== 'blank' &&
+                            renderPatternDefs(
+                              sheetPatternId,
+                              worldGridX,
+                              worldGridY,
+                              worldGridStroke,
+                              worldDotR,
+                              pageFrame ? pageFrame.x : 0,
+                              pageFrame ? pageFrame.y : 0
+                            )}
+                          {board.backgroundPattern !== 'blank' && (
+                            <rect
+                              x={pageFrame ? pageFrame.x : 0}
+                              y={pageFrame ? pageFrame.y : 0}
+                              width={pageFrame ? pageFrame.width : pageW}
+                              height={pageFrame ? pageFrame.height : pageH}
+                              fill={`url(#${sheetPatternId})`}
+                              opacity={0.62}
+                            />
+                          )}
+                          {sheetSettings?.showFrame && pageFrame && (
+                            <rect
+                              x={pageFrame.x}
+                              y={pageFrame.y}
+                              width={pageFrame.width}
+                              height={pageFrame.height}
+                              fill="none"
+                              stroke={frameBorderStroke}
+                              strokeWidth={frameStrokeW}
+                              opacity={0.85}
+                            />
+                          )}
+                        </svg>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {visibleObjects.length > 0 && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    {visibleObjects.map((obj) => renderPreviewObject(obj, 0, 0))}
+                  </div>
                 )}
               </div>
-            ))}
+            </div>
+          </div>
+
+          {visibleObjects.length === 0 && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
+              <span
+                className="text-xs font-medium px-3 py-1.5 rounded-md border"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--pm-card-bg) 90%, transparent)',
+                  borderColor: 'var(--pm-border)',
+                  color: 'var(--pm-muted)',
+                }}
+              >
+                Tablero sin contenido aún
+              </span>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // Tablero infinito / libre: conserva el encuadre centrado completo al contenedor
+    const contentBounds = bounds || { x: 0, y: 0, width: 800, height: 480 };
+    const availW = Math.max(120, boxSize.w - 28);
+    const availH = Math.max(80, boxSize.h - 28);
+    const scale = Math.min(
+      availW / Math.max(1, contentBounds.width),
+      availH / Math.max(1, contentBounds.height),
+      2.2
+    );
+    const scaledW = contentBounds.width * scale;
+    const scaledH = contentBounds.height * scale;
+    const offsetX = (boxSize.w - scaledW) / 2;
+    const offsetY = (boxSize.h - scaledH) / 2;
+    const gridStep = Math.max(12, Math.min(64, (board.gridSize || 28) * scale));
+
+    return (
+      <div
+        ref={containerRef}
+        className={`relative w-full h-full overflow-hidden select-none pointer-events-none ${className}`}
+        style={{ backgroundColor: boardColors.boardBg }}
+      >
+        {board.backgroundPattern !== 'blank' && (
+          <svg className="absolute inset-0 w-full h-full opacity-55" aria-hidden="true">
+            {renderPatternDefs(
+              patternId,
+              board.backgroundPattern === 'isometric' ? gridStep * 1.732 : gridStep,
+              gridStep,
+              1,
+              1.1
+            )}
+            <rect width="100%" height="100%" fill={`url(#${patternId})`} />
+          </svg>
+        )}
+
+        {visibleObjects.length === 0 ? (
+          <div className="relative z-10 w-full h-full flex items-center justify-center p-4">
+            <span
+              className="text-xs font-medium px-3 py-1.5 rounded-md border"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--pm-card-bg) 88%, transparent)',
+                borderColor: 'var(--pm-border)',
+                color: 'var(--pm-muted)',
+              }}
+            >
+              Tablero sin contenido aún
+            </span>
+          </div>
+        ) : (
+          <div
+            style={{
+              position: 'absolute',
+              left: offsetX,
+              top: offsetY,
+              width: contentBounds.width,
+              height: contentBounds.height,
+              transform: `scale(${scale})`,
+              transformOrigin: 'top left',
+            }}
+          >
+            {visibleObjects.map((obj) =>
+              renderPreviewObject(obj, contentBounds.x, contentBounds.y)
+            )}
           </div>
         )}
       </div>
