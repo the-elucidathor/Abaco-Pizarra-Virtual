@@ -131,6 +131,8 @@ async function createApp() {
             id: proj.id,
             name: proj.name,
             folderId: proj.folderId || 'general',
+            color: proj.color,
+            favorite: Boolean(proj.favorite),
             boardCount: Array.isArray(proj.boards) ? proj.boards.length : 1,
             updatedAt: proj.updatedAt || stat.mtimeMs,
             createdAt: proj.createdAt || stat.birthtimeMs,
@@ -192,9 +194,11 @@ async function createApp() {
           return;
         }
         const savedAt = Date.now();
+        const snapshotKind = req.query.snapshotKind === 'manual' ? 'manual' : 'auto';
         const snapPayload = {
           snapshotId: snapId,
           savedAt,
+          snapshotKind,
           project: payload,
         };
         // Escribir la nueva instantánea antes de recortar las más antiguas (FIFO máx. 5)
@@ -273,7 +277,9 @@ async function createApp() {
       for (const file of files) {
         if (!file.endsWith('.json')) continue;
         try {
-          const text = await fs.readFile(path.join(snapDir, file), 'utf-8');
+          const fullSnapPath = path.join(snapDir, file);
+          const stat = await fs.stat(fullSnapPath).catch(() => null);
+          const text = await fs.readFile(fullSnapPath, 'utf-8');
           const parsed = JSON.parse(text);
           const fallbackId = file.replace(/\.json$/, '');
           list.push({
@@ -287,6 +293,8 @@ async function createApp() {
               typeof parsed?.project?.name === 'string' && parsed.project.name.trim()
                 ? parsed.project.name
                 : 'Proyecto sin título',
+            sizeBytes: stat?.size ?? Buffer.byteLength(text, 'utf-8'),
+            snapshotKind: parsed?.snapshotKind === 'manual' ? 'manual' : 'auto',
           });
         } catch {
           // Ignorar archivos de instantánea corruptos para no bloquear el historial

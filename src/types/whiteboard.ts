@@ -493,10 +493,14 @@ export interface Board {
   objects: CanvasObject[];
 }
 
+export type ProjectTabColor = 'blue' | 'teal' | 'pink' | 'orange' | 'violet';
+
 export interface WhiteboardProject {
   id: string;
   name: string;
   folderId: string;
+  color?: ProjectTabColor;
+  favorite?: boolean;
   appVersion?: string;
   createdAt: number;
   updatedAt: number;
@@ -508,6 +512,8 @@ export interface ProjectSummary {
   id: string;
   name: string;
   folderId: string;
+  color?: ProjectTabColor;
+  favorite?: boolean;
   boardCount: number;
   updatedAt: number;
   createdAt: number;
@@ -525,6 +531,8 @@ export interface ProjectSnapshotMeta {
   savedAt: number;
   boardCount: number;
   name: string;
+  sizeBytes?: number;
+  snapshotKind?: 'auto' | 'manual';
 }
 
 // Modos disponibles para el color de fondo independiente del lienzo

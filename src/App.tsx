@@ -5736,6 +5736,8 @@ export default function App() {
         {showProjectManager && (
           <ProjectManagerModal
             currentProject={project}
+            settings={settings}
+            cadConfig={cadConfig}
             onBeforeSwitchProject={flushProjectPersistence}
             onSelectProject={(loaded) => {
               const validated = applyProjectValidation(loaded);

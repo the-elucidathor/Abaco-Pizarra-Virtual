@@ -211,6 +211,115 @@
   font-weight: 600;
 }
 
+/* V1.11.13: Tokens de interfaz para "Proyectos locales y recuperación" derivados del tema activo */
+.pm-modal-root {
+  --pm-shell-bg: var(--ui-surface);
+  --pm-sidebar-bg: color-mix(in srgb, var(--ui-bg) 82%, var(--ui-surface));
+  --pm-center-bg: color-mix(in srgb, var(--ui-bg) 48%, var(--ui-surface));
+  --pm-detail-bg: var(--ui-surface);
+  --pm-card-bg: color-mix(in srgb, var(--ui-surface-alt) 52%, var(--ui-surface));
+  --pm-input-bg: color-mix(in srgb, var(--ui-bg) 68%, var(--ui-surface));
+  --pm-hover-bg: color-mix(in srgb, var(--ui-text) 7%, transparent);
+  --pm-selected-bg: color-mix(in srgb, var(--ui-accent) 16%, var(--ui-surface));
+  --pm-selected-border: color-mix(in srgb, var(--ui-accent) 44%, var(--ui-border));
+  --pm-border: color-mix(in srgb, var(--ui-border) 88%, transparent);
+  --pm-border-subtle: color-mix(in srgb, var(--ui-border) 54%, transparent);
+  --pm-text: var(--ui-text);
+  --pm-muted: color-mix(in srgb, var(--ui-text) 80%, var(--ui-bg));
+  --pm-accent: var(--ui-accent);
+  --pm-accent-text: var(--ui-accent-text, var(--ui-accent));
+  --pm-accent-soft: var(--ui-accent-soft);
+  --pm-accent-btn-text: var(--ui-accent-btn-text, white);
+  --pm-folder-fill: color-mix(in srgb, rgb(234, 179, 8) 78%, var(--ui-text));
+  --pm-folder-ink: color-mix(in srgb, var(--ui-bg) 75%, var(--ui-text));
+  --pm-success-text: color-mix(in srgb, rgb(22, 163, 74) 68%, var(--ui-text));
+  --pm-danger-text: color-mix(in srgb, rgb(220, 38, 38) 65%, var(--ui-text));
+  --pm-danger-bg: color-mix(in srgb, rgb(220, 38, 38) 14%, var(--ui-surface));
+  color: var(--pm-text);
+}
+
+.pm-backdrop {
+  background-color: color-mix(in srgb, var(--ui-bg) 52%, rgba(0, 0, 0, 0.56));
+}
+
+.pm-shell {
+  background-color: var(--pm-shell-bg);
+  color: var(--pm-text);
+  border: 1px solid var(--pm-border);
+}
+
+.pm-sidebar {
+  background-color: var(--pm-sidebar-bg);
+  border-color: var(--pm-border);
+}
+
+.pm-center {
+  background-color: var(--pm-center-bg);
+  border-color: var(--pm-border);
+}
+
+.pm-detail {
+  background-color: var(--pm-detail-bg);
+}
+
+.pm-card {
+  background-color: var(--pm-card-bg);
+  border: 1px solid var(--pm-border);
+}
+
+.pm-input {
+  background-color: var(--pm-input-bg);
+  border: 1px solid var(--pm-border);
+  color: var(--pm-text);
+}
+
+.pm-input::placeholder {
+  color: var(--pm-muted);
+  opacity: 0.85;
+}
+
+.pm-kbd {
+  background-color: color-mix(in srgb, var(--ui-text) 8%, var(--pm-input-bg));
+  border: 1px solid var(--pm-border);
+  color: var(--pm-muted);
+}
+
+.pm-row-btn {
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+
+.pm-row-btn:hover {
+  background-color: var(--pm-hover-bg);
+}
+
+.pm-row-selected {
+  background-color: var(--pm-selected-bg);
+  box-shadow: inset 0 0 0 1px var(--pm-selected-border);
+}
+
+.pm-row-selected:hover {
+  background-color: var(--pm-selected-bg);
+}
+
+.pm-focus:focus-visible {
+  outline: 2px solid var(--pm-accent);
+  outline-offset: 2px;
+}
+
+.pm-popover {
+  background-color: var(--ui-surface);
+  color: var(--pm-text);
+  border: 1px solid var(--pm-border);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pm-modal-root,
+  .pm-modal-root * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
 .font-mono-tabular {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;

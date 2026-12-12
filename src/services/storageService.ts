@@ -18,6 +18,8 @@ const STORE_FOLDERS = 'folders';
 const STORE_SNAPSHOTS = 'snapshots';
 const SETTINGS_KEY = 'abaco_settings_v1';
 const LAST_PROJECT_KEY = 'abaco_last_project_id_v1';
+const RECENT_PROJECTS_KEY = 'abaco_recent_projects_v1';
+const LAST_BACKUP_AT_KEY = 'abaco_last_backup_at_v1';
 const VIEWPORT_CACHE_KEY = 'abaco_viewport_cache_v1';
 const MAX_CACHED_VIEWPORT_PROJECTS = 50;
 
@@ -25,6 +27,7 @@ interface StoredSnapshot {
   snapshotId: string;
   projectId: string;
   savedAt: number;
+  snapshotKind?: 'auto' | 'manual';
   project: WhiteboardProject;
 }
 
@@ -270,11 +273,86 @@ export function saveSheetWheelHintDismissed(): void {
 }
 
 export function getLastOpenedProjectId(): string | null {
-  return localStorage.getItem(LAST_PROJECT_KEY);
+  try {
+    return localStorage.getItem(LAST_PROJECT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function getRecentOpenedProjectIds(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_PROJECTS_KEY);
+    if (!raw) {
+      const last = getLastOpenedProjectId();
+      return last ? [last] : [];
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecentOpenedProjectId(id: string): void {
+  if (!id) return;
+  try {
+    const prev = getRecentOpenedProjectIds().filter((existing) => existing !== id);
+    const next = [id, ...prev].slice(0, 6);
+    localStorage.setItem(RECENT_PROJECTS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignorar fallo de cuota en localStorage
+  }
 }
 
 export function setLastOpenedProjectId(id: string): void {
-  localStorage.setItem(LAST_PROJECT_KEY, id);
+  try {
+    localStorage.setItem(LAST_PROJECT_KEY, id);
+    recordRecentOpenedProjectId(id);
+  } catch {
+    // Ignorar fallo de cuota en localStorage
+  }
+}
+
+export function getLastBackupTimestamp(): number | null {
+  try {
+    const raw = localStorage.getItem(LAST_BACKUP_AT_KEY);
+    if (!raw) return null;
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setLastBackupTimestamp(ts = Date.now()): void {
+  try {
+    if (Number.isFinite(ts) && ts > 0) {
+      localStorage.setItem(LAST_BACKUP_AT_KEY, String(Math.round(ts)));
+    }
+  } catch {
+    // Ignorar fallo de cuota en localStorage
+  }
+}
+
+export async function getLocalStorageUsageBytes(): Promise<number> {
+  try {
+    const [projects, snapshots] = await Promise.all([
+      idbGetAll<WhiteboardProject>(STORE_PROJECTS),
+      idbGetAll<StoredSnapshot>(STORE_SNAPSHOTS),
+    ]);
+    let total = 0;
+    for (const p of projects) {
+      total += new Blob([JSON.stringify(p)]).size;
+    }
+    for (const s of snapshots) {
+      total += new Blob([JSON.stringify(s)]).size;
+    }
+    return total;
+  } catch {
+    return 0;
+  }
 }
 
 interface CachedViewportEntry {
@@ -470,6 +548,8 @@ export async function listProjectSummaries(): Promise<ProjectSummary[]> {
       id: p.id,
       name: p.name,
       folderId: p.folderId || 'general',
+      color: p.color,
+      favorite: Boolean(p.favorite),
       boardCount: p.boards.length,
       updatedAt: p.updatedAt,
       createdAt: p.createdAt,
@@ -499,6 +579,7 @@ export async function listProjectSummaries(): Promise<ProjectSummary[]> {
 
 export interface SaveProjectOptions {
   skipVersionTrim?: boolean;
+  snapshotKind?: 'auto' | 'manual';
   /** Permite pruebas o simulación controlada de error al guardar historial sin perder versiones previas */
   __simulateSnapshotWriteFailure?: boolean;
 }
@@ -550,11 +631,21 @@ function normalizeSnapshotMeta(raw: Partial<StoredSnapshot> | Partial<ProjectSna
         : typeof proj?.name === 'string' && proj.name.trim()
         ? proj.name.trim()
         : 'Proyecto sin título';
+    const rawSize =
+      'sizeBytes' in raw && typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes)
+        ? raw.sizeBytes
+        : proj
+        ? new Blob([JSON.stringify(proj)]).size
+        : undefined;
+    const snapshotKind: 'auto' | 'manual' =
+      'snapshotKind' in raw && raw.snapshotKind === 'manual' ? 'manual' : 'auto';
     return {
       snapshotId: snapId,
       savedAt: rawSavedAt,
       boardCount,
       name,
+      sizeBytes: rawSize,
+      snapshotKind,
     };
   } catch {
     return null;
@@ -649,6 +740,7 @@ export async function saveProjectDetailed(
       snapshotId: snapId,
       projectId: updated.id,
       savedAt: now,
+      snapshotKind: options.snapshotKind === 'manual' ? 'manual' : 'auto',
       project: JSON.parse(JSON.stringify(updated)) as WhiteboardProject,
     };
     try {
@@ -673,6 +765,7 @@ export async function saveProjectDetailed(
       });
       if (createdSnapId) {
         query.set('snapshotId', createdSnapId);
+        query.set('snapshotKind', options.snapshotKind === 'manual' ? 'manual' : 'auto');
       }
       await fetch(`/api/projects/${encodeURIComponent(updated.id)}?${query.toString()}`, {
         method: 'PUT',
@@ -902,11 +995,13 @@ export async function exportAllBackupJson(): Promise<string> {
     const p = await loadProject(s.id);
     if (p) projects.push(p);
   }
+  const exportedAt = Date.now();
+  setLastBackupTimestamp(exportedAt);
   return JSON.stringify(
     {
       format: 'abaco-pizarra-backup-v1',
       appVersion: APP_VERSION,
-      exportedAt: Date.now(),
+      exportedAt,
       folders,
       projects,
     },
@@ -931,5 +1026,6 @@ export async function restoreBackupJson(rawJson: string): Promise<number> {
       }
     }
   }
+  setLastBackupTimestamp(Date.now());
   return count;
 }
