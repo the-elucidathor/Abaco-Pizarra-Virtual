@@ -274,7 +274,13 @@ export const BlockThumbPreview: React.FC<BlockThumbPreviewProps> = React.memo(
       const midX = (s.x + end.x) / 2;
 
       return (
-        <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`} className="overflow-visible block">
+        <svg
+          width="100%"
+          height="100%"
+          viewBox={`0 0 ${w} ${h}`}
+          shapeRendering="geometricPrecision"
+          className="overflow-visible block"
+        >
           {line.lineKind === 'connector' ? (
             <>
               {(() => {
@@ -398,6 +404,12 @@ export const BlockThumbPreview: React.FC<BlockThumbPreviewProps> = React.memo(
             fontFamily={dim.fontFamily}
             originX={dim.x}
             originY={dim.y}
+            extStrokeColor={dim.extStrokeColor ? resolveDisplayColor(dim.extStrokeColor) : undefined}
+            extStrokeWidth={dim.extStrokeWidth}
+            extStrokeStyle={dim.extStrokeStyle}
+            dimStrokeColor={dim.dimStrokeColor ? resolveDisplayColor(dim.dimStrokeColor) : undefined}
+            dimStrokeWidth={dim.dimStrokeWidth}
+            dimStrokeStyle={dim.dimStrokeStyle}
           />
         </svg>
       );
@@ -444,7 +456,13 @@ export const BlockThumbPreview: React.FC<BlockThumbPreviewProps> = React.memo(
       const h = Math.max(10, shape.height);
       const strokeColor = resolveDisplayColor(shape.strokeColor);
       return (
-        <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`} className="overflow-visible block">
+        <svg
+          width="100%"
+          height="100%"
+          viewBox={`0 0 ${w} ${h}`}
+          shapeRendering="geometricPrecision"
+          className="overflow-visible block"
+        >
           {renderShapeSvgElement(shape.shapeKind, w, h, {
             strokeColor,
             fillColor: shape.fillColor,
@@ -456,10 +474,13 @@ export const BlockThumbPreview: React.FC<BlockThumbPreviewProps> = React.memo(
             arcEndAngle: shape.arcEndAngle,
             customPoints: shape.customPoints,
             customVertices: shape.customVertices,
+            customHoles: shape.customHoles,
             flipX: shape.flipX,
             flipY: shape.flipY,
             startCap: shape.startCap,
             endCap: shape.endCap,
+            fillConfig: shape.fillConfig,
+            svgUid: `blk-${shape.id}`,
           })}
         </svg>
       );

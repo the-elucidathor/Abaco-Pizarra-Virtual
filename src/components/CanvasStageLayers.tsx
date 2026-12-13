@@ -308,6 +308,7 @@ interface CanvasObjectItemProps {
   tableZoom: number;
   tableDockBarBottom: boolean;
   cadConfigForDim: CadDraftingConfig;
+  layerColor?: string;
   isDarkSurface: boolean;
   boardBg: string;
   adaptStrokeColorsToCanvasBg: boolean;
@@ -361,7 +362,15 @@ interface CanvasObjectItemProps {
     nextTable: TableObject
   ) => void;
   clearTableCellSelectionVersion?: number;
+  externalTableSelectedCells?: { tableId: string; cells: TableCellCoord[]; version: number } | null;
+  tableFormatPainterActive?: boolean;
+  canPasteTableCells?: boolean;
   onTableSelectedCellsChange?: (tableId: string, cells: TableCellCoord[]) => void;
+  onTableCutCells?: (tableId: string, cells: TableCellCoord[]) => void;
+  onTableCopyCells?: (tableId: string, cells: TableCellCoord[]) => void;
+  onTablePasteCells?: (tableId: string, target: TableCellCoord) => void;
+  onToggleTableFormatPainter?: () => void;
+  onTableApplyFormatPainter?: (tableId: string, cells: TableCellCoord[]) => void;
   onConvertDocumentToTable?: (docId: string) => void;
   onDimOverrideDraftChange: (val: string) => void;
   onUndo?: () => void;
@@ -385,6 +394,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
     tableZoom,
     tableDockBarBottom,
     cadConfigForDim,
+    layerColor,
     isDarkSurface,
     boardBg,
     adaptStrokeColorsToCanvasBg,
@@ -418,7 +428,15 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
     onRepairTableObject,
     onCommitTableWithSnapshot,
     clearTableCellSelectionVersion = 0,
+    externalTableSelectedCells = null,
+    tableFormatPainterActive = false,
+    canPasteTableCells = false,
     onTableSelectedCellsChange,
+    onTableCutCells,
+    onTableCopyCells,
+    onTablePasteCells,
+    onToggleTableFormatPainter,
+    onTableApplyFormatPainter,
     onConvertDocumentToTable,
     onDimOverrideDraftChange,
     onUndo,
@@ -494,8 +512,15 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       const w = Math.max(10, shape.width);
       const h = Math.max(10, shape.height);
       const strokeColor = resolveDisplayStrokeColor(shape.strokeColor);
+      const effectiveLayerColor = layerColor ? resolveDisplayStrokeColor(layerColor) : undefined;
       return (
-        <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`} className="overflow-visible block">
+        <svg
+          width="100%"
+          height="100%"
+          viewBox={`0 0 ${w} ${h}`}
+          shapeRendering="geometricPrecision"
+          className="overflow-visible block"
+        >
           {renderShapeSvgElement(shape.shapeKind, w, h, {
             strokeColor,
             fillColor: shape.fillColor,
@@ -507,11 +532,15 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             arcEndAngle: shape.arcEndAngle,
             customPoints: shape.customPoints,
             customVertices: shape.customVertices,
+            customHoles: shape.customHoles,
             flipX: shape.flipX,
             flipY: shape.flipY,
             // V1.11.9-11: Puntas inicial y final en polilíneas abiertas
             startCap: shape.startCap,
             endCap: shape.endCap,
+            fillConfig: shape.fillConfig,
+            layerColor: effectiveLayerColor,
+            svgUid: `stage-${shape.id}`,
           })}
         </svg>
       );
@@ -539,6 +568,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             y2={at.y + tick * Math.sin(ang)}
             stroke={strokeCol}
             strokeWidth={line.strokeWidth}
+            strokeLinecap="round"
           />
         );
       };
@@ -547,7 +577,13 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       const midX = (s.x + end.x) / 2;
 
       return (
-        <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`} className="overflow-visible block">
+        <svg
+          width="100%"
+          height="100%"
+          viewBox={`0 0 ${w} ${h}`}
+          shapeRendering="geometricPrecision"
+          className="overflow-visible block"
+        >
           {line.lineKind === 'connector' ? (
             <>
               {(() => {
@@ -698,6 +734,12 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
               originX={dim.x}
               originY={dim.y}
               hideLabel={isEditingDimension}
+              extStrokeColor={dim.extStrokeColor ? resolveDisplayStrokeColor(dim.extStrokeColor) : undefined}
+              extStrokeWidth={dim.extStrokeWidth}
+              extStrokeStyle={dim.extStrokeStyle}
+              dimStrokeColor={dim.dimStrokeColor ? resolveDisplayStrokeColor(dim.dimStrokeColor) : undefined}
+              dimStrokeWidth={dim.dimStrokeWidth}
+              dimStrokeStyle={dim.dimStrokeStyle}
             />
           </svg>
           {isEditingDimension && (
@@ -966,6 +1008,9 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 activeEditingCell={activeTableCell}
                 activeCellEditorRef={activeRichTextEditorRef}
                 clearSelectionVersion={clearTableCellSelectionVersion}
+                externalSelectedCells={externalTableSelectedCells}
+                formatPainterActive={tableFormatPainterActive}
+                canPasteCells={canPasteTableCells}
                 resolveDisplayColor={resolveDisplayStrokeColor}
                 onSelectObject={() => onSelectIds([obj.id])}
                 onStartDragObject={(e) => onObjectPointerDown(e, obj, true)}
@@ -982,6 +1027,11 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 onDeleteTable={() => onDeleteObjects([obj.id])}
                 onUndo={onUndo}
                 onRedo={onRedo}
+                onCutCells={onTableCutCells}
+                onCopyCells={onTableCopyCells}
+                onPasteCells={onTablePasteCells}
+                onToggleFormatPainter={onToggleTableFormatPainter}
+                onApplyFormatPainterToCells={onTableApplyFormatPainter}
                 dockBarBottom={tableDockBarBottom}
                 onRequestEquationEditor={
                   onRequestTextEquationEditor ? handleTableRequestEq : undefined
@@ -1129,6 +1179,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       prev.tableZoom === next.tableZoom &&
       prev.tableDockBarBottom === next.tableDockBarBottom &&
       prev.cadConfigForDim === next.cadConfigForDim &&
+      prev.layerColor === next.layerColor &&
       prev.isDarkSurface === next.isDarkSurface &&
       prev.boardBg === next.boardBg &&
       prev.adaptStrokeColorsToCanvasBg === next.adaptStrokeColorsToCanvasBg &&
@@ -1145,7 +1196,15 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       prev.equationEditorRef === next.equationEditorRef &&
       prev.onTextTightBoundsMeasured === next.onTextTightBoundsMeasured &&
       prev.clearTableCellSelectionVersion === next.clearTableCellSelectionVersion &&
+      prev.externalTableSelectedCells === next.externalTableSelectedCells &&
+      prev.tableFormatPainterActive === next.tableFormatPainterActive &&
+      prev.canPasteTableCells === next.canPasteTableCells &&
       prev.onTableSelectedCellsChange === next.onTableSelectedCellsChange &&
+      prev.onTableCutCells === next.onTableCutCells &&
+      prev.onTableCopyCells === next.onTableCopyCells &&
+      prev.onTablePasteCells === next.onTablePasteCells &&
+      prev.onToggleTableFormatPainter === next.onToggleTableFormatPainter &&
+      prev.onTableApplyFormatPainter === next.onTableApplyFormatPainter &&
       prev.onConvertDocumentToTable === next.onConvertDocumentToTable
     );
   }
@@ -1157,7 +1216,7 @@ export interface StaticObjectsLayerProps {
   objects: CanvasObject[];
   selectedIdSet: Set<string>;
   draggingIdSet?: Set<string> | null;
-  layerMap: Map<string, { visible: boolean; locked: boolean }>;
+  layerMap: Map<string, { visible: boolean; locked: boolean; color?: string }>;
   disablePointerEvents: boolean;
   editingTextId: string | null;
   editingEquationId: string | null;
@@ -1221,7 +1280,15 @@ export interface StaticObjectsLayerProps {
     nextTable: TableObject
   ) => void;
   clearTableCellSelectionVersion?: number;
+  externalTableSelectedCells?: { tableId: string; cells: TableCellCoord[]; version: number } | null;
+  tableFormatPainterActive?: boolean;
+  canPasteTableCells?: boolean;
   onTableSelectedCellsChange?: (tableId: string, cells: TableCellCoord[]) => void;
+  onTableCutCells?: (tableId: string, cells: TableCellCoord[]) => void;
+  onTableCopyCells?: (tableId: string, cells: TableCellCoord[]) => void;
+  onTablePasteCells?: (tableId: string, target: TableCellCoord) => void;
+  onToggleTableFormatPainter?: () => void;
+  onTableApplyFormatPainter?: (tableId: string, cells: TableCellCoord[]) => void;
   onConvertDocumentToTable?: (docId: string) => void;
   onDimOverrideDraftChange: (val: string) => void;
   onUndo?: () => void;
@@ -1280,7 +1347,15 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
     onRepairTableObject,
     onCommitTableWithSnapshot,
     clearTableCellSelectionVersion = 0,
+    externalTableSelectedCells = null,
+    tableFormatPainterActive = false,
+    canPasteTableCells = false,
     onTableSelectedCellsChange,
+    onTableCutCells,
+    onTableCopyCells,
+    onTablePasteCells,
+    onToggleTableFormatPainter,
+    onTableApplyFormatPainter,
     onConvertDocumentToTable,
     onDimOverrideDraftChange,
     onUndo,
@@ -1320,6 +1395,7 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
                 Boolean(shouldClipToFrame && pageFrameY !== null && obj.y < pageFrameY + 52)
               }
               cadConfigForDim={obj.type === 'dimension' ? cadConfig : DEFAULT_CAD_CONFIG}
+              layerColor={obj.type === 'shape' ? layer?.color : undefined}
               isDarkSurface={isDarkSurface}
               boardBg={boardBg}
               adaptStrokeColorsToCanvasBg={adaptStrokeColorsToCanvasBg}
@@ -1355,7 +1431,19 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
               onRepairTableObject={onRepairTableObject}
               onCommitTableWithSnapshot={onCommitTableWithSnapshot}
               clearTableCellSelectionVersion={isSelected ? clearTableCellSelectionVersion : 0}
+              externalTableSelectedCells={
+                externalTableSelectedCells && externalTableSelectedCells.tableId === obj.id
+                  ? externalTableSelectedCells
+                  : null
+              }
+              tableFormatPainterActive={isSelected ? tableFormatPainterActive : false}
+              canPasteTableCells={canPasteTableCells}
               onTableSelectedCellsChange={onTableSelectedCellsChange}
+              onTableCutCells={onTableCutCells}
+              onTableCopyCells={onTableCopyCells}
+              onTablePasteCells={onTablePasteCells}
+              onToggleTableFormatPainter={onToggleTableFormatPainter}
+              onTableApplyFormatPainter={onTableApplyFormatPainter}
               onConvertDocumentToTable={obj.type === 'document' ? onConvertDocumentToTable : undefined}
               onDimOverrideDraftChange={onDimOverrideDraftChange}
               onUndo={onUndo}

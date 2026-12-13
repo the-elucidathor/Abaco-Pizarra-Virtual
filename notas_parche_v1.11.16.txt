@@ -1,0 +1,106 @@
+Ábaco Pizarra Virtual — Notas de parche v1.11.16
+================================================
+
+Bloque 1: Corrección del editor de ecuaciones inline y selección en cuadros de texto
+-----------------------------------------------------------------------------------
+1. Permanencia del foco al borrar dentro de ecuaciones inline:
+   - Al presionar Backspace o Delete dentro de una ecuación inline dentro de un cuadro de texto, el editor conserva el foco activo incluso si el hueco actual queda vacío (\square) o se elimina un token completo.
+   - La salida automática al texto por borrado solo ocurre si el usuario confirma explícitamente con una segunda pulsación cuando la ecuación ya está completamente vacía, presiona Escape, hace clic fuera o sale por los extremos laterales con flecha izquierda/derecha.
+
+2. Navegación por teclado dentro de ecuaciones inline y bloques compuestos:
+   - Bloqueo estricto de captura por el contenedor contentEditable y atajos globales mientras una ecuación inline tiene el foco.
+   - Eliminación de paradas duplicadas en huecos vacíos (\square) para recorrer fracciones, potencias, subíndices y delimitadores con una sola pulsación por paso, además de navegación vertical consistente con ArrowUp y ArrowDown.
+
+3. Contorno, selección y prevención de desbordamiento visual:
+   - Ajuste limpio de .eq-sel-range y .eq-active-slot eliminando sombras/rellenos abultados que desbordaban la ecuación o se superponían a operadores adyacentes.
+   - Medición real de KaTeX en EquationNodeView y holgura interna adicional en chips inline activos (.rt-math-chip-active) para evitar cortes verticales y horizontales en subíndices y delimitadores grandes.
+
+4. Selección completa automática al abrir cuadros de texto:
+   - Al hacer doble clic o entrar en modo edición sobre cualquier cuadro de texto del lienzo (incluyendo ecuaciones inline intercaladas), todo su contenido queda seleccionado por defecto para edición o formato inmediato, sin afectar celdas compactas de tablas.
+
+5. Restricción de superíndices y subíndices sobre operadores:
+   - Bloqueo de ^, _, ², ³, ¹ y plantillas de potencia/subíndice cuando el elemento precedente o seleccionado es un operador (=, +, -, *, /, <, >, \cdot, \pm, espacio) o no existe un operando válido previo, manteniendo habilitados subíndices/superíndices encadenados (como P_1^2) y barras de evaluación (\Big|_{0}^{\Delta}).
+
+6. Selección bidireccional fluida en el editor de ecuaciones:
+   - Soporte completo para selección de izquierda a derecha y de derecha a izquierda (arrastre de ratón, Shift+clic y Shift+ArrowLeft/Shift+ArrowRight) mediante elevación al ancestro común más cercano (LCA), abarcando nodos compuestos como \mathrm{kN}, fracciones, raíces y delimitadores sin fragmentar tokens.
+
+7. Estabilidad en paréntesis y corchetes adaptables:
+   - Autoemparejamiento de ( ) y [ ], sobreescritura limpia de cierre cuando el cursor está antes del paréntesis derecho y promoción automática de un '(' huérfano al escribir ')'.
+   - Desenvoltura inteligente al pulsar Backspace al inicio del contenido de un paréntesis/corchete (conservando el interior o eliminando el delimitador vacío) y parseo seguro ante comandos \right huérfanos sin errores de KaTeX.
+
+Lista de verificación final (v1.11.16)
+--------------------------------------
+- [x] Sin expulsión accidental al borrar dentro de ecuaciones inline.
+- [x] Flechas izquierda, derecha, arriba y abajo funcionales dentro de ecuaciones inline.
+- [x] Resaltado limpio y sin recortes ni solapamientos en chips inline y ecuaciones sueltas.
+- [x] Doble clic sobre cuadros de texto selecciona todo el contenido por defecto.
+- [x] Bloqueo de superíndices/subíndices en operadores en teclado y cinta de ecuaciones.
+- [x] Selección bidireccional LTR/RTL en arrastre y teclado dentro de ecuaciones.
+- [x] Manejo seguro y sin errores de paréntesis/corchetes adaptables en KaTeX.
+- [x] Versión actualizada a 1.11.16 en package.json (conservando main: electron/main.cjs) y src/version.ts.
+
+Bloque 2: Uniones de líneas, edición de arco, herramienta Cortar (CAD), estilos de cota y polilíneas en bloques
+---------------------------------------------------------------------------------------------------------------
+8. Uniones limpias entre líneas independientes y polilíneas:
+   - Eliminación de redondeos prematuros (.toFixed(1)) en coordenadas de polígonos, curvas, arcos y polilíneas, usando precisión de hasta 4 decimales y shapeRendering="geometricPrecision" en lienzo, vistas previas, bloques y exportación vectorial PDF.
+   - Coherencia visual con terminaciones y marcas redondeadas (strokeLinecap="round" / strokeLinejoin="round") y prioridad reforzada al snap de extremo final para encadenar trazos sin escalones.
+
+9. Guardado de polilíneas individuales como bloques personalizados:
+   - Soporte directo para guardar una sola polilínea seleccionada como bloque personalizado tanto desde el menú contextual ("Guardar como bloque...") como desde "+ Guardar selección" en la barra lateral de Bloques, manteniendo el límite de 50 bloques.
+
+10. Edición interactiva de curvatura en arcos:
+   - Manejador central interactivo sobre la curva de un arco seleccionado para modificar su sagita, curvatura y radio de forma fluida e inversa manteniendo estrictamente fijos sus dos puntos extremos en el tablero (con soporte atómico de Deshacer/Rehacer).
+
+11. Herramienta Cortar / Recortar y Alargar tipo CAD:
+   - Modo rápido automático: todos los objetos geométricos visibles y desbloqueados actúan como fronteras de corte y extensión. La herramienta permanece activa tras cada clic o barrido hasta pulsar Esc o hacer clic derecho sobre la pizarra.
+   - Clic sobre un tramo entre cruces (o barrido continuo arrastrando el cursor) con previsualización precisa de tramos/arcos e intersecciones. Las entidades sin intersecciones reales o proyectadas no se alteran.
+   - División exacta de líneas, arcos, círculos (conservando el radio exacto al abrirse en arco), polilíneas y polígonos cerrados. Ignora elementos no recortables (texto, ecuaciones, gráficas, imágenes, documentos, cotas, tablas y trazo libre).
+   - Extensión con Shift + clic en líneas, polilíneas y arcos, junto con el selector "Extender" / "No extender" tanto en el inspector derecho como en la barra contextual inferior adaptada al tema activo.
+
+12. Estilos independientes para líneas de cota y líneas auxiliares:
+   - Configuración separada de color, grosor y estilo de trazo (sólido, discontinuo y punteado) para "Línea de cota y flechas" y "Líneas auxiliares" en el inspector de cotas, reflejada en lienzo, miniaturas y exportación vectorial PDF con compatibilidad retroactiva total.
+
+Lista de verificación Bloque 2
+------------------------------
+- [x] Uniones exactas sin escalón entre líneas independientes, polilíneas y figuras.
+- [x] Polilíneas individuales guardables como bloques personalizados.
+- [x] Manejador interactivo de curvatura/sagita en arcos con extremos invariantes.
+- [x] Herramienta Cortar CAD con clic, barrido continuo, Shift+clic para alargar y selector Extender / No extender.
+- [x] Estilos independientes entre línea de cota/flechas y líneas auxiliares.
+
+Bloque 5: Minicorrecciones de trazado, selección múltiple y referencias a objetos (RG / RAS)
+----------------------------------------------------------------------------------------------
+13. Subtipo predeterminado en la herramienta de líneas:
+    - Al iniciar o recargar Ábaco Pizarra Virtual, la herramienta de líneas arranca siempre en "Línea simple" (sin puntas de flecha), conservando durante la sesión activa la última variante elegida al cambiar entre herramientas o tableros sin persistir entre reinicios.
+
+14. Cambio simultáneo de tipo/patrón de línea en selección múltiple y grupos:
+    - Selector unificado de "Tipo de línea" (Sólida / Continua, Discontinua, Punteada y Por capa, con estado Mixto cuando difieren) en Propiedades comunes para 2 o más elementos o agrupaciones compatibles, con soporte completo de Deshacer/Rehacer.
+
+15. Detección de vértices e intersecciones propias en polilíneas y líneas:
+    - Auto-snap a vértices previos y puntos de auto-intersección durante el trazado y edición de polilíneas, con indicador visual claro de cierre/cruce y cierre limpio automático (closed = true, strokeLinejoin="round") al conectar con el vértice inicial teniendo 3 o más vértices.
+
+16. Intersección dinámica y enganche sobre trazos con RG y RAS:
+    - Cálculo continuo en tiempo real de puntos de intersección (INT) entre segmentos geométricos, polilíneas, arcos, curvas y proyecciones de rastreo RAS mientras RG o RAS están activos durante dibujo, edición y acotación.
+
+Bloque 6: Herramienta de Relleno y Sombreado Técnico (sólido, degradado y achurado)
+-----------------------------------------------------------------------------------
+17. Dos modos de aplicación de relleno:
+    - Relleno directo desde el inspector derecho para cualquier figura cerrada o polilínea cerrada (incluyendo selección múltiple/grupos).
+    - Herramienta "Relleno / Sombreado (Hatch)" (tecla F) en la barra lateral y menú Herramientas con detección automática de contorno cerrado por punto interno (ciclo mínimo envolvente e islas/agujeros interiores) entre líneas, polilíneas, arcos, curvas y figuras en capas visibles.
+    - Vista previa interactiva del contorno cerrado detectado al mover el cursor, aviso discreto cuando el área está abierta ("Contorno abierto: no se detectó un área cerrada") y acción "Rellenar contorno cerrado" en el menú contextual e inspector al seleccionar contornos o agrupaciones.
+
+18. Tipos y estilos configurables en tiempo real:
+    - Sólido, Degradado (lineal con ángulo 0°–360° o radial, entre dos colores o hacia transparente) y Achurado técnico (líneas inclinadas por defecto a 45°, cuadrícula cruzada, horizontales, verticales y punteado técnico, con ángulo, separación en px y grosor ajustables).
+    - Opacidad configurable (5%–100%, predeterminada al 30%), opción "Por capa" con selector de color por capa y colocación automática detrás de los trazos de contorno.
+
+19. Integración completa y cierre oficial de la versión 1.11.16:
+    - Soporte completo en selección, traslado, escalado, rotación, espejo, capas, bloques personalizados, miniaturas de tablero, Deshacer/Rehacer y exportación vectorial nativa a PDF.
+
+Lista de verificación final de cierre (v1.11.16)
+------------------------------------------------
+- [x] Sin expulsión accidental al borrar dentro de ecuaciones inline; navegación por teclado y selección bidireccional completas.
+- [x] Uniones exactas, curvatura interactiva en arcos, polilíneas en bloques y herramienta Cortar/Alargar CAD.
+- [x] Línea simple por defecto al abrir, patrón de línea común en selección múltiple y auto-cierre/intersección dinámica con RG y RAS.
+- [x] Herramienta de Relleno / Sombreado técnico (sólido, degradado y achurado) por clic interno, selección cerrada y figuras cerradas con exportación vectorial PDF.
+- [x] Versión oficial fijada en 1.11.16 en package.json (conservando main: electron/main.cjs) y src/version.ts.
+

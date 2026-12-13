@@ -14,6 +14,7 @@ import {
   worldDistToCadDist,
 } from './cadCoords';
 import {
+  type SelfSnapGeometry,
   extractSnapGeometry,
   queryNearbyObjects,
   segmentIntersection,
@@ -78,7 +79,8 @@ function getTrackingCandidatesNearPoint(
   visibleObjects: CanvasObject[],
   radiusWorld: number,
   config: CadDraftingConfig,
-  excludeObjectIds?: string[]
+  excludeObjectIds?: string[],
+  selfSnap?: SelfSnapGeometry | null
 ): CandidatePoint[] {
   const nearby = queryNearbyObjects(
     visibleObjects,
@@ -86,9 +88,27 @@ function getTrackingCandidatesNearPoint(
     radiusWorld + 12,
     excludeObjectIds
   );
-  if (nearby.length === 0) return [];
+  if (nearby.length === 0 && !selfSnap) return [];
 
   const pool = extractSnapGeometry(nearby);
+  if (selfSnap) {
+    const selfId = selfSnap.objectId ?? '__draft_pline__';
+    for (const v of selfSnap.vertices) {
+      pool.endpoints.push({
+        point: v.point,
+        objectId: v.isStart ? '__draft_pline_start__' : selfId,
+        isPolylineStart: v.isStart,
+      });
+    }
+    for (const seg of selfSnap.segments) {
+      pool.segments.push({ a: seg[0], b: seg[1], objectId: selfId });
+      pool.midpoints.push({
+        point: { x: (seg[0].x + seg[1].x) / 2, y: (seg[0].y + seg[1].y) / 2 },
+        objectId: selfId,
+        seg,
+      });
+    }
+  }
   const candidates: CandidatePoint[] = [];
 
   // Si RG está desactivado, el rastreo usa solo extremos y puntos medios (requisito 1.5)
@@ -168,18 +188,22 @@ function updateTrackingAcquiredPoints(
   config: CadDraftingConfig,
   zoom: number,
   excludeObjectIds: string[] | undefined,
-  nowMs: number
+  nowMs: number,
+  selfSnap?: SelfSnapGeometry | null
 ): void {
   const safeZoom = Math.max(0.15, zoom);
   const validIds = getValidObjectIdSet(visibleObjects);
   const excludeSet =
     excludeObjectIds && excludeObjectIds.length > 0 ? new Set(excludeObjectIds) : null;
 
-  // Depura puntos cuyos objetos ya no existen o están excluidos
+  // Depura puntos cuyos objetos ya no existen o están excluidos (preserva vértices propios en edición/dibujo)
   state.acquiredPoints = state.acquiredPoints.filter(
     (p) =>
-      (!p.objectId || validIds.has(p.objectId)) &&
-      (!excludeSet || !p.objectId || !excludeSet.has(p.objectId))
+      p.objectId === '__draft_pline__' ||
+      p.objectId === '__draft_pline_start__' ||
+      (selfSnap?.objectId && p.objectId === selfSnap.objectId) ||
+      ((!p.objectId || validIds.has(p.objectId)) &&
+        (!excludeSet || !p.objectId || !excludeSet.has(p.objectId)))
   );
 
   const maxPoints = Math.max(1, Math.min(5, Math.round(config.trackingMaxPoints || 3)));
@@ -191,7 +215,8 @@ function updateTrackingAcquiredPoints(
       visibleObjects,
       autoRadiusWorld,
       config,
-      excludeObjectIds
+      excludeObjectIds,
+      selfSnap
     );
 
     const byId = new Map<string, CadTrackingPoint>();
@@ -249,7 +274,8 @@ function updateTrackingAcquiredPoints(
     visibleObjects,
     acquireRadiusWorld,
     config,
-    excludeObjectIds
+    excludeObjectIds,
+    selfSnap
   );
 
   let bestCand: CandidatePoint | null = null;
@@ -373,7 +399,8 @@ export function evaluateTrackingGuides(
   zoom: number,
   hyst?: TrackingHysteresis | null,
   excludeObjectIds?: string[],
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  selfSnap?: SelfSnapGeometry | null
 ): CadTrackingResolution | null {
   if (!FEATURE_TRACKING_ENABLED || !config.trackingEnabled || !state) {
     return null;
@@ -386,7 +413,8 @@ export function evaluateTrackingGuides(
     config,
     zoom,
     excludeObjectIds,
-    nowMs
+    nowMs,
+    selfSnap
   );
 
   if (state.acquiredPoints.length === 0) {

@@ -442,6 +442,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
               }
               if (obj.type === 'shape') {
                 const shp = obj as ShapeObject;
+                const layerCol = board.layers?.find((l) => l.id === shp.layerId)?.color;
                 return (
                   <g
                     key={obj.id}
@@ -463,10 +464,14 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                         arcEndAngle: shp.arcEndAngle,
                         customPoints: shp.customPoints,
                         customVertices: shp.customVertices,
+                        customHoles: shp.customHoles,
                         flipX: shp.flipX,
                         flipY: shp.flipY,
                         startCap: shp.startCap,
                         endCap: shp.endCap,
+                        fillConfig: shp.fillConfig,
+                        layerColor: layerCol ? resolveDisplayColor(layerCol) : undefined,
+                        svgUid: `thumb-${board.id}-${shp.id}`,
                       }
                     )}
                   </g>
@@ -543,8 +548,15 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
       const w = Math.max(10, shape.width);
       const h = Math.max(10, shape.height);
       const strokeColor = resolveDisplayColor(shape.strokeColor);
+      const layerCol = board.layers?.find((l) => l.id === shape.layerId)?.color;
       return (
-        <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`} className="overflow-visible block">
+        <svg
+          width="100%"
+          height="100%"
+          viewBox={`0 0 ${w} ${h}`}
+          shapeRendering="geometricPrecision"
+          className="overflow-visible block"
+        >
           {renderShapeSvgElement(shape.shapeKind, w, h, {
             strokeColor,
             fillColor: shape.fillColor,
@@ -556,10 +568,14 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
             arcEndAngle: shape.arcEndAngle,
             customPoints: shape.customPoints,
             customVertices: shape.customVertices,
+            customHoles: shape.customHoles,
             flipX: shape.flipX,
             flipY: shape.flipY,
             startCap: shape.startCap,
             endCap: shape.endCap,
+            fillConfig: shape.fillConfig,
+            layerColor: layerCol ? resolveDisplayColor(layerCol) : undefined,
+            svgUid: `prev-${board.id}-${shape.id}`,
           })}
         </svg>
       );
@@ -576,7 +592,13 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
       const midX = (s.x + end.x) / 2;
 
       return (
-        <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`} className="overflow-visible block">
+        <svg
+          width="100%"
+          height="100%"
+          viewBox={`0 0 ${w} ${h}`}
+          shapeRendering="geometricPrecision"
+          className="overflow-visible block"
+        >
           {line.lineKind === 'connector' ? (
             <>
               {(() => {
@@ -700,6 +722,12 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
             fontFamily={dim.fontFamily}
             originX={dim.x}
             originY={dim.y}
+            extStrokeColor={dim.extStrokeColor ? resolveDisplayColor(dim.extStrokeColor) : undefined}
+            extStrokeWidth={dim.extStrokeWidth}
+            extStrokeStyle={dim.extStrokeStyle}
+            dimStrokeColor={dim.dimStrokeColor ? resolveDisplayColor(dim.dimStrokeColor) : undefined}
+            dimStrokeWidth={dim.dimStrokeWidth}
+            dimStrokeStyle={dim.dimStrokeStyle}
           />
         </svg>
       );

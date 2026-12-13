@@ -72,13 +72,13 @@ import {
   useKatexReady,
 } from '../utils/katexLoader';
 import {
-  type CursorStep,
   type MathCursor,
   type MathSelectionRange,
   applyBackspaceAtCursor,
   applyDeleteAtCursor,
   applySnippetAtCursor,
   applyTextInputAtCursor,
+  buildBidirectionalMathSelection,
   copyLatexTextToClipboard,
   decodePath,
   deleteLatexSelection,
@@ -87,6 +87,7 @@ import {
   getLatexSelectionSlice,
   getSeqAtPath,
   insertMathSpaceAtCursor,
+  isLatexEquationEffectivelyEmpty,
   jumpToNextSlotCursor,
   parseLatexToAst,
   pasteLatexIntoEquation,
@@ -94,6 +95,7 @@ import {
   stepCursorLeft,
   stepCursorRight,
   stepCursorVertical,
+  stepShiftSelection,
 } from '../utils/latexEditorEngine';
 import {
   type DictionaryStatus,
@@ -121,13 +123,6 @@ import { ColorSwatchPicker } from './ColorSwatchPicker';
 export const TEXT_AUTO_MAX_WIDTH = 600;
 
 const SPELL_HIGHLIGHT_NAME = 'abaco-spell-error';
-
-function mathPathsEqual(a: CursorStep[], b: CursorStep[]): boolean {
-  return (
-    a.length === b.length &&
-    a.every((s, idx) => s.nodeIdx === b[idx].nodeIdx && s.slot === b[idx].slot)
-  );
-}
 
 interface MisspelledDomEntry {
   word: string;
@@ -197,6 +192,15 @@ export interface RichTextEditorHandle {
   focusInlineEquationInput: () => void;
   getSelectionSummary: () => SelectionStyleSummary;
   getSelectionRange: () => TextSelectionRange;
+  getPlainText: () => string;
+  insertTextAt: (
+    text: string,
+    options?: {
+      replaceRange?: TextSelectionRange;
+      selectInserted?: boolean;
+      restoreFocus?: boolean;
+    }
+  ) => TextSelectionRange;
   focus: () => void;
   // V1.11.10-1: Controladores de historial interno dentro del editor de texto/celda/ecuación embebida
   undo: () => boolean;
@@ -513,6 +517,7 @@ export interface RichTextEditorProps {
   showListControls?: boolean;
   showDoneButton?: boolean;
   autoFocus?: boolean;
+  selectAllOnFocus?: boolean;
   placeholderDefaultsToSelectAll?: string[];
   resolveColor?: (color: string) => string;
   onChangeParagraphs: (nextParagraphs: RichTextParagraph[], recordHistory: boolean) => void;
@@ -1663,6 +1668,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       showListControls = true,
       showDoneButton = true,
       autoFocus = true,
+      selectAllOnFocus,
       placeholderDefaultsToSelectAll = ['Escribe aquí...', 'Nueva nota...', 'Cuadro de texto'],
       resolveColor,
       onChangeParagraphs,
@@ -1726,6 +1732,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     const toolbarRef = useRef<HTMLDivElement | null>(null);
     const inlineEqInputRef = useRef<HTMLInputElement | null>(null);
     const inlineEqComposingRef = useRef(false);
+    const inlineEqEmptyDeleteArmedRef = useRef(false);
     // V1.11.9-6: Arrastre de selección AST dentro de ecuaciones embebidas
     const inlineEqDragSelectingRef = useRef(false);
     const inlineEqDragAnchorRef = useRef<MathCursor | null>(null);
@@ -2139,7 +2146,9 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       if (!autoFocus || initializedFocusRef.current) return;
       initializedFocusRef.current = true;
       const len = plainText.length;
-      const shouldSelectAll = placeholderDefaultsToSelectAll.includes(plainText);
+      const shouldSelectAll =
+        (selectAllOnFocus ?? !compactCell) ||
+        placeholderDefaultsToSelectAll.includes(plainText);
       const initSel: TextSelectionRange = shouldSelectAll
         ? { start: 0, end: len }
         : { start: len, end: len };
@@ -2303,6 +2312,24 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       scheduleSpellcheck,
     ]);
 
+    // Garantiza que al desmontarse el editor (pan/zoom fuera del viewport o cambio de tablero) no quede foco ni selección atrapada
+    useEffect(() => {
+      return () => {
+        try {
+          const el = editableRef.current;
+          const eqIn = inlineEqInputRef.current;
+          if (el && document.activeElement === el) el.blur();
+          if (eqIn && document.activeElement === eqIn) eqIn.blur();
+          const sel = window.getSelection?.();
+          if (sel && sel.rangeCount > 0 && el && sel.anchorNode && el.contains(sel.anchorNode)) {
+            sel.removeAllRanges();
+          }
+        } catch {
+          // ignore
+        }
+      };
+    }, []);
+
     // V1.11.15: Observa cambios de ancho/altura del área editable (redimensionamiento lateral, fuentes o KaTeX) para mantener obj.height sincronizado
     useEffect(() => {
       const el = editableRef.current;
@@ -2371,6 +2398,30 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       }
       notifyMeasuredSize(el);
     }, [activeInlineMath, katexReady, notifyMeasuredSize]);
+
+    // V1.11.16: Mantener el foco en el input oculto de ecuación inline siempre que la sesión esté activa
+    useEffect(() => {
+      if (!activeInlineMath) {
+        inlineEqEmptyDeleteArmedRef.current = false;
+        return;
+      }
+      const ensureInlineFocus = () => {
+        if (!activeInlineMathRef.current) return;
+        const activeEl = document.activeElement;
+        if (
+          !activeEl ||
+          activeEl === document.body ||
+          activeEl === wrapperRef.current ||
+          activeEl === editableRef.current ||
+          editableRef.current?.contains(activeEl)
+        ) {
+          inlineEqInputRef.current?.focus({ preventScroll: true });
+        }
+      };
+      ensureInlineFocus();
+      const raf = requestAnimationFrame(ensureInlineFocus);
+      return () => cancelAnimationFrame(raf);
+    }, [activeInlineMath]);
 
     // V1.11.9-9: Mantiene barra flotante (tablas/celdas) a tamaño legible y dentro del viewport
     useLayoutEffect(() => {
@@ -2740,6 +2791,67 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       [captureCurrentSelection, flushDomInput, pushInternalCheckpoint, refreshSummary]
     );
 
+    const insertTextAt = useCallback(
+      (
+        text: string,
+        options?: {
+          replaceRange?: TextSelectionRange;
+          selectInserted?: boolean;
+          restoreFocus?: boolean;
+        }
+      ): TextSelectionRange => {
+        const latestParagraphs = flushDomInput(false);
+        const rawRange = options?.replaceRange ?? captureCurrentSelection(latestParagraphs);
+        const maxLen = paragraphsToPlainText(latestParagraphs).length;
+        const clampedStart = Math.max(0, Math.min(maxLen, Math.min(rawRange.start, rawRange.end)));
+        const clampedEnd = Math.max(
+          clampedStart,
+          Math.min(maxLen, Math.max(rawRange.start, rawRange.end))
+        );
+        const targetRange: TextSelectionRange = { start: clampedStart, end: clampedEnd };
+
+        pushInternalCheckpoint('discrete', latestParagraphs, targetRange);
+
+        const caretBase = getTextStyleForMathBoundary(
+          latestParagraphs,
+          targetRange.start,
+          defaultsRef.current,
+          lastKnownActiveStyleRef.current
+        );
+        const activeStyle = resolveRunStyle(
+          { ...caretBase, ...(pendingStyleRef.current || {}) },
+          defaultsRef.current
+        );
+        pendingStyleRef.current = null;
+        lastKnownActiveStyleRef.current = activeStyle;
+
+        const { paragraphs: next, caretOffset } = insertTextAtRange(
+          latestParagraphs,
+          targetRange,
+          text,
+          activeStyle,
+          defaultsRef.current
+        );
+
+        const insertedRange: TextSelectionRange = {
+          start: clampedStart,
+          end: caretOffset,
+        };
+        const finalSel: TextSelectionRange = options?.selectInserted
+          ? insertedRange
+          : { start: caretOffset, end: caretOffset };
+
+        lastSelectionRef.current = finalSel;
+        desiredSelectionRef.current = finalSel;
+        restoreFocusAfterSyncRef.current = options?.restoreFocus ?? true;
+        pendingExternalSyncRef.current = true;
+        typingBurstRef.current = false;
+        onChangeParagraphsRef.current(next, false);
+        return insertedRange;
+      },
+      [captureCurrentSelection, flushDomInput, pushInternalCheckpoint]
+    );
+
     const applyInlineEquationUpdate = useCallback(
       (
         nextSession: ActiveInlineEquationSession,
@@ -2787,18 +2899,20 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     }, []);
 
     const finishInlineEquationEditing = useCallback(
-      (restoreTextCaret = true) => {
+      (restoreTextCaret = true, targetCaretOffset?: number) => {
         const cur = activeInlineMathRef.current;
         if (!cur) return;
-        const endPos = cur.selectionRange.end;
+        const caretTarget =
+          targetCaretOffset !== undefined ? targetCaretOffset : cur.selectionRange.end;
         const targetParagraphs = paragraphsRef.current;
         const textStyle = getTextStyleForMathBoundary(
           targetParagraphs,
-          endPos,
+          caretTarget,
           defaultsRef.current,
           lastKnownActiveStyleRef.current
         );
 
+        inlineEqEmptyDeleteArmedRef.current = false;
         activeInlineMathRef.current = null;
         setActiveInlineMath(null);
         onActiveInlineEquationChangeRef.current?.(null);
@@ -2808,8 +2922,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
         if (restoreTextCaret) {
           // V1.11.11: Devolver foco explícito a editableRef y anclar el cursor en un nodo de texto estilizado fuera de .rt-math-chip
-          lastSelectionRef.current = { start: endPos, end: endPos };
-          desiredSelectionRef.current = { start: endPos, end: endPos };
+          lastSelectionRef.current = { start: caretTarget, end: caretTarget };
+          desiredSelectionRef.current = { start: caretTarget, end: caretTarget };
           restoreFocusAfterSyncRef.current = true;
           pendingExternalSyncRef.current = true;
         }
@@ -2824,8 +2938,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             writeDomSelectionRange(
               el,
               paragraphsRef.current,
-              endPos,
-              endPos,
+              caretTarget,
+              caretTarget,
               textStyle,
               resolveColorRef.current
             );
@@ -3002,7 +3116,16 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         focusInlineEquationInput,
         getSelectionSummary: () =>
           computeSummary(lastSelectionRef.current, pendingStyleRef.current),
-        getSelectionRange: () => lastSelectionRef.current,
+        getSelectionRange: () => {
+          const latestParagraphs = dirtyFromInputRef.current
+            ? flushDomInput(false)
+            : paragraphsRef.current;
+          return activeInlineMathRef.current
+            ? lastSelectionRef.current
+            : captureCurrentSelection(latestParagraphs);
+        },
+        getPlainText: () => paragraphsToPlainText(flushDomInput(false)),
+        insertTextAt,
         focus: () => {
           if (activeInlineMathRef.current && inlineEqInputRef.current) {
             inlineEqInputRef.current.focus({ preventScroll: true });
@@ -3051,6 +3174,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         focusInlineEquationInput,
         insertInlineEquationSnippet,
         insertOrUpdateMath,
+        insertTextAt,
         jumpNextInlineEquationPlaceholder,
         performInternalRedo,
         performInternalUndo,
@@ -3062,6 +3186,12 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     );
 
     const handleBeforeInput = (e: React.FormEvent<HTMLDivElement>) => {
+      if (activeInlineMathRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        inlineEqInputRef.current?.focus({ preventScroll: true });
+        return;
+      }
       if (composingRef.current) return;
       const native = e.nativeEvent as InputEvent;
       const inputType = native.inputType || '';
@@ -3157,6 +3287,11 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
       e.stopPropagation();
+      if (activeInlineMathRef.current) {
+        e.preventDefault();
+        inlineEqInputRef.current?.focus({ preventScroll: true });
+        return;
+      }
       if (composingRef.current) return;
 
       const ctrl = e.ctrlKey || e.metaKey;
@@ -3327,6 +3462,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         }
         flushDomInput(false);
         typingBurstRef.current = false;
+        editableRef.current?.blur();
         onFinish?.();
         return;
       }
@@ -3890,7 +4026,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       mathSpan: HTMLElement,
       latex: string,
       clientX: number,
-      clientY: number
+      clientY: number,
+      isDrag = false
     ): MathCursor => {
       const htmlRoot = mathSpan.querySelector('.katex-html');
       if (!htmlRoot) return getInitialEditCursor(latex);
@@ -3927,7 +4064,18 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       const path = decodePath(matchedEl.getAttribute('data-p') || 'r');
       const idx = Number(matchedEl.getAttribute('data-i') || '0');
       const isSlot = matchedEl.getAttribute('data-s') === '1';
-      if (isSlot) return { path, offset: idx };
+      if (isSlot) {
+        if (isDrag) {
+          const ast = parseLatexToAst(latex);
+          const seq = getSeqAtPath(ast, path);
+          if (seq && !(seq.length === 1 && seq[0].kind === 'slot')) {
+            const rect = matchedEl.getBoundingClientRect();
+            const goAfter = clientX >= rect.left + rect.width / 2;
+            return { path, offset: goAfter ? idx + 1 : idx };
+          }
+        }
+        return { path, offset: idx };
+      }
       const rect = matchedEl.getBoundingClientRect();
       const goAfter = clientX >= rect.left + rect.width / 2;
       return { path, offset: goAfter ? idx + 1 : idx };
@@ -3935,6 +4083,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
 
     const handleEditableMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
       internalHistoryRef.current.breakBurst();
+      inlineEqEmptyDeleteArmedRef.current = false;
       const target = e.target as HTMLElement | null;
       const mathSpan = target?.closest?.('[data-rt-math="1"]') as HTMLElement | null;
       if (mathSpan && editableRef.current?.contains(mathSpan)) {
@@ -3943,19 +4092,36 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         e.stopPropagation();
         inlineEqInputRef.current?.focus({ preventScroll: true });
 
-        // V1.11.9-6: Arrastre de selección AST dentro de ecuación embebida activa
+        // V1.11.9-6 / V1.11.16: Arrastre de selección AST bidireccional dentro de ecuación embebida activa
         if (mathSpan.getAttribute('data-rt-active-math') === '1' && activeInlineMathRef.current) {
+          const curActive = activeInlineMathRef.current;
           const anchor = resolveClickedMathCursor(
             mathSpan,
-            activeInlineMathRef.current.latex,
+            curActive.latex,
             e.clientX,
-            e.clientY
+            e.clientY,
+            false
           );
+          if (e.shiftKey) {
+            inlineEqDragAnchorRef.current = curActive.cursor;
+            const res = buildBidirectionalMathSelection(
+              curActive.latex,
+              curActive.cursor,
+              anchor
+            );
+            applyInlineEquationUpdate(
+              { ...curActive, cursor: res.cursor, selection: res.selection },
+              false,
+              false
+            );
+            return;
+          }
+
           inlineEqDragSelectingRef.current = true;
           inlineEqDragAnchorRef.current = anchor;
           inlineEqDragMovedRef.current = false;
           applyInlineEquationUpdate(
-            { ...activeInlineMathRef.current, cursor: anchor, selection: null },
+            { ...curActive, cursor: anchor, selection: null },
             false,
             false
           );
@@ -3975,32 +4141,26 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
               '[data-rt-active-math="1"]'
             ) as HTMLElement | null;
             if (!liveSpan) return;
-            const cur = resolveClickedMathCursor(
+            const pt = resolveClickedMathCursor(
               liveSpan,
               liveCur.latex,
               ev.clientX,
-              ev.clientY
+              ev.clientY,
+              true
             );
-            const anchor = inlineEqDragAnchorRef.current;
-            if (!mathPathsEqual(anchor.path, cur.path)) return;
-            if (cur.offset !== anchor.offset) {
-              inlineEqDragMovedRef.current = true;
+            const res = buildBidirectionalMathSelection(
+              liveCur.latex,
+              inlineEqDragAnchorRef.current,
+              pt
+            );
+            if (res.selection || inlineEqDragMovedRef.current) {
+              if (res.selection) inlineEqDragMovedRef.current = true;
               applyInlineEquationUpdate(
                 {
                   ...liveCur,
-                  cursor: cur,
-                  selection: {
-                    path: anchor.path,
-                    start: Math.min(anchor.offset, cur.offset),
-                    end: Math.max(anchor.offset, cur.offset),
-                  },
+                  cursor: res.cursor,
+                  selection: res.selection,
                 },
-                false,
-                false
-              );
-            } else if (inlineEqDragMovedRef.current) {
-              applyInlineEquationUpdate(
-                { ...liveCur, cursor: cur, selection: null },
                 false,
                 false
               );
@@ -4093,6 +4253,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     const commitInlineMathTextChunk = (raw: string) => {
       const cur = activeInlineMathRef.current;
       if (!raw || !cur) return;
+      inlineEqEmptyDeleteArmedRef.current = false;
       pushInternalCheckpoint('type');
       // V1.11.9-2 / V1.11.9-6: Respeta subselección y bloques entre paréntesis balanceados
       const next = applyTextInputAtCursor(cur.latex, cur.cursor, raw, cur.selection);
@@ -4107,6 +4268,9 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
       e.stopPropagation();
       const cur = activeInlineMathRef.current;
       if (!cur) return;
+      if (e.key !== 'Backspace' && e.key !== 'Delete' && e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
+        inlineEqEmptyDeleteArmedRef.current = false;
+      }
 
       const ctrl = e.ctrlKey || e.metaKey;
       const keyLower = e.key.toLowerCase();
@@ -4227,36 +4391,32 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         e.preventDefault();
         internalHistoryRef.current.breakBurst();
         if (e.shiftKey) {
-          const nextOffset = Math.max(0, cur.cursor.offset - 1);
-          const anchorOffset =
-            cur.selection && mathPathsEqual(cur.selection.path, cur.cursor.path)
-              ? cur.cursor.offset === cur.selection.end
-                ? cur.selection.start
-                : cur.selection.end
-              : cur.cursor.offset;
+          const res = stepShiftSelection(cur.latex, cur.cursor, cur.selection, 'left');
           applyInlineEquationUpdate(
-            {
-              ...cur,
-              cursor: { path: cur.cursor.path, offset: nextOffset },
-              selection:
-                nextOffset !== anchorOffset
-                  ? {
-                      path: cur.cursor.path,
-                      start: Math.min(anchorOffset, nextOffset),
-                      end: Math.max(anchorOffset, nextOffset),
-                    }
-                  : null,
-            },
+            { ...cur, cursor: res.cursor, selection: res.selection },
             false,
             false
           );
-        } else {
-          applyInlineEquationUpdate(
-            { ...cur, cursor: stepCursorLeft(cur.latex, cur.cursor), selection: null },
-            false,
-            false
-          );
+          return;
         }
+        if (cur.selection && cur.selection.start !== cur.selection.end) {
+          const collapsedOffset = Math.min(cur.selection.start, cur.selection.end);
+          applyInlineEquationUpdate(
+            { ...cur, cursor: { path: cur.selection.path, offset: collapsedOffset }, selection: null },
+            false,
+            false
+          );
+          return;
+        }
+        if (!ctrl && !e.altKey && cur.cursor.path.length === 0 && cur.cursor.offset === 0) {
+          finishInlineEquationEditing(true, cur.selectionRange.start);
+          return;
+        }
+        applyInlineEquationUpdate(
+          { ...cur, cursor: stepCursorLeft(cur.latex, cur.cursor), selection: null },
+          false,
+          false
+        );
         return;
       }
 
@@ -4264,39 +4424,39 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         e.preventDefault();
         internalHistoryRef.current.breakBurst();
         if (e.shiftKey) {
-          const ast = parseLatexToAst(cur.latex);
-          const seq = getSeqAtPath(ast, cur.cursor.path);
-          const maxLen = seq ? seq.length : 0;
-          const nextOffset = Math.min(maxLen, cur.cursor.offset + 1);
-          const anchorOffset =
-            cur.selection && mathPathsEqual(cur.selection.path, cur.cursor.path)
-              ? cur.cursor.offset === cur.selection.end
-                ? cur.selection.start
-                : cur.selection.end
-              : cur.cursor.offset;
+          const res = stepShiftSelection(cur.latex, cur.cursor, cur.selection, 'right');
           applyInlineEquationUpdate(
-            {
-              ...cur,
-              cursor: { path: cur.cursor.path, offset: nextOffset },
-              selection:
-                nextOffset !== anchorOffset
-                  ? {
-                      path: cur.cursor.path,
-                      start: Math.min(anchorOffset, nextOffset),
-                      end: Math.max(anchorOffset, nextOffset),
-                    }
-                  : null,
-            },
+            { ...cur, cursor: res.cursor, selection: res.selection },
             false,
             false
           );
-        } else {
-          applyInlineEquationUpdate(
-            { ...cur, cursor: stepCursorRight(cur.latex, cur.cursor), selection: null },
-            false,
-            false
-          );
+          return;
         }
+        if (cur.selection && cur.selection.start !== cur.selection.end) {
+          const collapsedOffset = Math.max(cur.selection.start, cur.selection.end);
+          applyInlineEquationUpdate(
+            { ...cur, cursor: { path: cur.selection.path, offset: collapsedOffset }, selection: null },
+            false,
+            false
+          );
+          return;
+        }
+        const ast = parseLatexToAst(cur.latex);
+        const isEmptySingleSlot = ast.length === 1 && ast[0].kind === 'slot';
+        if (
+          !ctrl &&
+          !e.altKey &&
+          cur.cursor.path.length === 0 &&
+          (cur.cursor.offset >= ast.length || isEmptySingleSlot)
+        ) {
+          finishInlineEquationEditing(true, cur.selectionRange.end);
+          return;
+        }
+        applyInlineEquationUpdate(
+          { ...cur, cursor: stepCursorRight(cur.latex, cur.cursor), selection: null },
+          false,
+          false
+        );
         return;
       }
 
@@ -4360,28 +4520,89 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         return;
       }
 
-      if (e.key === 'Backspace') {
+      if (e.key === 'Backspace' || e.key === 'Delete') {
         e.preventDefault();
         const hasRange = Boolean(cur.selection && cur.selection.start !== cur.selection.end);
-        pushInternalCheckpoint(hasRange ? 'discrete' : 'delete');
-        const next = hasRange && cur.selection
-          ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
-          : applyBackspaceAtCursor(cur.latex, cur.cursor);
-        applyInlineEquationUpdate(
-          { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
-          false,
-          true
-        );
-        return;
-      }
+        if (hasRange && cur.selection) {
+          inlineEqEmptyDeleteArmedRef.current = false;
+          pushInternalCheckpoint('discrete');
+          const next = deleteLatexSelection(cur.latex, cur.cursor, cur.selection);
+          applyInlineEquationUpdate(
+            { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
+            false,
+            true
+          );
+          return;
+        }
 
-      if (e.key === 'Delete') {
-        e.preventDefault();
-        const hasRange = Boolean(cur.selection && cur.selection.start !== cur.selection.end);
-        pushInternalCheckpoint(hasRange ? 'discrete' : 'delete');
-        const next = hasRange && cur.selection
-          ? deleteLatexSelection(cur.latex, cur.cursor, cur.selection)
-          : applyDeleteAtCursor(cur.latex, cur.cursor);
+        // V1.11.16: Nunca expulsar del editor al borrar contenido; solo quitar nodo vacío en 2.ª pulsación explícita
+        if (isLatexEquationEffectivelyEmpty(cur.latex)) {
+          if (!inlineEqEmptyDeleteArmedRef.current) {
+            inlineEqEmptyDeleteArmedRef.current = true;
+            try {
+              window.dispatchEvent(
+                new CustomEvent('abaco:notice', {
+                  detail: {
+                    message: 'Ecuación vacía: pulsa Borrar de nuevo para quitarla o Esc para volver al texto',
+                  },
+                })
+              );
+            } catch {
+              // noop
+            }
+            return;
+          }
+
+          inlineEqEmptyDeleteArmedRef.current = false;
+          const latestParagraphs = paragraphsRef.current;
+          pushInternalCheckpoint('delete', latestParagraphs, cur.selectionRange);
+          const { paragraphs: nextParas, caretOffset } = removeRangeFromParagraphs(
+            latestParagraphs,
+            cur.selectionRange,
+            defaultsRef.current
+          );
+          const postStyle = getTextStyleForMathBoundary(
+            nextParas,
+            caretOffset,
+            defaultsRef.current,
+            lastKnownActiveStyleRef.current
+          );
+          activeInlineMathRef.current = null;
+          setActiveInlineMath(null);
+          onActiveInlineEquationChangeRef.current?.(null);
+          internalHistoryRef.current.breakBurst();
+          pendingStyleRef.current = null;
+          lastKnownActiveStyleRef.current = postStyle;
+          paragraphsRef.current = nextParas;
+          lastSelectionRef.current = { start: caretOffset, end: caretOffset };
+          desiredSelectionRef.current = { start: caretOffset, end: caretOffset };
+          restoreFocusAfterSyncRef.current = true;
+          pendingExternalSyncRef.current = true;
+          onChangeParagraphsRef.current(nextParas, false);
+          requestAnimationFrame(() => {
+            if (activeInlineMathRef.current) return;
+            const el = editableRef.current;
+            if (!el) return;
+            el.focus({ preventScroll: true });
+            writeDomSelectionRange(
+              el,
+              paragraphsRef.current,
+              caretOffset,
+              caretOffset,
+              postStyle,
+              resolveColorRef.current
+            );
+            refreshSummary(paragraphsRef.current);
+          });
+          return;
+        }
+
+        inlineEqEmptyDeleteArmedRef.current = false;
+        pushInternalCheckpoint('delete');
+        const next =
+          e.key === 'Backspace'
+            ? applyBackspaceAtCursor(cur.latex, cur.cursor)
+            : applyDeleteAtCursor(cur.latex, cur.cursor);
         applyInlineEquationUpdate(
           { ...cur, latex: next.latex, cursor: next.cursor, selection: null },
           false,
@@ -4396,6 +4617,10 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
         onMouseDown={(e) => {
           if (e.target === wrapperRef.current) {
             e.preventDefault();
+            if (activeInlineMathRef.current) {
+              finishInlineEquationEditing(true);
+              return;
+            }
             const el = editableRef.current;
             if (el) {
               el.focus({ preventScroll: true });
@@ -4817,7 +5042,11 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           onContextMenu={handleContextMenu}
           onCompositionStart={handleCompositionStart}
           onCompositionEnd={handleCompositionEnd}
-          onPointerDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => {
+            if (e.button !== 1) {
+              e.stopPropagation();
+            }
+          }}
           onMouseUp={() => {
             const sel = captureCurrentSelection();
             const el = editableRef.current;

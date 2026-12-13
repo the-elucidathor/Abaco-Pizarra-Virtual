@@ -49,7 +49,13 @@ import {
 import { renderShapeSvgElement } from './shapeRenderer';
 import { getStrokeSvgPath } from './strokePathCache';
 import { renderSvgToPdf } from './svgToPdfVector';
-import { getTableDefaultRunStyle, normalizarTabla } from './tableUtils';
+import { getShapeCutPolygonWorld, localToWorld } from './geometryCad';
+import { isFillableShapeObject, normalizeFillConfig, resolveShapeLayerColor } from './fillUtils';
+import {
+  doesRowMatchTableFilters,
+  getTableDefaultRunStyle,
+  normalizarTabla,
+} from './tableUtils';
 import {
   adaptStrokeColorForCanvasBg,
   getEffectiveBoardColors,
@@ -901,6 +907,7 @@ function buildLineSvgMarkup(
       y2: at.y + tick * Math.sin(ang),
       stroke: strokeCol,
       strokeWidth: line.strokeWidth,
+      strokeLinecap: 'round',
     });
   };
 
@@ -980,7 +987,13 @@ function buildLineSvgMarkup(
   const markup = renderToStaticMarkup(
     React.createElement(
       'svg',
-      { xmlns: 'http://www.w3.org/2000/svg', width: w, height: h, viewBox: `0 0 ${w} ${h}` },
+      {
+        xmlns: 'http://www.w3.org/2000/svg',
+        width: w,
+        height: h,
+        viewBox: `0 0 ${w} ${h}`,
+        shapeRendering: 'geometricPrecision',
+      },
       content
     )
   );
@@ -990,7 +1003,7 @@ function buildLineSvgMarkup(
 function buildShapeSvgMarkup(
   shape: ShapeObject,
   resolveColor: (c: string) => string
-): { markup: string; w: number; h: number } {
+): { markup: string; w: number; h: number; hasVisibleStroke: boolean } {
   const w = Math.max(10, shape.width);
   const h = Math.max(10, shape.height);
   const inner = renderShapeSvgElement(shape.shapeKind, w, h, {
@@ -1004,12 +1017,17 @@ function buildShapeSvgMarkup(
     arcEndAngle: shape.arcEndAngle,
     customPoints: shape.customPoints,
     customVertices: shape.customVertices,
+    customHoles: shape.customHoles,
     flipX: shape.flipX,
     flipY: shape.flipY,
     startCap: shape.startCap,
     endCap: shape.endCap,
   });
 
+  const hasVisibleStroke =
+    shape.strokeColor !== 'transparent' &&
+    shape.strokeColor !== 'none' &&
+    shape.strokeWidth > 0;
   const content =
     shape.rotation && Math.abs(shape.rotation) > 0.1
       ? React.createElement('g', { transform: `rotate(${shape.rotation} ${w / 2} ${h / 2})` }, inner)
@@ -1018,11 +1036,348 @@ function buildShapeSvgMarkup(
   const markup = renderToStaticMarkup(
     React.createElement(
       'svg',
-      { xmlns: 'http://www.w3.org/2000/svg', width: w, height: h, viewBox: `0 0 ${w} ${h}` },
+      {
+        xmlns: 'http://www.w3.org/2000/svg',
+        width: w,
+        height: h,
+        viewBox: `0 0 ${w} ${h}`,
+        shapeRendering: 'geometricPrecision',
+      },
       content
     )
   );
-  return { markup, w, h };
+  return { markup, w, h, hasVisibleStroke };
+}
+
+function getRoundedRectFillRingsWorld(obj: ShapeObject): Point2D[] {
+  const w = Math.max(10, obj.width);
+  const h = Math.max(10, obj.height);
+  const hasVisibleStroke =
+    obj.strokeColor !== 'transparent' &&
+    obj.strokeColor !== 'none' &&
+    obj.strokeWidth > 0;
+  const sw = hasVisibleStroke ? obj.strokeWidth : 0;
+  const pad = sw / 2 + 2;
+  const iw = Math.max(6, w - pad * 2);
+  const ih = Math.max(6, h - pad * 2);
+  const rxRaw =
+    obj.shapeKind === 'rounded-rect'
+      ? Math.min(iw, ih) * 0.22
+      : Math.max(0, obj.cornerRadius || 0);
+  const r = Math.min(rxRaw, iw / 2, ih / 2);
+  if (r <= 0.5) {
+    return [
+      localToWorld({ x: pad, y: pad }, obj),
+      localToWorld({ x: pad + iw, y: pad }, obj),
+      localToWorld({ x: pad + iw, y: pad + ih }, obj),
+      localToWorld({ x: pad, y: pad + ih }, obj),
+    ];
+  }
+  const localPts: Point2D[] = [];
+  const steps = 6;
+  const corners = [
+    { cx: pad + iw - r, cy: pad + r, start: -Math.PI / 2, end: 0 },
+    { cx: pad + iw - r, cy: pad + ih - r, start: 0, end: Math.PI / 2 },
+    { cx: pad + r, cy: pad + ih - r, start: Math.PI / 2, end: Math.PI },
+    { cx: pad + r, cy: pad + r, start: Math.PI, end: (Math.PI * 3) / 2 },
+  ];
+  for (const c of corners) {
+    for (let i = 0; i <= steps; i += 1) {
+      const ang = c.start + ((c.end - c.start) * i) / steps;
+      localPts.push({ x: c.cx + r * Math.cos(ang), y: c.cy + r * Math.sin(ang) });
+    }
+  }
+  return localPts.map((p) => localToWorld(p, obj));
+}
+
+function getShapeWorldFillRings(obj: ShapeObject): Point2D[][] {
+  let outer: Point2D[] = [];
+  if (
+    obj.shapeKind === 'rounded-rect' ||
+    ((obj.shapeKind === 'rectangle' || obj.shapeKind === 'square') &&
+      (obj.cornerRadius || 0) > 0.5)
+  ) {
+    outer = getRoundedRectFillRingsWorld(obj);
+  } else {
+    const poly = getShapeCutPolygonWorld(obj);
+    if (poly && poly.pts.length >= 3) {
+      outer = poly.pts;
+    }
+  }
+  if (outer.length < 3) return [];
+  const rings: Point2D[][] = [outer];
+  if (obj.customHoles && obj.customHoles.length > 0) {
+    const w = Math.max(10, obj.width);
+    const h = Math.max(10, obj.height);
+    for (const hole of obj.customHoles) {
+      if (hole.length < 3) continue;
+      rings.push(
+        hole.map((pt) =>
+          localToWorld(
+            {
+              x: obj.flipX ? w - pt.x : pt.x,
+              y: obj.flipY ? h - pt.y : pt.y,
+            },
+            obj
+          )
+        )
+      );
+    }
+  }
+  return rings;
+}
+
+function renderAdvancedShapeToPdf(
+  doc: jsPDF,
+  obj: ShapeObject,
+  vp: PdfViewportSpec,
+  sheetBgRgb: Rgb,
+  resolveColor: (c: string) => string,
+  board: Board,
+  GStateCtor: (new (p: Record<string, unknown>) => unknown) | undefined,
+  objOpacity: number
+): void {
+  const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
+  const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
+
+  const cfg = obj.fillConfig ? normalizeFillConfig(obj.fillConfig) : null;
+  const rings = getShapeWorldFillRings(obj);
+
+  if (cfg && cfg.mode !== 'none' && rings.length > 0 && isFillableShapeObject(obj)) {
+    const layerColorRaw = resolveShapeLayerColor(
+      obj.layerId,
+      board.layers,
+      obj.strokeColor !== 'transparent' && obj.strokeColor !== 'none'
+        ? obj.strokeColor
+        : cfg.color
+    );
+    const primaryRaw = cfg.useLayerColor ? resolveColor(layerColorRaw) : cfg.color;
+    const primaryParsed = parseColorRgb(primaryRaw, sheetBgRgb);
+    const combinedOpacity = Math.max(0.05, Math.min(1, cfg.opacity * objOpacity));
+
+    const emitRings = (ringList: Point2D[][]) => {
+      for (const ring of ringList) {
+        if (ring.length < 3) continue;
+        doc.moveTo(toX(ring[0].x), toY(ring[0].y));
+        for (let i = 1; i < ring.length; i += 1) {
+          doc.lineTo(toX(ring[i].x), toY(ring[i].y));
+        }
+        doc.close();
+      }
+    };
+
+    const outer = rings[0];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const p of outer) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+
+    if (primaryParsed.visible) {
+      doc.saveGraphicsState();
+      try {
+        if (GStateCtor) {
+          doc.setGState(
+            new GStateCtor({
+              opacity: combinedOpacity,
+              'stroke-opacity': combinedOpacity,
+            }) as never
+          );
+        }
+
+        if (cfg.mode === 'solid') {
+          doc.setFillColor(...primaryParsed.rgb);
+          emitRings(rings);
+          doc.fillEvenOdd();
+        } else if (cfg.mode === 'gradient') {
+          emitRings(rings);
+          doc.clipEvenOdd();
+          doc.discardPath();
+
+          const secRgb = cfg.secondaryTransparent
+            ? primaryParsed.rgb
+            : parseColorRgb(cfg.secondaryColor, sheetBgRgb).rgb;
+
+          if (cfg.gradientKind === 'radial') {
+            const cx = (minX + maxX) / 2;
+            const cy = (minY + maxY) / 2;
+            const rxMax = Math.max(2, (maxX - minX) * 0.55);
+            const ryMax = Math.max(2, (maxY - minY) * 0.55);
+            const steps = 28;
+            const segs = 32;
+            for (let k = steps; k >= 1; k -= 1) {
+              const tOuter = k / steps;
+              const tInner = (k - 1) / steps;
+              const tMid = (tOuter + tInner) * 0.5;
+              const r = Math.round(primaryParsed.rgb[0] * (1 - tMid) + secRgb[0] * tMid);
+              const g = Math.round(primaryParsed.rgb[1] * (1 - tMid) + secRgb[1] * tMid);
+              const b = Math.round(primaryParsed.rgb[2] * (1 - tMid) + secRgb[2] * tMid);
+              if (cfg.secondaryTransparent && GStateCtor) {
+                const alphaStep = Math.max(0.01, combinedOpacity * (1 - tMid));
+                doc.setGState(new GStateCtor({ opacity: alphaStep }) as never);
+              }
+              doc.setFillColor(r, g, b);
+              const outerRing: Point2D[] = [];
+              for (let s = 0; s < segs; s += 1) {
+                const ang = (s * 2 * Math.PI) / segs;
+                outerRing.push({
+                  x: cx + rxMax * tOuter * Math.cos(ang),
+                  y: cy + ryMax * tOuter * Math.sin(ang),
+                });
+              }
+              if (k === 1) {
+                emitRings([outerRing]);
+              } else {
+                const innerRing: Point2D[] = [];
+                for (let s = 0; s < segs; s += 1) {
+                  const ang = (s * 2 * Math.PI) / segs;
+                  innerRing.push({
+                    x: cx + rxMax * tInner * Math.cos(ang),
+                    y: cy + ryMax * tInner * Math.sin(ang),
+                  });
+                }
+                emitRings([outerRing, innerRing]);
+              }
+              doc.fillEvenOdd();
+            }
+          } else {
+            const rad = (cfg.gradientAngle * Math.PI) / 180;
+            const ux = Math.cos(rad);
+            const uy = Math.sin(rad);
+            const nx = -uy;
+            const ny = ux;
+            let minU = Infinity;
+            let maxU = -Infinity;
+            let minN = Infinity;
+            let maxN = -Infinity;
+            for (const p of outer) {
+              const pu = p.x * ux + p.y * uy;
+              const pn = p.x * nx + p.y * ny;
+              if (pu < minU) minU = pu;
+              if (pu > maxU) maxU = pu;
+              if (pn < minN) minN = pn;
+              if (pn > maxN) maxN = pn;
+            }
+            const spanU = Math.max(1, maxU - minU);
+            const padN = 4;
+            const n0 = minN - padN;
+            const n1 = maxN + padN;
+            const steps = 48;
+            for (let k = 0; k < steps; k += 1) {
+              const tMid = (k + 0.5) / steps;
+              const u0 = minU + (spanU * k) / steps - 0.15;
+              const u1 = minU + (spanU * (k + 1)) / steps + 0.15;
+              const r = Math.round(primaryParsed.rgb[0] * (1 - tMid) + secRgb[0] * tMid);
+              const g = Math.round(primaryParsed.rgb[1] * (1 - tMid) + secRgb[1] * tMid);
+              const b = Math.round(primaryParsed.rgb[2] * (1 - tMid) + secRgb[2] * tMid);
+              if (cfg.secondaryTransparent && GStateCtor) {
+                const alphaStep = Math.max(0.01, combinedOpacity * (1 - tMid));
+                doc.setGState(new GStateCtor({ opacity: alphaStep }) as never);
+              }
+              doc.setFillColor(r, g, b);
+              const quad: [number, number][] = [
+                [u0 * ux + n0 * nx, u0 * uy + n0 * ny],
+                [u1 * ux + n0 * nx, u1 * uy + n0 * ny],
+                [u1 * ux + n1 * nx, u1 * uy + n1 * ny],
+                [u0 * ux + n1 * nx, u0 * uy + n1 * ny],
+              ];
+              drawPolygonWorld(doc, quad, toX, toY, 'F');
+            }
+          }
+        } else if (cfg.mode === 'hatch') {
+          emitRings(rings);
+          doc.clipEvenOdd();
+          doc.discardPath();
+
+          const step = Math.max(4, Math.min(64, cfg.hatchSpacing));
+          const sw = Math.max(0.5, Math.min(8, cfg.hatchStrokeWidth));
+          const angle =
+            cfg.hatchPattern === 'horizontal'
+              ? 0
+              : cfg.hatchPattern === 'vertical'
+              ? 90
+              : cfg.hatchAngle;
+
+          if (cfg.hatchPattern === 'dots') {
+            doc.setFillColor(...primaryParsed.rgb);
+            const rMm = Math.max(0.75, Math.min(step * 0.35, sw * 0.85)) * vp.scalePxToMm;
+            const startX = Math.floor(minX / step) * step + step / 2;
+            const startY = Math.floor(minY / step) * step + step / 2;
+            for (let px = startX; px <= maxX + step; px += step) {
+              for (let py = startY; py <= maxY + step; py += step) {
+                doc.circle(toX(px), toY(py), rMm, 'F');
+              }
+            }
+          } else {
+            doc.setDrawColor(...primaryParsed.rgb);
+            doc.setLineWidth(Math.max(0.08, sw * vp.scalePxToMm));
+            const drawFamily = (deg: number) => {
+              const rad = (-deg * Math.PI) / 180;
+              const ux = Math.cos(rad);
+              const uy = Math.sin(rad);
+              const nx = -uy;
+              const ny = ux;
+              let minN = Infinity;
+              let maxN = -Infinity;
+              let minU = Infinity;
+              let maxU = -Infinity;
+              for (const p of outer) {
+                const pn = p.x * nx + p.y * ny;
+                const pu = p.x * ux + p.y * uy;
+                if (pn < minN) minN = pn;
+                if (pn > maxN) maxN = pn;
+                if (pu < minU) minU = pu;
+                if (pu > maxU) maxU = pu;
+              }
+              const u0 = minU - step;
+              const u1 = maxU + step;
+              const startN = Math.floor(minN / step) * step;
+              for (let nVal = startN; nVal <= maxN + step; nVal += step) {
+                const p1x = nVal * nx + u0 * ux;
+                const p1y = nVal * ny + u0 * uy;
+                const p2x = nVal * nx + u1 * ux;
+                const p2y = nVal * ny + u1 * uy;
+                doc.line(toX(p1x), toY(p1y), toX(p2x), toY(p2y));
+              }
+            };
+            drawFamily(angle);
+            if (cfg.hatchPattern === 'crosshatch') {
+              drawFamily(angle + 90);
+            }
+          }
+        }
+      } finally {
+        doc.restoreGraphicsState();
+      }
+    }
+  }
+
+  // Draw border stroke cleanly on top if visible
+  const hasVisibleStroke =
+    obj.strokeColor !== 'transparent' &&
+    obj.strokeColor !== 'none' &&
+    obj.strokeWidth > 0;
+  if (hasVisibleStroke) {
+    const strokeOnly: ShapeObject = {
+      ...obj,
+      fillColor: 'transparent',
+      fillConfig: undefined,
+    };
+    const svg = buildShapeSvgMarkup(strokeOnly, resolveColor);
+    renderSvgToPdf(
+      doc,
+      svg.markup,
+      toX(obj.x),
+      toY(obj.y),
+      svg.w * vp.scalePxToMm,
+      svg.h * vp.scalePxToMm
+    );
+  }
 }
 
 function buildStrokeSvgMarkup(
@@ -1082,6 +1437,12 @@ function buildDimensionSvgMarkup(
     fontFamily: dim.fontFamily,
     originX: dim.x,
     originY: dim.y,
+    extStrokeColor: dim.extStrokeColor ? resolveColor(dim.extStrokeColor) : undefined,
+    extStrokeWidth: dim.extStrokeWidth,
+    extStrokeStyle: dim.extStrokeStyle,
+    dimStrokeColor: dim.dimStrokeColor ? resolveColor(dim.dimStrokeColor) : undefined,
+    dimStrokeWidth: dim.dimStrokeWidth,
+    dimStrokeStyle: dim.dimStrokeStyle,
   });
   const content =
     dim.rotation && Math.abs(dim.rotation) > 0.1
@@ -1890,24 +2251,37 @@ function renderTableSearchableTextLayer(
   const padX = 8;
   const padY = 6;
 
+  const hiddenColSet = new Set(table.hiddenCols || []);
+  const hiddenRowSet = new Set(table.hiddenRows || []);
+
   const colOffsets: number[] = [];
   let accX = 0;
   for (let c = 0; c < table.cols; c += 1) {
     colOffsets.push(accX);
-    accX += table.colWidths[c] ?? 0;
+    if (!hiddenColSet.has(c)) {
+      accX += table.colWidths[c] ?? 0;
+    }
   }
 
   let accY = 0;
   for (let r = 0; r < table.rows; r += 1) {
+    if (hiddenRowSet.has(r) || !doesRowMatchTableFilters(table, r)) {
+      continue;
+    }
     const rowH = table.rowHeights[r] ?? 0;
     const isHeaderRow = Boolean(table.hasHeaderRow && r === 0);
     const cellDefaults = getTableDefaultRunStyle(table, isHeaderRow);
     const rowCells = table.cells[r] || [];
 
     for (let c = 0; c < table.cols; c += 1) {
+      if (hiddenColSet.has(c)) continue;
       const cell = rowCells[c];
-      if (!cell) continue;
-      const colW = table.colWidths[c] ?? 0;
+      if (!cell || cell.mergedInto) continue;
+      const spanC = Math.max(1, cell.colSpan ?? 1);
+      let colW = 0;
+      for (let dc = 0; dc < spanC && c + dc < table.cols; dc++) {
+        if (!hiddenColSet.has(c + dc)) colW += table.colWidths[c + dc] ?? 0;
+      }
       const cellX = table.x + colOffsets[c];
       const cellY = table.y + accY;
       const maxWidthMm = Math.max(4, (colW - padX * 2) * vp.scalePxToMm);
@@ -2187,15 +2561,34 @@ export async function renderBoardPageToVectorPdf(
           );
         }
       } else if (obj.type === 'shape') {
-        const svg = buildShapeSvgMarkup(obj, resolveColor);
-        renderSvgToPdf(
-          doc,
-          svg.markup,
-          toX(obj.x),
-          toY(obj.y),
-          svg.w * vp.scalePxToMm,
-          svg.h * vp.scalePxToMm
+        const hasAdvancedFill = Boolean(
+          (obj.fillConfig && obj.fillConfig.mode !== 'none') ||
+            (obj.customHoles && obj.customHoles.length > 0)
         );
+        if (hasAdvancedFill) {
+          renderAdvancedShapeToPdf(
+            doc,
+            obj,
+            vp,
+            sheetBgRgb,
+            resolveColor,
+            board,
+            GStateCtor,
+            opacity
+          );
+        } else {
+          const svg = buildShapeSvgMarkup(obj, resolveColor);
+          if (svg.hasVisibleStroke || (obj.fillColor && obj.fillColor !== 'transparent' && obj.fillColor !== 'none')) {
+            renderSvgToPdf(
+              doc,
+              svg.markup,
+              toX(obj.x),
+              toY(obj.y),
+              svg.w * vp.scalePxToMm,
+              svg.h * vp.scalePxToMm
+            );
+          }
+        }
       } else if (obj.type === 'line') {
         const svg = buildLineSvgMarkup(obj, resolveColor);
         renderSvgToPdf(

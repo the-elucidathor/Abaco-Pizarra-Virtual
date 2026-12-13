@@ -67,6 +67,7 @@ export interface SelectionContextCapabilities {
   canCreatePolyline: boolean;
   canMatchPoints: boolean;
   canAlignEndpoints: boolean;
+  canFillClosedSelection: boolean;
 }
 
 export function getSelectionContextCapabilities(
@@ -83,7 +84,9 @@ export function getSelectionContextCapabilities(
   const distinctGroupUnits = new Set(selectedObjects.map((o) => o.groupId || o.id));
   const canGroup = count >= 2 && distinctGroupUnits.size >= 2;
   const canUngroup = hasGroup;
-  const canSaveBlock = count >= 2 || hasGroup;
+  const isSinglePolyline =
+    isSingle && selectedObjects[0]?.type === 'shape' && selectedObjects[0].shapeKind === 'polyline';
+  const canSaveBlock = count >= 2 || hasGroup || isSinglePolyline;
 
   const canRotate = unlocked.some((o) => o.type !== 'dimension');
   const canMirror = unlocked.length > 0;
@@ -106,6 +109,15 @@ export function getSelectionContextCapabilities(
   const canCreatePolyline = unlockedOpenSegs.length >= 2;
   const canMatchPoints = unlockedGeom.length >= 2;
   const canAlignEndpoints = unlockedGeom.length >= 2;
+
+  const boundaryGeomCount = unlockedGeom.filter(
+    (o) => o.type === 'line' || (o.type === 'shape' && !o.isFillObject)
+  ).length;
+  const canFillClosedSelection =
+    boundaryGeomCount >= 2 ||
+    (boundaryGeomCount === 1 &&
+      (hasGroup ||
+        (unlockedGeom[0]?.type === 'shape' && unlockedGeom[0].shapeKind === 'polyline')));
 
   return {
     count,
@@ -131,5 +143,6 @@ export function getSelectionContextCapabilities(
     canCreatePolyline,
     canMatchPoints,
     canAlignEndpoints,
+    canFillClosedSelection,
   };
 }

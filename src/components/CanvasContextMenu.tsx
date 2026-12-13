@@ -29,6 +29,7 @@ import {
   Lock,
   Menu,
   Minus,
+  PaintBucket,
   Palette,
   PenTool,
   PlusSquare,
@@ -84,6 +85,7 @@ export interface CanvasContextActions {
   onDistribute: (dir: 'horizontal' | 'vertical') => void;
   onJoinSegments: () => void;
   onCreatePolylineFromSelection: () => void;
+  onFillClosedSelection?: () => void;
   onAlignEndpoints: (mode: EndpointAlignMode) => void;
   onStartCadCommand: (cmd: CadCommandId) => void;
   onSelectShapeAndDraw: (shapeKind: ShapeKind) => void;
@@ -1213,7 +1215,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
             )}
 
             {/* Compatible Geometric Elements (Example C) */}
-            {caps.isCompatibleGeometryPair && (
+            {(caps.isCompatibleGeometryPair || caps.canFillClosedSelection) && (
               <>
                 <div className="my-1 border-t theme-border" />
                 <div className="px-3 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
@@ -1322,6 +1324,21 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
                       </div>
                     )}
                   </div>
+                )}
+
+                {caps.canFillClosedSelection && actions.onFillClosedSelection && (
+                  <button
+                    type="button"
+                    onMouseEnter={() => setActiveSubmenu(null)}
+                    onClick={() => runAction(actions.onFillClosedSelection!)}
+                    title="Detectar contorno cerrado en la selección y crear relleno o achurado"
+                    className={itemBtnCls}
+                  >
+                    <span className="flex items-center gap-2">
+                      <PaintBucket className="w-3.5 h-3.5 opacity-75" />
+                      <span>Rellenar contorno cerrado</span>
+                    </span>
+                  </button>
                 )}
               </>
             )}

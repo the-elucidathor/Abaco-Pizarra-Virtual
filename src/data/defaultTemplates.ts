@@ -38,10 +38,12 @@ export const DEFAULT_TOOL_OPTIONS: ToolOptions = {
   penHighlighter: false,
   eraserRadius: 18,
   shapeKind: 'rectangle',
-  lineKind: 'arrow',
-  // V1.11.9-11: Puntas por defecto coherentes con la herramienta Flecha
+  lineKind: 'line',
+  // V1.11.16: Línea simple por defecto al abrir o recargar la aplicación (persistencia solo en sesión)
   lineStartCap: 'none',
-  lineEndCap: 'arrow',
+  lineEndCap: 'none',
+  polylineStartCap: 'none',
+  polylineEndCap: 'none',
   shapeStrokeColor: '#1e293b',
   shapeFillColor: 'transparent',
   shapeStrokeWidth: 2,
@@ -51,6 +53,21 @@ export const DEFAULT_TOOL_OPTIONS: ToolOptions = {
   textColor: '#0f172a',
   // V1.11.8-4: Nuevos cuadros de texto por defecto con tamaño 12
   textFontSize: 12,
+  cutExtendBoundaries: true,
+  fillOptions: {
+    mode: 'hatch',
+    color: '#2563eb',
+    secondaryColor: '#93c5fd',
+    secondaryTransparent: false,
+    useLayerColor: false,
+    opacity: 0.3,
+    gradientKind: 'linear',
+    gradientAngle: 45,
+    hatchPattern: 'lines',
+    hatchAngle: 45,
+    hatchSpacing: 10,
+    hatchStrokeWidth: 1.5,
+  },
 };
 
 export function createEmptyBoard(

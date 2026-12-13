@@ -45,6 +45,7 @@ const RG_LABELS: { key: CadSnapKind; label: string; symbol: string }[] = [
   { key: 'quadrant', label: 'Cuadrante', symbol: '◇' },
   { key: 'intersection', label: 'Intersección', symbol: '✕' },
   { key: 'perpendicular', label: 'Perpendicular', symbol: '∟' },
+  { key: 'nearest', label: 'Cercano', symbol: '⋈' },
   { key: 'parallel', label: 'Paralelo', symbol: '//' },
 ];
 

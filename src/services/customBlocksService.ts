@@ -45,6 +45,9 @@ export function canSaveSelectionAsBlock(selectedObjects: CanvasObject[]): boolea
   const valid = selectedObjects.filter(isClonableForBlock);
   if (valid.length >= 2) return true;
   if (valid.length === 1 && Boolean(valid[0].groupId)) return true;
+  if (valid.length === 1 && valid[0].type === 'shape' && valid[0].shapeKind === 'polyline') {
+    return true;
+  }
   return false;
 }
 

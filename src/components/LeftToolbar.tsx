@@ -13,6 +13,7 @@ import {
   LineChart,
   Minus,
   MousePointer2,
+  PaintBucket,
   PenTool,
   Plus,
   PlusSquare,
@@ -380,9 +381,11 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
           className={toolBtnCls(activeTool === 'line')}
           title="Líneas y conectores (L)"
         >
-          {activeLineKind === 'line' ||
-          activeLineKind === 'segment' ||
-          activeLineKind === 'dashed-line' ? (
+          {(activeLineKind === 'line' ||
+            activeLineKind === 'segment' ||
+            activeLineKind === 'dashed-line') &&
+          (activeLineStartCap ?? 'none') === 'none' &&
+          (activeLineEndCap ?? 'none') === 'none' ? (
             <Minus className="w-4.5 h-4.5 -rotate-45" />
           ) : (
             <ArrowUpRight className="w-4.5 h-4.5" />
@@ -494,6 +497,18 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = React.memo(({
         title="Cortar / Recortar figuras y líneas (C)"
       >
         <Scissors className="w-4.5 h-4.5" />
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setOpenFlyout(null);
+          onSelectTool('fill');
+        }}
+        className={toolBtnCls(activeTool === 'fill')}
+        title="Relleno y sombreado técnico / Hatch (F)"
+      >
+        <PaintBucket className="w-4.5 h-4.5" />
       </button>
 
       <div className="w-8 border-t theme-border my-0.5" />

@@ -1790,3 +1790,149 @@ export function computeAutoTrimAtPoint(
 
   return null;
 }
+
+export interface ArcWorldGeometry {
+  center: Point2D;
+  startPoint: Point2D;
+  endPoint: Point2D;
+  midPoint: Point2D;
+  midLocal: Point2D;
+  radius: number;
+  startAngle: number;
+  endAngle: number;
+  sweepDeg: number;
+  chordLength: number;
+  sagittaSign: 1 | -1;
+}
+
+function arcWorldDirToSvgDeg(dx: number, dy: number): number {
+  const deg = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
+  return ((deg % 360) + 360) % 360;
+}
+
+export function getArcGeometryWorld(obj: ShapeObject): ArcWorldGeometry {
+  const w = Math.max(10, obj.width);
+  const h = Math.max(10, obj.height);
+  const cx = w / 2;
+  const cy = h / 2;
+  const rx = Math.max(4, w / 2 - 4);
+  const ry = Math.max(4, h / 2 - 4);
+  const startAngle = obj.arcStartAngle ?? 0;
+  const endAngle = obj.arcEndAngle ?? 220;
+  const diff = (((endAngle - startAngle) % 360) + 360) % 360;
+  const isFullLoop = Math.abs(endAngle - startAngle) >= 359.8 && diff < 0.2;
+  const sweepDeg = isFullLoop ? 360 : diff > 1e-4 ? diff : 360;
+  const midAngle = startAngle + sweepDeg / 2;
+
+  const ptAtDegLocal = (deg: number): Point2D => {
+    const rad = ((deg - 90) * Math.PI) / 180;
+    let lx = cx + rx * Math.cos(rad);
+    let ly = cy + ry * Math.sin(rad);
+    if (obj.flipX) lx = w - lx;
+    if (obj.flipY) ly = h - ly;
+    return { x: lx, y: ly };
+  };
+
+  const midLocal = ptAtDegLocal(midAngle);
+  const center = localToWorld({ x: cx, y: cy }, obj);
+  const startPoint = localToWorld(ptAtDegLocal(startAngle), obj);
+  const endPoint = localToWorld(ptAtDegLocal(endAngle), obj);
+  const midPoint = localToWorld(midLocal, obj);
+
+  const dx = endPoint.x - startPoint.x;
+  const dy = endPoint.y - startPoint.y;
+  const chordLength = Math.hypot(dx, dy);
+  const nx = chordLength > 1e-6 ? -dy / chordLength : 0;
+  const ny = chordLength > 1e-6 ? dx / chordLength : 1;
+  const chordMidX = (startPoint.x + endPoint.x) / 2;
+  const chordMidY = (startPoint.y + endPoint.y) / 2;
+  const dot = (midPoint.x - chordMidX) * nx + (midPoint.y - chordMidY) * ny;
+
+  return {
+    center,
+    startPoint,
+    endPoint,
+    midPoint,
+    midLocal,
+    radius: (rx + ry) / 2,
+    startAngle,
+    endAngle,
+    sweepDeg,
+    chordLength,
+    sagittaSign: dot >= 0 ? 1 : -1,
+  };
+}
+
+export function solveArcCurvatureFromEndpoints(
+  pStart: Point2D,
+  pEnd: Point2D,
+  cursorWorld: Point2D,
+  templateObj: ShapeObject,
+  fallbackSign: 1 | -1 = 1
+): { shape: ShapeObject; radius: number; sagittaSign: 1 | -1 } {
+  const dx = pEnd.x - pStart.x;
+  const dy = pEnd.y - pStart.y;
+  const chord = Math.hypot(dx, dy);
+  if (!Number.isFinite(chord) || chord < 2) {
+    const geom = getArcGeometryWorld(templateObj);
+    return { shape: templateObj, radius: geom.radius, sagittaSign: fallbackSign };
+  }
+
+  const halfChord = chord / 2;
+  const chordMidX = (pStart.x + pEnd.x) / 2;
+  const chordMidY = (pStart.y + pEnd.y) / 2;
+  const tx = dx / chord;
+  const ty = dy / chord;
+  const nx = -ty;
+  const ny = tx;
+
+  const rawSignedH = (cursorWorld.x - chordMidX) * nx + (cursorWorld.y - chordMidY) * ny;
+  const maxRadius = Math.max(8000, chord * 40);
+  const minH = Math.max(1.5, (halfChord * halfChord) / (2 * maxRadius));
+  const maxH = Math.min(halfChord * 8, maxRadius);
+  const sign: 1 | -1 = Math.abs(rawSignedH) < 0.5 ? fallbackSign : rawSignedH >= 0 ? 1 : -1;
+  const absH = Math.max(minH, Math.min(maxH, Math.abs(rawSignedH)));
+  const s = sign * absH;
+
+  const radius = (s * s + halfChord * halfChord) / (2 * absH);
+  const centerOffsetAlongN = (s * s - halfChord * halfChord) / (2 * s);
+  const center = {
+    x: chordMidX + nx * centerOffsetAlongN,
+    y: chordMidY + ny * centerOffsetAlongN,
+  };
+  const midPt = {
+    x: chordMidX + nx * s,
+    y: chordMidY + ny * s,
+  };
+
+  const degStart = arcWorldDirToSvgDeg(pStart.x - center.x, pStart.y - center.y);
+  const degMid = arcWorldDirToSvgDeg(midPt.x - center.x, midPt.y - center.y);
+  const degEnd = arcWorldDirToSvgDeg(pEnd.x - center.x, pEnd.y - center.y);
+
+  const cwMid = (((degMid - degStart) % 360) + 360) % 360;
+  const cwEnd = (((degEnd - degStart) % 360) + 360) % 360;
+  const useStartToEnd = cwMid <= cwEnd;
+
+  const arcStartAngle = useStartToEnd ? degStart : degEnd;
+  const arcEndAngle = useStartToEnd ? degEnd : degStart;
+  const size = Math.max(12, radius * 2 + 8);
+
+  return {
+    shape: {
+      ...templateObj,
+      shapeKind: 'arc',
+      x: center.x - size / 2,
+      y: center.y - size / 2,
+      width: size,
+      height: size,
+      rotation: 0,
+      flipX: undefined,
+      flipY: undefined,
+      arcStartAngle: Number(arcStartAngle.toFixed(5)),
+      arcEndAngle: Number(arcEndAngle.toFixed(5)),
+    },
+    radius,
+    sagittaSign: sign,
+  };
+}
+

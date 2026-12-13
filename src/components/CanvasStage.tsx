@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { Copy, FlipHorizontal2, FlipVertical2, Plus, Trash2 } from 'lucide-react';
+import { Copy, FlipHorizontal2, FlipVertical2, PaintBucket, Plus, Trash2 } from 'lucide-react';
 import type {
   Board,
   CanvasBackgroundColorMode,
@@ -40,17 +40,32 @@ import {
   getInitialEditCursor,
 } from '../utils/latexEditorEngine';
 import {
-  type AutoTrimPreview,
   type Solid3DHandleMeta,
   buildLineObjectFromWorldEndpoints,
   buildPolylineShapeFromWorldPoints,
   buildShapeObjectFromWorldPolygon,
-  computeAutoTrimAtPoint,
-  computeBladeCut,
+  getArcGeometryWorld,
   getShapeEditableGeometry,
   localToWorld,
+  solveArcCurvatureFromEndpoints,
   worldToLocal,
 } from '../utils/geometryCad';
+import {
+  type CadCutExtendPreview,
+  buildWorldArcSvgPath,
+  computeCadExtendAtPoint,
+  computeCadTrimAtPoint,
+} from '../utils/cad/cadCutExtend';
+import {
+  buildPolygonWithHolesSvgPath,
+  DEFAULT_FILL_CONFIG,
+  normalizeFillConfig,
+} from '../utils/fillUtils';
+import {
+  type DetectedPlanarFace,
+  buildFillShapeFromFace,
+  detectClosedRegionAtPoint,
+} from '../utils/cad/cadRegionFill';
 import {
   type ActiveInlineEquationSession,
   type InlineEquationRequest,
@@ -116,7 +131,11 @@ import {
   clearTrackingSessionState,
   createTrackingSessionState,
 } from '../utils/cad/cadTracking';
-import { hasOtherObjectEndpointNearPoint, queryObjectsInWorldBox } from '../utils/cad/cadSpatialIndex';
+import {
+  type SelfSnapGeometry,
+  hasOtherObjectEndpointNearPoint,
+  queryObjectsInWorldBox,
+} from '../utils/cad/cadSpatialIndex';
 import { cadDistToWorldDist } from '../utils/cad/cadCoords';
 import {
   applyDimensionManualOffsetDrag,
@@ -234,6 +253,8 @@ function getTightAwareObjectsWorldBoundingBox(objects: CanvasObject[]): WorldBox
 // Comprueba si un elemento editable (cuadro de texto, nota o celda) tiene contenido realmente desplazable
 function isEditableWithScrollableContent(el: Element): boolean {
   try {
+    // Las celdas de tabla no deben secuestrar la rueda del lienzo al salir parcial o totalmente del viewport
+    if (el.closest('[data-table-cell]')) return false;
     const editableHost = el.closest('[contenteditable="true"], textarea');
     if (!editableHost) return false;
     let cur: Element | null = el;
@@ -339,6 +360,15 @@ interface CanvasStageProps {
   onEraserSweep: (prevWorld: Point2D, currWorld: Point2D, radiusWorld: number) => void;
   onEndEraserPass: () => void;
   onApplyCutChanges: (deleteIds: string[], addObjects: CanvasObject[]) => void;
+  onStartCutPass?: () => void;
+  onCutSweepStep?: (
+    prevWorld: Point2D,
+    currWorld: Point2D,
+    hitTolerance: number,
+    extendBoundaries: boolean
+  ) => void;
+  onEndCutPass?: () => void;
+  onUpdateToolOptions?: (patch: Partial<ToolOptions>) => void;
   onCursorMove: (worldPos: Point2D) => void;
   onCanvasPointerActivity?: (overCanvas: boolean) => void;
   onDoubleClickGraph: (obj: GraphObject) => void;
@@ -394,7 +424,15 @@ interface CanvasStageProps {
   onContextMenuWorldPos?: (worldPos: Point2D | null) => void;
   canPaste?: boolean;
   clearTableCellSelectionVersion?: number;
+  externalTableSelectedCells?: { tableId: string; cells: TableCellCoord[]; version: number } | null;
+  tableFormatPainterActive?: boolean;
+  canPasteTableCells?: boolean;
   onTableSelectedCellsChange?: (tableId: string, cells: TableCellCoord[]) => void;
+  onTableCutCells?: (tableId: string, cells: TableCellCoord[]) => void;
+  onTableCopyCells?: (tableId: string, cells: TableCellCoord[]) => void;
+  onTablePasteCells?: (tableId: string, target: TableCellCoord) => void;
+  onToggleTableFormatPainter?: () => void;
+  onTableApplyFormatPainter?: (tableId: string, cells: TableCellCoord[]) => void;
   // V1.11.10-12: Convierte la hoja activa de un documento XLSX en una tabla editable
   onConvertDocumentToTable?: (docId: string) => void;
 }
@@ -417,6 +455,7 @@ interface InteractionState {
     | 'draw-line'
     | 'draw-text'
     | 'drag-vertex'
+    | 'drag-arc-sagitta'
     | 'drag-line-point'
     | 'drag-dimension-offset'
     | 'drag-dimension-text'
@@ -467,6 +506,7 @@ interface InteractionState {
   initialWorldVertices?: Point2D[];
   vertexMode?: 'polygon' | 'polyline' | 'curve' | 'ellipse-cardinal' | 'solid-3d';
   solidHandle?: Solid3DHandleMeta;
+  arcEndpoints?: { start: Point2D; end: Point2D; fallbackSign: 1 | -1 };
   linePointRole?: 'start' | 'end' | 'control';
   initialLinePoints?: { start: Point2D; end: Point2D; control?: Point2D };
   initialDimension?: DimensionObject;
@@ -539,6 +579,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onEraserSweep,
   onEndEraserPass,
   onApplyCutChanges,
+  onStartCutPass,
+  onCutSweepStep,
+  onEndCutPass,
+  onUpdateToolOptions,
   onCursorMove,
   onCanvasPointerActivity,
   onDoubleClickGraph,
@@ -587,7 +631,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onContextMenuWorldPos,
   canPaste = false,
   clearTableCellSelectionVersion = 0,
+  externalTableSelectedCells = null,
+  tableFormatPainterActive = false,
+  canPasteTableCells = false,
   onTableSelectedCellsChange,
+  onTableCutCells,
+  onTableCopyCells,
+  onTablePasteCells,
+  onToggleTableFormatPainter,
+  onTableApplyFormatPainter,
   onConvertDocumentToTable,
 }) => {
   const [interaction, setInteraction] = useState<InteractionState>({
@@ -598,7 +650,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   });
   const [spacePressed, setSpacePressed] = useState(false);
   const [eraserCursor, setEraserCursor] = useState<Point2D | null>(null);
-  const [trimPreview, setTrimPreview] = useState<AutoTrimPreview | null>(null);
+  const [trimPreview, setTrimPreview] = useState<CadCutExtendPreview | null>(null);
+  const [cutShiftHeld, setCutShiftHeld] = useState(false);
+  const [fillPreview, setFillPreview] = useState<{
+    face: DetectedPlanarFace | null;
+    status: 'closed' | 'open';
+    worldPt: Point2D;
+  } | null>(null);
+  const [fillOpenClickNotice, setFillOpenClickNotice] = useState(false);
+  const fillNoticeTimerRef = useRef<number | null>(null);
   const [liveCadCursor, setLiveCadCursor] = useState<CadResolvedCursor | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [isBlockDragOver, setIsBlockDragOver] = useState(false);
@@ -633,6 +693,54 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const hasInlineEditorOpen = Boolean(
     editingTextId || editingEquationId || editingDimensionId || (editingTableId && editingTableCell)
   );
+  const capturedPointerRef = useRef<{ target: Element; pointerId: number } | null>(null);
+  const captureStagePointer = useCallback(
+    (target: Element | null | undefined, pointerId: number) => {
+      if (!target || typeof (target as HTMLElement).setPointerCapture !== 'function') return;
+      try {
+        (target as HTMLElement).setPointerCapture(pointerId);
+        capturedPointerRef.current = { target, pointerId };
+      } catch {
+        // ignore if pointer is no longer active
+      }
+    },
+    []
+  );
+  const releaseCapturedPointer = useCallback(
+    (explicitTarget?: Element | null, explicitPointerId?: number) => {
+      const tracked = capturedPointerRef.current;
+      capturedPointerRef.current = null;
+      if (tracked) {
+        try {
+          const el = tracked.target as HTMLElement;
+          if (
+            typeof el.hasPointerCapture === 'function' &&
+            el.hasPointerCapture(tracked.pointerId)
+          ) {
+            el.releasePointerCapture(tracked.pointerId);
+          } else if (typeof el.releasePointerCapture === 'function') {
+            el.releasePointerCapture(tracked.pointerId);
+          }
+        } catch {
+          // ignore if already released
+        }
+      }
+      if (explicitTarget && typeof explicitPointerId === 'number') {
+        try {
+          const el = explicitTarget as HTMLElement;
+          if (
+            typeof el.hasPointerCapture === 'function' &&
+            el.hasPointerCapture(explicitPointerId)
+          ) {
+            el.releasePointerCapture(explicitPointerId);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    },
+    []
+  );
   const stageSizeRef = useRef({ width: 1200, height: 800 });
   const editingTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const hasMovedRef = useRef(false);
@@ -643,6 +751,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const resizeTextMinHeightRef = useRef<number>(36);
   const hoverRefSegmentRef = useRef<[Point2D, Point2D] | null>(null);
   const eraserLastWorldRef = useRef<Point2D | null>(null);
+  const cutLastWorldRef = useRef<Point2D | null>(null);
+  const cutDraggedRef = useRef(false);
+  const cutSweepActiveRef = useRef(false);
+  const cutShiftHeldRef = useRef(false);
+  const onEndCutPassRef = useRef(onEndCutPass);
+  onEndCutPassRef.current = onEndCutPass;
   // Estado de histéresis para estabilizar SNAP/SP/RAS entre movimientos consecutivos
   const snapHysteresisRef = useRef<SnapHysteresisState>({});
   // Estado de rastreo de referencia (puntos adquiridos y candidato en espera)
@@ -692,6 +806,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const [printActive, setPrintActive] = useState(false);
   const boardObjectsRef = useRef(board.objects);
   boardObjectsRef.current = board.objects;
+  const dragVertexLatestRef = useRef<{
+    id: string;
+    verts: Point2D[];
+    targetVertIdx: number;
+  } | null>(null);
   // V1.11.8-11: Referencias imperativas para guías temporales de alineación durante arrastre (cero useState en pointermove)
   const dragGuidesSvgRef = useRef<SVGSVGElement | null>(null);
   const dragGuideXRef = useRef<SVGLineElement | null>(null);
@@ -809,6 +928,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   const forceResetInteraction = useCallback(() => {
     try {
+      releaseCapturedPointer();
       if (rafMoveRef.current !== null) {
         cancelAnimationFrame(rafMoveRef.current);
         rafMoveRef.current = null;
@@ -819,8 +939,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       clearDragAlignmentGuides();
       snapHysteresisRef.current = {};
       preTransformSnapshotRef.current = null;
+      dragVertexLatestRef.current = null;
       hasMovedRef.current = false;
       eraserLastWorldRef.current = null;
+      if (cutSweepActiveRef.current) {
+        onEndCutPassRef.current?.();
+      }
+      cutLastWorldRef.current = null;
+      cutDraggedRef.current = false;
+      cutSweepActiveRef.current = false;
       if (draggingIdsRef.current) {
         draggingIdsRef.current = null;
         setDraggingIdSet(null);
@@ -844,7 +971,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     } catch {
       // fallback silencioso
     }
-  }, [clearDragAlignmentGuides]);
+  }, [clearDragAlignmentGuides, releaseCapturedPointer]);
 
   // Geometría y ajustes normalizados de hoja fija y marco (protegido contra datos incompletos)
   const fixedPage = isFixedSizeBoard(board)
@@ -908,8 +1035,27 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   useEffect(() => {
     if (activeTool !== 'cut') {
       setTrimPreview(null);
+      setCutShiftHeld(false);
+      cutShiftHeldRef.current = false;
+    }
+    if (activeTool !== 'fill') {
+      setFillPreview(null);
+      setFillOpenClickNotice(false);
+      if (fillNoticeTimerRef.current !== null) {
+        window.clearTimeout(fillNoticeTimerRef.current);
+        fillNoticeTimerRef.current = null;
+      }
     }
   }, [activeTool]);
+
+  useEffect(() => {
+    return () => {
+      if (fillNoticeTimerRef.current !== null) {
+        window.clearTimeout(fillNoticeTimerRef.current);
+        fillNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Limpia cualquier previsualización residual, guía temporal, rastreo, histéresis o interacción activa al cambiar herramienta/modal/foco
   useEffect(() => {
@@ -933,26 +1079,117 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
   }, [hasOpenModal, hasInlineEditorOpen, forceResetInteraction]);
 
+  const onSetEditingTableCellRef = useRef(onSetEditingTableCell);
+  onSetEditingTableCellRef.current = onSetEditingTableCell;
+
+  const blurOffscreenStageEditor = useCallback(() => {
+    try {
+      const stageEl = stageRef.current;
+      if (stageEl) {
+        if (stageEl.scrollLeft !== 0 || stageEl.scrollTop !== 0) {
+          stageEl.scrollLeft = 0;
+          stageEl.scrollTop = 0;
+        }
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLElement &&
+          stageEl.contains(active) &&
+          (active.isContentEditable ||
+            active.tagName === 'INPUT' ||
+            active.tagName === 'TEXTAREA')
+        ) {
+          active.blur();
+        }
+      }
+      const sel = window.getSelection?.();
+      if (sel && sel.rangeCount > 0 && stageEl && sel.anchorNode && stageEl.contains(sel.anchorNode)) {
+        sel.removeAllRanges();
+      }
+    } catch {
+      // ignore
+    }
+  }, [stageRef]);
+
+  // Cierra limpiamente el editor de celda si la celda sale del viewport tras pan/zoom o si desaparece la tabla
+  useEffect(() => {
+    if (!editingTableId || !editingTableCell) return;
+    const tbl = board.objects.find((o) => o.id === editingTableId && o.type === 'table') as
+      | TableObject
+      | undefined;
+    if (!tbl) {
+      blurOffscreenStageEditor();
+      onSetEditingTableCellRef.current?.(null, null);
+      return;
+    }
+    const normTbl = normalizarTabla(tbl);
+    const { r, c } = editingTableCell;
+    if (r < 0 || r >= normTbl.rows || c < 0 || c >= normTbl.cols) {
+      blurOffscreenStageEditor();
+      onSetEditingTableCellRef.current?.(null, null);
+      return;
+    }
+    let lx = 0;
+    for (let ci = 0; ci < c; ci++) lx += normTbl.colWidths[ci] ?? 120;
+    let ly = 0;
+    for (let ri = 0; ri < r; ri++) ly += normTbl.rowHeights[ri] ?? 40;
+    const cw = normTbl.colWidths[c] ?? 120;
+    const ch = normTbl.rowHeights[r] ?? 40;
+    const corners = [
+      localToWorld({ x: lx, y: ly }, normTbl),
+      localToWorld({ x: lx + cw, y: ly }, normTbl),
+      localToWorld({ x: lx + cw, y: ly + ch }, normTbl),
+      localToWorld({ x: lx, y: ly + ch }, normTbl),
+    ];
+    const { panX, panY, zoom } = board.viewport;
+    let minSx = Infinity;
+    let minSy = Infinity;
+    let maxSx = -Infinity;
+    let maxSy = -Infinity;
+    for (const pt of corners) {
+      const sx = pt.x * zoom + panX;
+      const sy = pt.y * zoom + panY;
+      if (sx < minSx) minSx = sx;
+      if (sy < minSy) minSy = sy;
+      if (sx > maxSx) maxSx = sx;
+      if (sy > maxSy) maxSy = sy;
+    }
+    const isOutsideViewport =
+      maxSx <= 4 || minSx >= stageSize.width - 4 || maxSy <= 4 || minSy >= stageSize.height - 4;
+    if (isOutsideViewport) {
+      blurOffscreenStageEditor();
+      onSetEditingTableCellRef.current?.(null, null);
+    }
+  }, [
+    editingTableId,
+    editingTableCell,
+    board.id,
+    board.objects,
+    board.viewport.panX,
+    board.viewport.panY,
+    board.viewport.zoom,
+    stageSize.width,
+    stageSize.height,
+    blurOffscreenStageEditor,
+  ]);
+
   useEffect(() => {
     const onBlur = () => {
       setSpacePressed(false);
-      if (interactionModeRef.current !== 'none') {
-        forceResetInteraction();
-      }
+      forceResetInteraction();
     };
     const onVisibilityChange = () => {
       if (document.hidden) {
         setSpacePressed(false);
-        if (interactionModeRef.current !== 'none') {
-          forceResetInteraction();
-        }
+        forceResetInteraction();
       }
     };
     const onWindowEscape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSpacePressed(false);
-        if (interactionModeRef.current !== 'none') {
-          forceResetInteraction();
+        forceResetInteraction();
+        if (editingTableId || editingTableCell) {
+          blurOffscreenStageEditor();
+          onSetEditingTableCellRef.current?.(null, null);
         }
       }
     };
@@ -964,7 +1201,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onWindowEscape, true);
     };
-  }, [forceResetInteraction]);
+  }, [forceResetInteraction, editingTableId, editingTableCell, blurOffscreenStageEditor]);
 
   // Cierra menú contextual de elemento o pizarra si cambia selección, herramienta, modo de edición o interacción
   useEffect(() => {
@@ -1162,6 +1399,23 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       if (e.key === 'Escape' && (cadSession.activeCommand || cadSession.pickingOrigin)) {
         e.preventDefault();
         onCadCancelSession();
+        return;
+      }
+      if (e.key === 'Escape' && activeTool === 'fill') {
+        e.preventDefault();
+        setFillPreview(null);
+        setFillOpenClickNotice(false);
+        forceResetInteraction();
+        onSwitchToSelect();
+        return;
+      }
+      if (e.key === 'Escape' && activeTool === 'cut') {
+        e.preventDefault();
+        setTrimPreview(null);
+        setCutShiftHeld(false);
+        cutShiftHeldRef.current = false;
+        forceResetInteraction();
+        onSwitchToSelect();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1176,10 +1430,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       window.removeEventListener('keyup', onKeyUp);
     };
   }, [
+    activeTool,
     cadSession.activeCommand,
     cadSession.pickingOrigin,
     onCadFinishSession,
     onCadCancelSession,
+    forceResetInteraction,
+    onSwitchToSelect,
     areaExportMode,
     onCancelAreaExport,
     pendingTableSize,
@@ -1202,9 +1459,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   };
 
   const layerMap = useMemo(() => {
-    const map = new Map<string, { visible: boolean; locked: boolean }>();
+    const map = new Map<string, { visible: boolean; locked: boolean; color?: string }>();
     for (const l of board.layers) {
-      map.set(l.id, { visible: l.visible, locked: l.locked });
+      map.set(l.id, { visible: l.visible, locked: l.locked, color: l.color });
     }
     return map;
   }, [board.layers]);
@@ -1263,6 +1520,98 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const layer = layerMap.get(obj.layerId);
     return obj.locked || Boolean(layer?.locked);
   };
+
+  // Esc sale de la herramienta Cortar (y Shift alterna en tiempo real entre Recortar y Extender)
+  useEffect(() => {
+    if (activeTool !== 'cut') return;
+    const refreshHoverForShift = (shiftActive: boolean) => {
+      if (interactionModeRef.current !== 'none' || !lastPointerClientRef.current) return;
+      const lp = lastPointerClientRef.current;
+      const rect = stageRef.current?.getBoundingClientRect();
+      const vp = liveViewportRef.current;
+      const worldPt = {
+        x: (lp.clientX - (rect?.left ?? 0) - vp.panX) / vp.zoom,
+        y: (lp.clientY - (rect?.top ?? 0) - vp.panY) / vp.zoom,
+      };
+      const unlockedVisible = visibleObjects.filter((o) => !isObjLocked(o));
+      const extBoundaries = toolOptions.cutExtendBoundaries ?? true;
+      const tol = 14 / vp.zoom;
+      const res = shiftActive
+        ? computeCadExtendAtPoint(worldPt, unlockedVisible, tol, nextZIndex, {
+            extendBoundaries: extBoundaries,
+          })
+        : computeCadTrimAtPoint(worldPt, unlockedVisible, tol, nextZIndex, {
+            extendBoundaries: extBoundaries,
+          });
+      setTrimPreview(res?.preview ?? null);
+    };
+    const onCutKeyDown = (e: KeyboardEvent) => {
+      if (hasInlineEditorOpen || hasOpenModal) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setTrimPreview(null);
+        setCutShiftHeld(false);
+        cutShiftHeldRef.current = false;
+        forceResetInteraction();
+        onSwitchToSelect();
+        return;
+      }
+      if (e.key === 'Shift' && !cutShiftHeldRef.current) {
+        cutShiftHeldRef.current = true;
+        setCutShiftHeld(true);
+        refreshHoverForShift(true);
+      }
+    };
+    const onCutKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift' && cutShiftHeldRef.current) {
+        cutShiftHeldRef.current = false;
+        setCutShiftHeld(false);
+        refreshHoverForShift(false);
+      }
+    };
+    window.addEventListener('keydown', onCutKeyDown);
+    window.addEventListener('keyup', onCutKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onCutKeyDown);
+      window.removeEventListener('keyup', onCutKeyUp);
+    };
+  }, [
+    activeTool,
+    board.viewport.zoom,
+    visibleObjects,
+    nextZIndex,
+    toolOptions.cutExtendBoundaries,
+    hasInlineEditorOpen,
+    hasOpenModal,
+    forceResetInteraction,
+    onSwitchToSelect,
+    stageRef,
+  ]);
+
+  // Refresca la previsualización al cambiar el modo Extender / No extender en Cortar
+  useEffect(() => {
+    if (activeTool !== 'cut' || interactionModeRef.current !== 'none' || !lastPointerClientRef.current) {
+      return;
+    }
+    const lp = lastPointerClientRef.current;
+    const rect = stageRef.current?.getBoundingClientRect();
+    const vp = liveViewportRef.current;
+    const worldPt = {
+      x: (lp.clientX - (rect?.left ?? 0) - vp.panX) / vp.zoom,
+      y: (lp.clientY - (rect?.top ?? 0) - vp.panY) / vp.zoom,
+    };
+    const unlockedVisible = visibleObjects.filter((o) => !isObjLocked(o));
+    const extBoundaries = toolOptions.cutExtendBoundaries ?? true;
+    const tol = 14 / vp.zoom;
+    const res = cutShiftHeldRef.current
+      ? computeCadExtendAtPoint(worldPt, unlockedVisible, tol, nextZIndex, {
+          extendBoundaries: extBoundaries,
+        })
+      : computeCadTrimAtPoint(worldPt, unlockedVisible, tol, nextZIndex, {
+          extendBoundaries: extBoundaries,
+        });
+    setTrimPreview(res?.preview ?? null);
+  }, [activeTool, toolOptions.cutExtendBoundaries, visibleObjects, nextZIndex, stageRef]);
 
   // Mapea la herramienta activa o comando CAD para determinar si aplica ORT/SP o proporción 1:1
   const getActiveHerramientaResolver = (
@@ -1331,7 +1680,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     shiftKey = false,
     isWorldInput = true,
     herramientaOverride?: HerramientaResolucionPunto,
-    excludeObjectIds?: string[]
+    excludeObjectIds?: string[],
+    selfSnapGeometry?: SelfSnapGeometry | null
   ): CadResolvedCursor => {
     const herramienta = herramientaOverride ?? getActiveHerramientaResolver();
     const worldHintY = isWorldInput
@@ -1366,6 +1716,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           ? trackingStateRef.current
           : null,
       excludeObjectIds,
+      draftPolylinePoints:
+        cadSession.activeCommand === 'pline' ? cadSession.points : undefined,
+      selfSnapGeometry,
+      chainLineIds:
+        cadSession.activeCommand === 'line' && cadSession.lastLineIds.length > 0
+          ? cadSession.lastLineIds
+          : undefined,
       nowMs: Date.now(),
       onTrackingError,
     });
@@ -1375,7 +1732,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const scheduleAcquireDwellIfNeeded = (
     baseWorld: Point2D | null,
     herramientaOverride?: HerramientaResolucionPunto,
-    excludeObjectIds?: string[]
+    excludeObjectIds?: string[],
+    selfSnapGeometry?: SelfSnapGeometry | null
   ) => {
     const candId = trackingStateRef.current.hoverCandidateId;
     if (
@@ -1406,7 +1764,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         last.shiftKey,
         false,
         herramientaOverride,
-        excludeObjectIds
+        excludeObjectIds,
+        selfSnapGeometry
       );
       updateLiveCadCursor(resolved);
     }, delay);
@@ -1614,7 +1973,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (areaExportMode) {
       if (e.button !== 0) return;
       e.preventDefault();
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      captureStagePointer(e.currentTarget, e.pointerId);
       setAreaDrag({
         startClient: { x: e.clientX, y: e.clientY },
         currentClient: { x: e.clientX, y: e.clientY },
@@ -1630,12 +1989,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       onEquationSelectionChange?.(null);
       onSetEditingEquationId(null);
     }
-
     if (editingDimensionId) {
       onSetEditingDimensionId?.(null);
     }
 
     if (editingTableId || editingTableCell) {
+      blurOffscreenStageEditor();
       onSetEditingTableCell?.(null, null);
     }
 
@@ -1645,7 +2004,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (e.button === 1 || activeTool === 'hand' || spacePressed) {
       cancelWheelAnimation();
       e.preventDefault();
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      captureStagePointer(e.currentTarget, e.pointerId);
       setInteraction({
         mode: 'pan',
         startClient: { x: e.clientX, y: e.clientY },
@@ -1729,6 +2088,19 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         e.shiftKey,
         false
       );
+      if (cadSession.activeCommand === 'pline' && cadSession.points.length >= 3) {
+        const startPt = cadSession.points[0];
+        const closeTol = Math.max(0.5, 8 / Math.max(0.2, board.viewport.zoom));
+        const isClosingClick =
+          Boolean(resolved.snap?.isPolylineStart) ||
+          Math.hypot(resolved.world.x - startPt.x, resolved.world.y - startPt.y) <= closeTol ||
+          Math.hypot(world.x - startPt.x, world.y - startPt.y) <= closeTol;
+        if (isClosingClick) {
+          snapHysteresisRef.current = {};
+          onCadFinishSession(true);
+          return;
+        }
+      }
       const pickedId =
         resolved.snap?.objectId ??
         findObjectNearWorldPoint(
@@ -1753,7 +2125,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     // Pen Tool (por defecto guías solo visuales; si trackingSnapFreehand está activo, ajusta al punto resuelto)
     if (activeTool === 'pen') {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      captureStagePointer(e.currentTarget, e.pointerId);
       const pressure = pressureSensitivity && e.pressure > 0 ? e.pressure : 0.5;
       const resolved = resolvePointWithCad(
         { x: e.clientX, y: e.clientY },
@@ -1781,7 +2153,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     // Herramienta Borrador parcial (inicia pasada atómica para deshacer en 1 paso)
     if (activeTool === 'eraser') {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      captureStagePointer(e.currentTarget, e.pointerId);
       onStartEraserPass();
       sweepEraserTo(world, true);
       setInteraction({
@@ -1796,7 +2168,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     // Herramienta Texto: permite clic simple (ancho automático) o arrastre (ancho fijo)
     if (activeTool === 'text') {
       e.preventDefault();
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      captureStagePointer(e.currentTarget, e.pointerId);
       const sx = snapValue(world.x, gSize, board.snapToGrid, snapOffsetX);
       const sy = snapValue(world.y, gSize, board.snapToGrid, getSnapOffsetYForWorld(world.y));
       setInteraction({
@@ -1845,7 +2217,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     // Inicio de arrastre de figuras (primer punto resuelto con la función centralizada)
     if (activeTool === 'shape') {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      captureStagePointer(e.currentTarget, e.pointerId);
       snapHysteresisRef.current = {};
       const resolved = resolvePointWithCad(
         { x: e.clientX, y: e.clientY },
@@ -1868,7 +2240,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     // Inicio de arrastre de líneas/flechas (primer punto resuelto con la función centralizada)
     if (activeTool === 'line') {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      captureStagePointer(e.currentTarget, e.pointerId);
       snapHysteresisRef.current = {};
       const resolved = resolvePointWithCad(
         { x: e.clientX, y: e.clientY },
@@ -1921,18 +2293,55 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
-    // Cut / Trim Tool
+    // Cut / Trim / Extend Tool (clic o barrido continuo; permanece activa hasta Esc o clic derecho)
     if (activeTool === 'cut') {
       e.preventDefault();
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-      setTrimPreview(null);
+      captureStagePointer(e.currentTarget, e.pointerId);
+      cutLastWorldRef.current = world;
+      cutDraggedRef.current = false;
+      cutSweepActiveRef.current = false;
+      cutShiftHeldRef.current = e.shiftKey;
+      setCutShiftHeld(e.shiftKey);
       setInteraction({
         mode: 'draw-cut',
         startClient: { x: e.clientX, y: e.clientY },
         startWorld: world,
         currentWorld: world,
         startViewport: board.viewport,
+        shiftKey: e.shiftKey,
       });
+      return;
+    }
+
+    // Area Fill / Technical Hatch Tool (detección automática de contorno cerrado por punto interno)
+    if (activeTool === 'fill') {
+      e.preventDefault();
+      const face = detectClosedRegionAtPoint(world, visibleObjects, board.layers);
+      if (face) {
+        const cfg = normalizeFillConfig(toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG);
+        const fillShape = buildFillShapeFromFace(
+          face,
+          cfg,
+          board.activeLayerId,
+          board.layers,
+          boardTheme.defaultInk
+        );
+        onAddObject(fillShape);
+        setFillOpenClickNotice(false);
+        if (fillNoticeTimerRef.current !== null) {
+          window.clearTimeout(fillNoticeTimerRef.current);
+          fillNoticeTimerRef.current = null;
+        }
+      } else {
+        setFillOpenClickNotice(true);
+        if (fillNoticeTimerRef.current !== null) {
+          window.clearTimeout(fillNoticeTimerRef.current);
+        }
+        fillNoticeTimerRef.current = window.setTimeout(() => {
+          fillNoticeTimerRef.current = null;
+          setFillOpenClickNotice(false);
+        }, 2600);
+      }
       return;
     }
 
@@ -1941,7 +2350,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       if (!e.shiftKey) {
         onSelectIds([]);
       }
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      captureStagePointer(e.currentTarget, e.pointerId);
       setInteraction({
         mode: 'marquee',
         startClient: { x: e.clientX, y: e.clientY },
@@ -2079,18 +2488,54 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }
 
       if (activeTool === 'cut' && interaction.mode === 'none') {
+        if (pending.shiftKey !== cutShiftHeldRef.current) {
+          cutShiftHeldRef.current = pending.shiftKey;
+          setCutShiftHeld(pending.shiftKey);
+        }
         const unlockedVisible = visibleObjects.filter((o) => !isObjLocked(o));
-        const preview = computeAutoTrimAtPoint(
-          world,
-          unlockedVisible,
-          14 / board.viewport.zoom,
-          nextZIndex
-        );
-        setTrimPreview(preview);
+        const extBoundaries = toolOptions.cutExtendBoundaries ?? true;
+        const tol = 14 / board.viewport.zoom;
+        const res = pending.shiftKey
+          ? computeCadExtendAtPoint(world, unlockedVisible, tol, nextZIndex, {
+              extendBoundaries: extBoundaries,
+            })
+          : computeCadTrimAtPoint(world, unlockedVisible, tol, nextZIndex, {
+              extendBoundaries: extBoundaries,
+            });
+        setTrimPreview(res?.preview ?? null);
+      }
+
+      if (activeTool === 'fill' && interaction.mode === 'none') {
+        const face = detectClosedRegionAtPoint(world, visibleObjects, board.layers);
+        setFillPreview({
+          face,
+          status: face ? 'closed' : 'open',
+          worldPt: world,
+        });
       }
 
       if (interaction.mode === 'draw-cut') {
-        setInteraction((prev) => ({ ...prev, currentWorld: world }));
+        const dragScreenDist = Math.hypot(
+          pending.clientX - interaction.startClient.x,
+          pending.clientY - interaction.startClient.y
+        );
+        if (dragScreenDist >= 6 && !cutDraggedRef.current) {
+          cutDraggedRef.current = true;
+          cutSweepActiveRef.current = true;
+          setTrimPreview(null);
+          onStartCutPass?.();
+        }
+        if (cutDraggedRef.current && cutSweepActiveRef.current) {
+          const prevW = cutLastWorldRef.current ?? interaction.startWorld;
+          cutLastWorldRef.current = world;
+          const extBoundaries = toolOptions.cutExtendBoundaries ?? true;
+          onCutSweepStep?.(prevW, world, 12 / board.viewport.zoom, extBoundaries);
+        }
+        setInteraction((prev) => ({
+          ...prev,
+          currentWorld: world,
+          shiftKey: pending.shiftKey,
+        }));
         return;
       }
 
@@ -2581,21 +3026,67 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         clientY: pending.clientY,
         shiftKey: pending.shiftKey,
       };
+      let vtxSelfSnap: SelfSnapGeometry | null = null;
+      if (
+        (interaction.vertexMode === 'polyline' || interaction.vertexMode === 'polygon') &&
+        interaction.initialWorldVertices.length >= 2
+      ) {
+        const initVerts = interaction.initialWorldVertices;
+        const isClosed = interaction.vertexMode === 'polygon';
+        const segCount = isClosed ? initVerts.length : initVerts.length - 1;
+        const ownVertices: { point: Point2D; isStart?: boolean }[] = [];
+        for (let i = 0; i < initVerts.length; i++) {
+          if (i === targetVertIdx) continue;
+          ownVertices.push({
+            point: initVerts[i],
+            isStart:
+              interaction.vertexMode === 'polyline' &&
+              initVerts.length >= 4 &&
+              (i === 0 || (targetVertIdx === 0 && i === initVerts.length - 1)),
+          });
+        }
+        const ownSegments: [Point2D, Point2D][] = [];
+        for (let i = 0; i < segCount; i++) {
+          const nextIdx = (i + 1) % initVerts.length;
+          if (i === targetVertIdx || nextIdx === targetVertIdx) continue;
+          if (
+            Math.hypot(initVerts[nextIdx].x - initVerts[i].x, initVerts[nextIdx].y - initVerts[i].y) >
+            1e-3
+          ) {
+            ownSegments.push([initVerts[i], initVerts[nextIdx]]);
+          }
+        }
+        vtxSelfSnap = {
+          objectId: interaction.targetId,
+          vertices: ownVertices,
+          segments: ownSegments,
+        };
+      }
       const resolvedVtx = resolvePointWithCad(
         { x: pending.clientX, y: pending.clientY },
         baseVtx,
         pending.shiftKey,
         false,
         vtxTool,
-        [interaction.targetId]
+        [interaction.targetId],
+        vtxSelfSnap
       );
       updateLiveCadCursor(resolvedVtx);
-      scheduleAcquireDwellIfNeeded(baseVtx, vtxTool, [interaction.targetId]);
+      scheduleAcquireDwellIfNeeded(baseVtx, vtxTool, [interaction.targetId], vtxSelfSnap);
       const sx = resolvedVtx.world.x;
       const sy = resolvedVtx.world.y;
       const updatedVerts = interaction.initialWorldVertices.map((pt, i) =>
         i === targetVertIdx ? { x: sx, y: sy } : pt
       );
+      if (interaction.vertexMode === 'polyline') {
+        dragVertexLatestRef.current = {
+          id: interaction.targetId,
+          verts: updatedVerts,
+          targetVertIdx,
+        };
+      } else {
+        dragVertexLatestRef.current = null;
+      }
 
       onUpdateObjects(
         [interaction.targetId],
@@ -2836,17 +3327,65 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     if (
+      interaction.mode === 'drag-arc-sagitta' &&
+      interaction.targetId &&
+      interaction.arcEndpoints
+    ) {
+      hasMovedRef.current = true;
+      const { start, end, fallbackSign } = interaction.arcEndpoints;
+      lastPointerClientRef.current = {
+        clientX: pending.clientX,
+        clientY: pending.clientY,
+        shiftKey: pending.shiftKey,
+      };
+      const resolvedSag = resolvePointWithCad(
+        { x: pending.clientX, y: pending.clientY },
+        null,
+        pending.shiftKey,
+        false,
+        'free',
+        [interaction.targetId]
+      );
+      updateLiveCadCursor(resolvedSag);
+      scheduleAcquireDwellIfNeeded(null, 'free', [interaction.targetId]);
+      onUpdateObjects(
+        [interaction.targetId],
+        (obj) => {
+          if (obj.type !== 'shape' || obj.shapeKind !== 'arc') return obj;
+          return solveArcCurvatureFromEndpoints(start, end, resolvedSag.world, obj, fallbackSign).shape;
+        },
+        false
+      );
+      return;
+    }
+
+    if (
       interaction.mode === 'drag-dimension-offset' &&
       interaction.targetId &&
       interaction.initialDimension
     ) {
       hasMovedRef.current = true;
       const initDim = interaction.initialDimension;
+      lastPointerClientRef.current = {
+        clientX: pending.clientX,
+        clientY: pending.clientY,
+        shiftKey: pending.shiftKey,
+      };
+      const resolvedDimOff = resolvePointWithCad(
+        { x: pending.clientX, y: pending.clientY },
+        null,
+        pending.shiftKey,
+        false,
+        'free',
+        [interaction.targetId]
+      );
+      updateLiveCadCursor(resolvedDimOff);
+      scheduleAcquireDwellIfNeeded(null, 'free', [interaction.targetId]);
       onUpdateObjects(
         [interaction.targetId],
         (obj) => {
           if (obj.type !== 'dimension') return obj;
-          return applyDimensionManualOffsetDrag(initDim, world, cadConfig, {
+          return applyDimensionManualOffsetDrag(initDim, resolvedDimOff.world, cadConfig, {
             shiftKey: pending.shiftKey,
             lockLinearAxis: interaction.dimLockLinearAxis,
           });
@@ -3027,6 +3566,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       interaction.mode !== 'none' ||
       Boolean(cadSession.activeCommand) ||
       activeTool === 'cut' ||
+      activeTool === 'fill' ||
       activeTool === 'eraser'
     ) {
       executeImmediateInteractiveMove({
@@ -3117,6 +3657,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   };
 
   const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Garantiza la liberación del puntero incluso ante retornos tempranos
+    releaseCapturedPointer(e.currentTarget, e.pointerId);
+
     // Cancela cualquier rAF pendiente para resolver el punto final de forma síncrona y exacta
     const pendingBeforeUp = pendingPointerMoveRef.current;
     const pendingPenTail = pendingPenSamplesRef.current;
@@ -3128,11 +3671,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     pendingPenSamplesRef.current = [];
 
     if (areaExportMode && areaDrag) {
-      try {
-        (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
       const stageRect = stageRef.current?.getBoundingClientRect();
       const x1 = Math.min(areaDrag.startClient.x, areaDrag.currentClient.x);
       const y1 = Math.min(areaDrag.startClient.y, areaDrag.currentClient.y);
@@ -3371,28 +3909,32 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       }
     }
 
-    if (interaction.mode === 'draw-cut' && interaction.currentWorld) {
-      const p1 = interaction.startWorld;
-      const p2 = interaction.currentWorld;
+    if (interaction.mode === 'draw-cut') {
+      const worldUp = screenToWorld(e.clientX, e.clientY);
+      const extBoundaries = toolOptions.cutExtendBoundaries ?? true;
       const unlockedVisible = visibleObjects.filter((o) => !isObjLocked(o));
-      if (Math.hypot(p2.x - p1.x, p2.y - p1.y) >= 8) {
-        const plan = computeBladeCut(p1, p2, unlockedVisible, nextZIndex);
-        if (plan.deleteIds.length > 0) {
-          onApplyCutChanges(plan.deleteIds, plan.addObjects);
-          onSwitchToSelect();
-        }
+      if (cutDraggedRef.current && cutSweepActiveRef.current) {
+        const prevW = cutLastWorldRef.current ?? interaction.startWorld;
+        onCutSweepStep?.(prevW, worldUp, 12 / board.viewport.zoom, extBoundaries);
+        onEndCutPass?.();
       } else {
-        const trim = computeAutoTrimAtPoint(
-          p1,
-          unlockedVisible,
-          14 / board.viewport.zoom,
-          nextZIndex
-        );
-        if (trim) {
-          onApplyCutChanges([trim.targetId], trim.replacements);
-          onSwitchToSelect();
+        const tol = 14 / board.viewport.zoom;
+        const isExtend = e.shiftKey || Boolean(interaction.shiftKey);
+        const res = isExtend
+          ? computeCadExtendAtPoint(interaction.startWorld, unlockedVisible, tol, nextZIndex, {
+              extendBoundaries: extBoundaries,
+            })
+          : computeCadTrimAtPoint(interaction.startWorld, unlockedVisible, tol, nextZIndex, {
+              extendBoundaries: extBoundaries,
+            });
+        if (res) {
+          onApplyCutChanges([res.targetId], res.replacements);
         }
       }
+      cutLastWorldRef.current = null;
+      cutDraggedRef.current = false;
+      cutSweepActiveRef.current = false;
+      setTrimPreview(null);
     }
 
     if (interaction.mode === 'eraser') {
@@ -3516,6 +4058,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         (interaction.mode === 'rotate' && hasMovedRef.current) ||
         (interaction.mode === 'group-rotate' && hasMovedRef.current) ||
         (interaction.mode === 'drag-vertex' && hasMovedRef.current) ||
+        (interaction.mode === 'drag-arc-sagitta' && hasMovedRef.current) ||
         (interaction.mode === 'drag-line-point' && hasMovedRef.current) ||
         (interaction.mode === 'drag-dimension-offset' && hasMovedRef.current) ||
         (interaction.mode === 'drag-dimension-text' && hasMovedRef.current)) &&
@@ -3526,15 +4069,67 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         : Object.keys(interaction.groupFullObjects || {});
       const preSnap = preTransformSnapshotRef.current;
       preTransformSnapshotRef.current = null;
+      const latestDragPoly = dragVertexLatestRef.current;
+      dragVertexLatestRef.current = null;
+
+      let closedPolylineVerts: Point2D[] | null = null;
+      if (
+        interaction.mode === 'drag-vertex' &&
+        interaction.vertexMode === 'polyline' &&
+        interaction.targetId &&
+        latestDragPoly &&
+        latestDragPoly.id === interaction.targetId &&
+        latestDragPoly.verts.length >= 4
+      ) {
+        const verts = latestDragPoly.verts;
+        const lastIdx = verts.length - 1;
+        if (latestDragPoly.targetVertIdx === 0 || latestDragPoly.targetVertIdx === lastIdx) {
+          const closeTol = Math.max(0.5, 2 / Math.max(0.2, board.viewport.zoom));
+          if (Math.hypot(verts[0].x - verts[lastIdx].x, verts[0].y - verts[lastIdx].y) <= closeTol) {
+            closedPolylineVerts =
+              latestDragPoly.targetVertIdx === 0 ? verts.slice(1) : verts.slice(0, -1);
+          }
+        }
+      }
+
       if (preSnap && onPushHistorySnapshot) {
         onPushHistorySnapshot(preSnap);
-        onUpdateObjects(ids, (o) => o, false);
+        if (closedPolylineVerts && closedPolylineVerts.length >= 3 && interaction.targetId) {
+          onUpdateObjects(
+            [interaction.targetId],
+            (obj) => {
+              if (obj.type !== 'shape') return obj;
+              return {
+                ...buildShapeObjectFromWorldPolygon(obj, closedPolylineVerts, obj.id, obj.zIndex),
+                startCap: undefined,
+                endCap: undefined,
+              };
+            },
+            false
+          );
+        } else {
+          onUpdateObjects(ids, (o) => o, false);
+        }
+      } else if (closedPolylineVerts && closedPolylineVerts.length >= 3 && interaction.targetId) {
+        onUpdateObjects(
+          [interaction.targetId],
+          (obj) => {
+            if (obj.type !== 'shape') return obj;
+            return {
+              ...buildShapeObjectFromWorldPolygon(obj, closedPolylineVerts, obj.id, obj.zIndex),
+              startCap: undefined,
+              endCap: undefined,
+            };
+          },
+          true
+        );
       } else {
         onUpdateObjects(ids, (o) => o, true);
       }
     }
 
     preTransformSnapshotRef.current = null;
+    dragVertexLatestRef.current = null;
     if (draggingIdsRef.current) {
       draggingIdsRef.current = null;
       setDraggingIdSet(null);
@@ -3550,7 +4145,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       interaction.mode === 'draw-line' ||
       interaction.mode === 'drag-objects' ||
       interaction.mode === 'drag-vertex' ||
-      interaction.mode === 'drag-line-point'
+      interaction.mode === 'drag-line-point' ||
+      interaction.mode === 'drag-arc-sagitta' ||
+      interaction.mode === 'drag-dimension-offset'
     ) {
       clearTrackingSessionState(trackingStateRef.current);
       updateLiveCadCursor(null);
@@ -3585,9 +4182,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (cadSession.activeCommand || cadSession.pickingOrigin || arrayPickMode) return;
     if (activeTool !== 'select' || spacePressed) return;
 
+    if (e.button === 1) return;
+
     const world = screenToWorld(e.clientX, e.clientY);
 
-    // Let active inline textarea, equation editor, cell editor, or dimension input handle clicks/selection natively
+    // Let active inline textarea, equation editor, cell editor, or dimension input handle left/right clicks natively
     if (
       !forceDragEvenIfEditing &&
       (editingTextId === obj.id ||
@@ -3871,7 +4470,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     e.stopPropagation();
     if (isObjLocked(obj)) return;
     const world = screenToWorld(e.clientX, e.clientY);
-    stageRef.current?.setPointerCapture(e.pointerId);
+    captureStagePointer(stageRef.current, e.pointerId);
     hasMovedRef.current = false;
     // OPT: 2.7 — Captura incremental/compartida al iniciar redimensionamiento sin clonar buffers pesados
     preTransformSnapshotRef.current = captureBoardHistorySnapshot(
@@ -3959,7 +4558,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     setBoardContextAnchor(null);
     if (isObjLocked(obj)) return;
     const world = screenToWorld(e.clientX, e.clientY);
-    stageRef.current?.setPointerCapture(e.pointerId);
+    captureStagePointer(stageRef.current, e.pointerId);
     hasMovedRef.current = false;
     preTransformSnapshotRef.current = captureBoardHistorySnapshot(
       board.objects,
@@ -3995,7 +4594,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const unlockedMembers = selectedVisibleObjects.filter((o) => !isObjLocked(o));
     if (unlockedMembers.length === 0) return;
     const world = screenToWorld(e.clientX, e.clientY);
-    stageRef.current?.setPointerCapture(e.pointerId);
+    captureStagePointer(stageRef.current, e.pointerId);
     hasMovedRef.current = false;
     preTransformSnapshotRef.current = captureBoardHistorySnapshot(
       board.objects,
@@ -4024,7 +4623,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const unlockedMembers = selectedVisibleObjects.filter((o) => !isObjLocked(o));
     if (unlockedMembers.length === 0) return;
     const world = screenToWorld(e.clientX, e.clientY);
-    stageRef.current?.setPointerCapture(e.pointerId);
+    captureStagePointer(stageRef.current, e.pointerId);
     hasMovedRef.current = false;
     preTransformSnapshotRef.current = captureBoardHistorySnapshot(
       board.objects,
@@ -4104,7 +4703,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     const world = screenToWorld(e.clientX, e.clientY);
-    stageRef.current?.setPointerCapture(e.pointerId);
+    captureStagePointer(stageRef.current, e.pointerId);
     hasMovedRef.current = isEdgeMidpoint;
     preTransformSnapshotRef.current = captureBoardHistorySnapshot(
       board.objects,
@@ -4118,6 +4717,48 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       initialWorldVertices: worldVerts,
       vertexMode: geom.mode,
       solidHandle: geom.solidHandles?.[activeIdx],
+      startClient: { x: e.clientX, y: e.clientY },
+      startWorld: world,
+      startViewport: board.viewport,
+      initialObjects: {
+        [obj.id]: {
+          x: obj.x,
+          y: obj.y,
+          width: obj.width,
+          height: obj.height,
+          rotation: obj.rotation,
+          isShape: true,
+          flipX: Boolean(obj.flipX),
+          flipY: Boolean(obj.flipY),
+        },
+      },
+    });
+  };
+
+  const handleArcSagittaDown = (e: React.PointerEvent, obj: ShapeObject) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    if (isObjLocked(obj)) return;
+    const arcGeom = getArcGeometryWorld(obj);
+    if (arcGeom.chordLength < 2 || arcGeom.sweepDeg >= 359.5) return;
+    setElementMenuAnchor(null);
+    setBoardContextAnchor(null);
+    const world = screenToWorld(e.clientX, e.clientY);
+    captureStagePointer(stageRef.current, e.pointerId);
+    hasMovedRef.current = false;
+    preTransformSnapshotRef.current = captureBoardHistorySnapshot(
+      board.objects,
+      board.groups ?? []
+    ).objects;
+
+    setInteraction({
+      mode: 'drag-arc-sagitta',
+      targetId: obj.id,
+      arcEndpoints: {
+        start: arcGeom.startPoint,
+        end: arcGeom.endPoint,
+        fallbackSign: arcGeom.sagittaSign,
+      },
       startClient: { x: e.clientX, y: e.clientY },
       startWorld: world,
       startViewport: board.viewport,
@@ -4161,7 +4802,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     e.stopPropagation();
     if (isObjLocked(obj)) return;
     const world = screenToWorld(e.clientX, e.clientY);
-    stageRef.current?.setPointerCapture(e.pointerId);
+    captureStagePointer(stageRef.current, e.pointerId);
     hasMovedRef.current = false;
     preTransformSnapshotRef.current = captureBoardHistorySnapshot(
       board.objects,
@@ -4196,7 +4837,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     setElementMenuAnchor(null);
     setBoardContextAnchor(null);
     const world = screenToWorld(e.clientX, e.clientY);
-    stageRef.current?.setPointerCapture(e.pointerId);
+    captureStagePointer(stageRef.current, e.pointerId);
     hasMovedRef.current = false;
     preTransformSnapshotRef.current = captureBoardHistorySnapshot(
       board.objects,
@@ -4237,7 +4878,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     hasMovedRef.current = false;
     const world = screenToWorld(e.clientX, e.clientY);
     try {
-      stageRef.current?.setPointerCapture(e.pointerId);
+      captureStagePointer(stageRef.current, e.pointerId);
     } catch {
       // ignore
     }
@@ -4506,6 +5147,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             originX={obj.x}
             originY={obj.y}
             hideLabel={isEditing}
+            extStrokeColor={obj.extStrokeColor ? resolveDisplayStrokeColor(obj.extStrokeColor) : undefined}
+            extStrokeWidth={obj.extStrokeWidth}
+            extStrokeStyle={obj.extStrokeStyle}
+            dimStrokeColor={obj.dimStrokeColor ? resolveDisplayStrokeColor(obj.dimStrokeColor) : undefined}
+            dimStrokeWidth={obj.dimStrokeWidth}
+            dimStrokeStyle={obj.dimStrokeStyle}
           />
         </svg>
         {isEditing && (
@@ -4963,7 +5610,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       : activeTool === 'pen' ||
         activeTool === 'shape' ||
         activeTool === 'line' ||
-        activeTool === 'cut'
+        activeTool === 'cut' ||
+        activeTool === 'fill'
       ? 'crosshair'
       : activeTool === 'eraser'
       ? 'eraser'
@@ -5215,12 +5863,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const singleSelected =
     selectedIds.length === 1 ? visibleObjects.find((o) => o.id === selectedIds[0]) : null;
 
-  const bladePreview = useMemo(() => {
-    if (interaction.mode !== 'draw-cut' || !interaction.currentWorld) return null;
-    const unlocked = visibleObjects.filter((o) => !isObjLocked(o));
-    return computeBladeCut(interaction.startWorld, interaction.currentWorld, unlocked, nextZIndex);
-  }, [interaction, visibleObjects, nextZIndex]);
-
   const areaOverlayRect = (() => {
     if (!areaDrag || !stageRef.current) return null;
     const sr = stageRef.current.getBoundingClientRect();
@@ -5234,12 +5876,44 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   return (
     <div
       ref={stageRef}
+      onScroll={(e) => {
+        // Evita desplazamiento interno silencioso de overflow-hidden al enfocar celdas parcialmente fuera del viewport
+        if (e.currentTarget.scrollLeft !== 0 || e.currentTarget.scrollTop !== 0) {
+          e.currentTarget.scrollLeft = 0;
+          e.currentTarget.scrollTop = 0;
+        }
+      }}
       onPointerDown={handleStagePointerDown}
       onPointerMove={handleStagePointerMove}
       onPointerUp={handleStagePointerUp}
-      onPointerCancel={forceResetInteraction}
-      onLostPointerCapture={forceResetInteraction}
+      onPointerCancel={(e) => {
+        releaseCapturedPointer(e.currentTarget, e.pointerId);
+        forceResetInteraction();
+      }}
+      onLostPointerCapture={() => {
+        capturedPointerRef.current = null;
+        forceResetInteraction();
+      }}
       onContextMenu={(e) => {
+        if (activeTool === 'cut') {
+          e.preventDefault();
+          e.stopPropagation();
+          setTrimPreview(null);
+          setCutShiftHeld(false);
+          cutShiftHeldRef.current = false;
+          forceResetInteraction();
+          onSwitchToSelect();
+          return;
+        }
+        if (activeTool === 'fill') {
+          e.preventDefault();
+          e.stopPropagation();
+          setFillPreview(null);
+          setFillOpenClickNotice(false);
+          forceResetInteraction();
+          onSwitchToSelect();
+          return;
+        }
         if (tryOpenSelectionContextMenu(e)) {
           return;
         }
@@ -5789,6 +6463,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                     activeTool === 'pen' ||
                     activeTool === 'eraser' ||
                     activeTool === 'cut' ||
+                    activeTool === 'fill' ||
                     Boolean(pendingTableSize) ||
                     Boolean(pendingMarkerKind)
                   }
@@ -5879,6 +6554,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                         activeTool === 'pen' ||
                         activeTool === 'eraser' ||
                         activeTool === 'cut' ||
+                        activeTool === 'fill' ||
                         Boolean(pendingTableSize) ||
                         Boolean(pendingMarkerKind)
                       }
@@ -6031,6 +6707,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             activeTool === 'pen' ||
             activeTool === 'eraser' ||
             activeTool === 'cut' ||
+            activeTool === 'fill' ||
             Boolean(pendingTableSize) ||
             Boolean(pendingMarkerKind)
           }
@@ -6078,7 +6755,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           onRepairTableObject={onRepairTableObject}
           onCommitTableWithSnapshot={stableCommitTableWithSnapshot}
           clearTableCellSelectionVersion={clearTableCellSelectionVersion}
+          externalTableSelectedCells={externalTableSelectedCells}
+          tableFormatPainterActive={tableFormatPainterActive}
+          canPasteTableCells={canPasteTableCells}
           onTableSelectedCellsChange={onTableSelectedCellsChange}
+          onTableCutCells={onTableCutCells}
+          onTableCopyCells={onTableCopyCells}
+          onTablePasteCells={onTablePasteCells}
+          onToggleTableFormatPainter={onToggleTableFormatPainter}
+          onTableApplyFormatPainter={onTableApplyFormatPainter}
           onConvertDocumentToTable={onConvertDocumentToTable}
           onDimOverrideDraftChange={setDimOverrideDraft}
           onUndo={onUndo}
@@ -6506,6 +7191,35 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                   );
                 })()}
 
+              {handlesEnabled &&
+                obj.type === 'shape' &&
+                obj.shapeKind === 'arc' &&
+                (() => {
+                  const arcGeom = getArcGeometryWorld(obj);
+                  if (arcGeom.chordLength < 2 || arcGeom.sweepDeg >= 359.5) return null;
+                  return (
+                    <div className="absolute inset-0 pointer-events-none">
+                      <div
+                        onPointerDown={(e) => handleArcSagittaDown(e, obj)}
+                        title="Arrastrar para ajustar curvatura y radio del arco manteniendo sus extremos"
+                        style={{
+                          left: arcGeom.midLocal.x,
+                          top: arcGeom.midLocal.y,
+                          width: 18,
+                          height: 18,
+                          transform: `translate(-50%, -50%) scale(${invZ})`,
+                        }}
+                        className="pointer-events-auto absolute flex items-center justify-center cursor-move group/hdl"
+                      >
+                        <span
+                          className="w-[10px] h-[10px] rounded-full bg-[#0284c7] border-[1.5px] border-white transition-transform group-hover/hdl:scale-125"
+                          style={{ boxShadow: '0 0 0 1px #0f172a, 0 1px 3px rgba(0,0,0,0.35)' }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
+
               {showLineHandles && obj.type === 'line' && (
                 <div className="absolute inset-0 pointer-events-none">
                   <div
@@ -6831,56 +7545,27 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           />
         )}
 
-        {/* CAD Cutting Blade Preview (drag cut) */}
-        {interaction.mode === 'draw-cut' && interaction.currentWorld && (
-          <svg
-            data-export-ignore="true"
-            className="overflow-visible pointer-events-none absolute top-0 left-0 z-40"
-            width={1}
-            height={1}
-          >
-            <line
-              x1={interaction.startWorld.x}
-              y1={interaction.startWorld.y}
-              x2={interaction.currentWorld.x}
-              y2={interaction.currentWorld.y}
-              stroke="#ef4444"
-              strokeWidth={2.2 / board.viewport.zoom}
-              strokeDasharray={`${6 / board.viewport.zoom} ${4 / board.viewport.zoom}`}
-              strokeLinecap="round"
-            />
-            {bladePreview?.intersections.map((pt, i) => (
-              <g key={i}>
-                <circle
-                  cx={pt.x}
-                  cy={pt.y}
-                  r={5 / board.viewport.zoom}
-                  fill="#ef4444"
-                  stroke="#ffffff"
-                  strokeWidth={1.5 / board.viewport.zoom}
-                />
-              </g>
-            ))}
-          </svg>
-        )}
-
-        {/* Trim Hover Preview */}
+        {/* Previsualización CAD de Recortar / Extender */}
         {activeTool === 'cut' && interaction.mode === 'none' && trimPreview && (
           <svg
             data-export-ignore="true"
             className="overflow-visible pointer-events-none absolute top-0 left-0 z-40"
             width={1}
             height={1}
+            shapeRendering="geometricPrecision"
           >
-            {trimPreview.highlightPolygon && (
-              <polygon
-                points={trimPreview.highlightPolygon
-                  .map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-                  .join(' ')}
-                fill="rgba(239, 68, 68, 0.22)"
-                stroke="#ef4444"
-                strokeWidth={2.5 / board.viewport.zoom}
-                strokeDasharray={`${6 / board.viewport.zoom} ${4 / board.viewport.zoom}`}
+            {trimPreview.highlightArc && (
+              <path
+                d={buildWorldArcSvgPath(trimPreview.highlightArc)}
+                fill="none"
+                stroke={trimPreview.mode === 'extend' ? '#0284c7' : '#ef4444'}
+                strokeWidth={3.6 / board.viewport.zoom}
+                strokeDasharray={
+                  trimPreview.mode === 'extend'
+                    ? `${6 / board.viewport.zoom} ${4 / board.viewport.zoom}`
+                    : undefined
+                }
+                strokeLinecap="round"
               />
             )}
             {trimPreview.highlightSegments.map(([a, b], i) => (
@@ -6890,8 +7575,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 y1={a.y}
                 x2={b.x}
                 y2={b.y}
-                stroke="#ef4444"
-                strokeWidth={3.5 / board.viewport.zoom}
+                stroke={trimPreview.mode === 'extend' ? '#0284c7' : '#ef4444'}
+                strokeWidth={3.6 / board.viewport.zoom}
+                strokeDasharray={
+                  trimPreview.mode === 'extend'
+                    ? `${6 / board.viewport.zoom} ${4 / board.viewport.zoom}`
+                    : undefined
+                }
                 strokeLinecap="round"
               />
             ))}
@@ -6901,13 +7591,41 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 cx={pt.x}
                 cy={pt.y}
                 r={5 / board.viewport.zoom}
-                fill="#f97316"
+                fill={trimPreview.mode === 'extend' ? '#10b981' : '#f97316'}
                 stroke="#ffffff"
                 strokeWidth={1.5 / board.viewport.zoom}
               />
             ))}
           </svg>
         )}
+
+        {/* Previsualización de área cerrada para Relleno / Sombreado (Hatch) */}
+        {activeTool === 'fill' &&
+          interaction.mode === 'none' &&
+          fillPreview?.status === 'closed' &&
+          fillPreview.face && (
+            <svg
+              data-export-ignore="true"
+              className="overflow-visible pointer-events-none absolute top-0 left-0 z-40"
+              width={1}
+              height={1}
+              shapeRendering="geometricPrecision"
+            >
+              <path
+                d={buildPolygonWithHolesSvgPath(
+                  fillPreview.face.polygon,
+                  fillPreview.face.holes
+                )}
+                fillRule="evenodd"
+                fill="var(--ui-accent)"
+                fillOpacity={0.22}
+                stroke="var(--ui-accent)"
+                strokeWidth={2 / Math.max(0.1, board.viewport.zoom)}
+                strokeDasharray={`${6 / Math.max(0.1, board.viewport.zoom)} ${3 / Math.max(0.1, board.viewport.zoom)}`}
+                strokeLinejoin="round"
+              />
+            </svg>
+          )}
 
         {/* V1.11.8-11: Capa temporal de guías de alineación durante el arrastre (actualización directa vía refs) */}
         <svg
@@ -6970,17 +7688,151 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         </div>
       )}
 
-      {/* CAD Cut Tool Hint */}
+      {/* Barra contextual de herramienta Cortar / Extender (adaptada al tema activo) */}
       {activeTool === 'cut' && !areaExportMode && !arrayPickMode && (
         <div
           data-export-ignore="true"
-          className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-900/95 text-white text-xs px-3.5 py-1.5 rounded-lg shadow-lg flex items-center gap-3 z-30 border border-slate-700 pointer-events-none whitespace-nowrap"
+          onPointerDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.stopPropagation()}
+          style={{
+            backgroundColor: 'var(--ui-surface)',
+            borderColor: 'var(--ui-border)',
+            color: 'var(--ui-text)',
+          }}
+          className="pointer-events-auto absolute bottom-3 left-1/2 -translate-x-1/2 text-[11px] px-2.5 py-1.5 rounded-xl shadow-lg flex items-center gap-2.5 z-30 border whitespace-nowrap"
         >
-          <span>
-            Herramienta Cortar: arrastra una línea sobre figuras o líneas para dividirlas · Clic sobre un tramo entre intersecciones para recortar
+          <span className="font-semibold">
+            {cutShiftHeld ? 'Alargar (Shift)' : 'Cortar (CAD)'}
+          </span>
+          <div
+            style={{
+              backgroundColor: 'var(--ui-surface-alt)',
+              borderColor: 'var(--ui-border)',
+            }}
+            className="flex items-center p-0.5 rounded-lg border gap-0.5"
+          >
+            <button
+              type="button"
+              onClick={() => onUpdateToolOptions?.({ cutExtendBoundaries: true })}
+              style={
+                (toolOptions.cutExtendBoundaries ?? true)
+                  ? {
+                      backgroundColor: 'var(--ui-accent)',
+                      color: 'var(--ui-accent-btn-text)',
+                    }
+                  : { color: 'var(--ui-text-muted)' }
+              }
+              className="px-2 py-0.5 rounded text-[11px] font-medium transition"
+              title="Proyectar aristas de corte hasta sus cruces imaginarios"
+            >
+              Extender
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateToolOptions?.({ cutExtendBoundaries: false })}
+              style={
+                !(toolOptions.cutExtendBoundaries ?? true)
+                  ? {
+                      backgroundColor: 'var(--ui-accent)',
+                      color: 'var(--ui-accent-btn-text)',
+                    }
+                  : { color: 'var(--ui-text-muted)' }
+              }
+              className="px-2 py-0.5 rounded text-[11px] font-medium transition"
+              title="Recortar o alargar solo con intersecciones físicas reales"
+            >
+              No extender
+            </button>
+          </div>
+          <span style={{ color: 'var(--ui-text-muted)' }}>
+            Clic o arrastra · Shift+clic alarga · Esc o clic derecho para salir
           </span>
         </div>
       )}
+
+      {/* Barra contextual de herramienta Relleno / Sombreado técnico (adaptada al tema activo) */}
+      {activeTool === 'fill' && !areaExportMode && !arrayPickMode && (() => {
+        const activeFillCfg = normalizeFillConfig(toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG);
+        const setModeQuick = (mode: 'solid' | 'gradient' | 'hatch') => {
+          onUpdateToolOptions?.({
+            fillOptions: {
+              ...activeFillCfg,
+              mode,
+            },
+          });
+        };
+        const showOpenNotice = fillOpenClickNotice || fillPreview?.status === 'open';
+        return (
+          <div
+            data-export-ignore="true"
+            onPointerDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.stopPropagation()}
+            style={{
+              backgroundColor: 'var(--ui-surface)',
+              borderColor: 'var(--ui-border)',
+              color: 'var(--ui-text)',
+            }}
+            className="pointer-events-auto absolute bottom-3 left-1/2 -translate-x-1/2 text-[11px] px-2.5 py-1.5 rounded-xl shadow-lg flex items-center gap-2.5 z-30 border whitespace-nowrap"
+          >
+            <span className="font-semibold flex items-center gap-1.5">
+              <PaintBucket className="w-3.5 h-3.5" style={{ color: 'var(--ui-accent)' }} />
+              <span>Relleno / Sombreado</span>
+            </span>
+            <div
+              style={{
+                backgroundColor: 'var(--ui-surface-alt)',
+                borderColor: 'var(--ui-border)',
+              }}
+              className="flex items-center p-0.5 rounded-lg border gap-0.5"
+            >
+              {(
+                [
+                  { id: 'solid', label: 'Sólido' },
+                  { id: 'gradient', label: 'Degradado' },
+                  { id: 'hatch', label: 'Achurado' },
+                ] as const
+              ).map((m) => {
+                const effectiveMode = activeFillCfg.mode === 'none' ? 'solid' : activeFillCfg.mode;
+                const active = effectiveMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setModeQuick(m.id)}
+                    style={
+                      active
+                        ? {
+                            backgroundColor: 'var(--ui-accent)',
+                            color: 'var(--ui-accent-btn-text)',
+                          }
+                        : { color: 'var(--ui-text-muted)' }
+                    }
+                    className="px-2 py-0.5 rounded text-[11px] font-medium transition cursor-pointer"
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+            {showOpenNotice ? (
+              <span
+                className="text-[11px] font-medium px-2 py-0.5 rounded border"
+                style={{
+                  borderColor: 'var(--ui-border)',
+                  backgroundColor: 'var(--ui-surface-alt)',
+                  color: 'var(--ui-text-muted)',
+                }}
+              >
+                Contorno abierto: no se detectó un área cerrada
+              </span>
+            ) : (
+              <span style={{ color: 'var(--ui-text-muted)' }}>
+                Clic dentro de un área cerrada · Esc o clic derecho para salir
+              </span>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Area Export Interactive Crop Overlay */}
       {areaExportMode && (

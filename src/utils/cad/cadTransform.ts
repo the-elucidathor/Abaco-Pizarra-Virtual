@@ -362,7 +362,16 @@ function mirrorSingleObject(
         }
       }
       const rebuilt = buildShapeObjectFromWorldPolygon(obj, reflectedVerts, newId, zIndex);
-      return { ...rebuilt, layerId, locked: false };
+      const reflectedHoles =
+        obj.customHoles && obj.customHoles.length > 0
+          ? obj.customHoles.map((hole) =>
+              hole.map((hv) => {
+                const ref = reflectPointAcrossLine(localToWorld(hv, obj), axisA, axisB);
+                return { x: ref.x - rebuilt.x, y: ref.y - rebuilt.y };
+              })
+            )
+          : undefined;
+      return { ...rebuilt, layerId, locked: false, customHoles: reflectedHoles };
     }
   }
 
@@ -1484,7 +1493,16 @@ export function scaleCanvasObjectInBox(
     const geom = getShapeEditableGeometry(initObj);
     if (geom && geom.vertices.length >= 3) {
       const pts = geom.vertices.map((v) => mapPt(localToWorld(v, initObj)));
-      return buildShapeObjectFromWorldPolygon(initObj, pts, initObj.id, initObj.zIndex);
+      const rebuilt = buildShapeObjectFromWorldPolygon(initObj, pts, initObj.id, initObj.zIndex);
+      if (initObj.customHoles && initObj.customHoles.length > 0) {
+        rebuilt.customHoles = initObj.customHoles.map((hole) =>
+          hole.map((hv) => {
+            const mapped = mapPt(localToWorld(hv, initObj));
+            return { x: mapped.x - rebuilt.x, y: mapped.y - rebuilt.y };
+          })
+        );
+      }
+      return rebuilt;
     }
   }
 
@@ -1563,6 +1581,9 @@ export function scaleCanvasObjectInBox(
       height: nextH,
       rotation: nextRotation,
       customVertices: shapeObj.customVertices?.map((p) => ({ x: p.x * lsx, y: p.y * lsy })),
+      customHoles: shapeObj.customHoles?.map((hole) =>
+        hole.map((p) => ({ x: p.x * lsx, y: p.y * lsy }))
+      ),
       customPoints: shapeObj.customPoints?.map((p) => ({ x: p.x * lsx, y: p.y * lsy })),
     };
   }

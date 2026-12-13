@@ -87,9 +87,9 @@ export function buildCadPolyline(
     fillColor: closed ? ctx.toolOptions.shapeFillColor : 'transparent',
     strokeWidth: ctx.toolOptions.shapeStrokeWidth,
     strokeStyle,
-    // V1.11.9-11: Las polilíneas abiertas llevan puntas en su primer y último vértice
-    startCap: !isClosedPoly ? ctx.toolOptions.lineStartCap ?? 'none' : undefined,
-    endCap: !isClosedPoly ? ctx.toolOptions.lineEndCap ?? 'none' : undefined,
+    // V1.11.9-11 / V1.11.16: Las polilíneas abiertas usan sus propias puntas configurables
+    startCap: !isClosedPoly ? ctx.toolOptions.polylineStartCap ?? 'none' : undefined,
+    endCap: !isClosedPoly ? ctx.toolOptions.polylineEndCap ?? 'none' : undefined,
   };
 
   if (isClosedPoly) {

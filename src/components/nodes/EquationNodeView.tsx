@@ -13,12 +13,12 @@ import {
   type EditorHistoryBurstKind,
 } from '../../utils/editorHistory';
 import {
-  type CursorStep,
   type MathCursor,
   type MathSelectionRange,
   applyBackspaceAtCursor,
   applyDeleteAtCursor,
   applyTextInputAtCursor,
+  buildBidirectionalMathSelection,
   copyLatexTextToClipboard,
   decodePath,
   deleteLatexSelection,
@@ -34,6 +34,7 @@ import {
   stepCursorLeft,
   stepCursorRight,
   stepCursorVertical,
+  stepShiftSelection,
 } from '../../utils/latexEditorEngine';
 
 // V1.11.9-4: Límites compactos ajustados al contenido real renderizado para evitar cajas sobredimensionadas
@@ -98,13 +99,6 @@ interface EquationNodeViewProps {
 }
 
 const DEFAULT_CURSOR: MathCursor = { path: [], offset: 0 };
-
-function pathsEqual(a: CursorStep[], b: CursorStep[]): boolean {
-  return (
-    a.length === b.length &&
-    a.every((s, idx) => s.nodeIdx === b[idx].nodeIdx && s.slot === b[idx].slot)
-  );
-}
 
 // OPT: 2.6 — Evita re-renderizar ecuaciones KaTeX cuando no cambian sus props
 export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHandle, EquationNodeViewProps>(({
@@ -266,21 +260,47 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
     }
   }, [obj.latex, isEditing, cursor, selection, katexReady]);
 
-  // V1.11.9-4: Autoajuste ceñido al bloque KaTeX real evitando invadir ecuaciones vecinas
+  // V1.11.9-4 / V1.11.16: Autoajuste con holgura suficiente para fracciones, exponentes y huecos activos
   useLayoutEffect(() => {
     if (!isEditing || !katexWrapRef.current || !onAutoResize) return;
     const el = katexWrapRef.current;
-    const htmlNode = (el.querySelector('.katex-html') as HTMLElement | null) ?? el;
-    const rect = htmlNode.getBoundingClientRect();
     const wrapRect = el.getBoundingClientRect();
-    const contentW = wrapRect.width > 0 && rect.width > 0
-      ? Math.max(el.scrollWidth, Math.ceil((rect.width / Math.max(0.1, wrapRect.width)) * el.offsetWidth))
-      : el.scrollWidth;
-    const contentH = wrapRect.height > 0 && rect.height > 0
-      ? Math.max(el.scrollHeight, Math.ceil((rect.height / Math.max(0.1, wrapRect.height)) * el.offsetHeight))
-      : el.scrollHeight;
-    const rawW = Math.ceil(contentW + 8);
-    const rawH = Math.ceil(contentH + 4);
+    const scaleX = el.offsetWidth > 0 && wrapRect.width > 0 ? wrapRect.width / el.offsetWidth : 1;
+    const scaleY = el.offsetHeight > 0 && wrapRect.height > 0 ? wrapRect.height / el.offsetHeight : 1;
+
+    const katexRoot = (el.querySelector('.katex-html') as HTMLElement | null) ?? el;
+    const targets: HTMLElement[] = [katexRoot];
+    const slotEl = el.querySelector('.eq-active-slot') as HTMLElement | null;
+    const caretEl = el.querySelector('.eq-caret-marker') as HTMLElement | null;
+    if (slotEl) targets.push(slotEl);
+    if (caretEl) targets.push(caretEl);
+
+    let minLeft = Infinity;
+    let maxRight = -Infinity;
+    let minTop = Infinity;
+    let maxBottom = -Infinity;
+    for (const node of targets) {
+      const r = node.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      minLeft = Math.min(minLeft, r.left);
+      maxRight = Math.max(maxRight, r.right);
+      minTop = Math.min(minTop, r.top);
+      maxBottom = Math.max(maxBottom, r.bottom);
+    }
+
+    const measuredRectW =
+      Number.isFinite(minLeft) && Number.isFinite(maxRight)
+        ? Math.ceil((maxRight - minLeft) / Math.max(0.1, scaleX))
+        : 0;
+    const measuredRectH =
+      Number.isFinite(minTop) && Number.isFinite(maxBottom)
+        ? Math.ceil((maxBottom - minTop) / Math.max(0.1, scaleY))
+        : 0;
+
+    const contentW = Math.max(el.scrollWidth, el.offsetWidth, measuredRectW);
+    const contentH = Math.max(el.scrollHeight, el.offsetHeight, measuredRectH);
+    const rawW = Math.ceil(contentW + 24);
+    const rawH = Math.ceil(contentH + 16);
     const neededW = Math.min(MAX_EQ_WIDTH, Math.max(MIN_EQ_WIDTH, rawW));
     const neededH = Math.min(MAX_EQ_HEIGHT, Math.max(MIN_EQ_HEIGHT, rawH));
     if (Math.abs(neededW - obj.width) > 2 || Math.abs(neededH - obj.height) > 2) {
@@ -288,9 +308,9 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
     }
   }, [html, isEditing, obj.fontSize, obj.width, obj.height, onAutoResize]);
 
-  // V1.11.8-7d: Resuelve punto del AST bajo coordenadas de puntero para clic y arrastre de subselección
+  // V1.11.8-7d / V1.11.16: Resuelve punto del AST bajo coordenadas de puntero para clic y arrastre bidireccional
   const resolveAtomPoint = useCallback(
-    (clientX: number, clientY: number): MathCursor | null => {
+    (clientX: number, clientY: number, isDrag = false): MathCursor | null => {
       const container = katexWrapRef.current;
       if (!container) return null;
       const htmlRoot = container.querySelector('.katex-html');
@@ -340,6 +360,15 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
       const isSlot = matchedEl.getAttribute('data-s') === '1';
 
       if (isSlot) {
+        if (isDrag) {
+          const ast = parseLatexToAst(obj.latex);
+          const seq = getSeqAtPath(ast, path);
+          if (seq && !(seq.length === 1 && seq[0].kind === 'slot')) {
+            const rect = matchedEl.getBoundingClientRect();
+            const goAfter = clientX >= rect.left + rect.width / 2;
+            return { path, offset: goAfter ? idx + 1 : idx };
+          }
+        }
         return { path, offset: idx };
       }
 
@@ -350,25 +379,16 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
     [obj.latex]
   );
 
-  // V1.11.8-7d: Arrastre de ratón dentro de la ecuación para seleccionar rango parcial
+  // V1.11.8-7d / V1.11.16: Arrastre bidireccional (izquierda↔derecha) dentro de la ecuación
   useEffect(() => {
     if (!isEditing) return;
     const handleWindowMouseMove = (ev: MouseEvent) => {
       if (!dragSelectingRef.current || !dragAnchorRef.current) return;
-      const pt = resolveAtomPoint(ev.clientX, ev.clientY);
+      const pt = resolveAtomPoint(ev.clientX, ev.clientY, true);
       if (!pt) return;
-      const anchor = dragAnchorRef.current;
-      if (!pathsEqual(anchor.path, pt.path)) return;
-      if (pt.offset !== anchor.offset) {
-        onSelectionChange?.({
-          path: anchor.path,
-          start: Math.min(anchor.offset, pt.offset),
-          end: Math.max(anchor.offset, pt.offset),
-        });
-        onCursorChange?.(pt);
-      } else {
-        onSelectionChange?.(null);
-      }
+      const res = buildBidirectionalMathSelection(obj.latex, dragAnchorRef.current, pt);
+      onSelectionChange?.(res.selection);
+      onCursorChange?.(res.cursor);
     };
     const handleWindowMouseUp = () => {
       dragSelectingRef.current = false;
@@ -379,7 +399,7 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('mouseup', handleWindowMouseUp);
     };
-  }, [isEditing, resolveAtomPoint, onCursorChange, onSelectionChange]);
+  }, [isEditing, obj.latex, resolveAtomPoint, onCursorChange, onSelectionChange]);
 
   const handleSurfaceMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -391,17 +411,14 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
       // noop
     }
     internalHistoryRef.current.breakBurst();
-    const pt = resolveAtomPoint(e.clientX, e.clientY);
+    const pt = resolveAtomPoint(e.clientX, e.clientY, false);
     if (!pt) return;
 
-    if (e.shiftKey && pathsEqual(cursor.path, pt.path) && pt.offset !== cursor.offset) {
+    if (e.shiftKey) {
       dragAnchorRef.current = cursor;
-      onSelectionChange?.({
-        path: cursor.path,
-        start: Math.min(cursor.offset, pt.offset),
-        end: Math.max(cursor.offset, pt.offset),
-      });
-      onCursorChange?.(pt);
+      const res = buildBidirectionalMathSelection(obj.latex, cursor, pt);
+      onSelectionChange?.(res.selection);
+      onCursorChange?.(res.cursor);
       return;
     }
 
@@ -529,53 +546,22 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
       return;
     }
 
-    // V1.11.8-7d: Shift+Izquierda / Shift+Derecha extiende subselección en el nivel actual
+    // V1.11.8-7d / V1.11.16: Shift+Izquierda / Shift+Derecha bidireccional incluso entre contenedores anidados
     if (e.key === 'ArrowLeft' && e.shiftKey) {
       e.preventDefault();
       internalHistoryRef.current.breakBurst();
-      const nextOffset = Math.max(0, cursor.offset - 1);
-      const anchorOffset =
-        selection && pathsEqual(selection.path, cursor.path)
-          ? cursor.offset === selection.end
-            ? selection.start
-            : selection.end
-          : cursor.offset;
-      if (nextOffset !== anchorOffset) {
-        onSelectionChange?.({
-          path: cursor.path,
-          start: Math.min(anchorOffset, nextOffset),
-          end: Math.max(anchorOffset, nextOffset),
-        });
-      } else {
-        onSelectionChange?.(null);
-      }
-      onCursorChange?.({ path: cursor.path, offset: nextOffset });
+      const res = stepShiftSelection(obj.latex, cursor, selection, 'left');
+      onSelectionChange?.(res.selection);
+      onCursorChange?.(res.cursor);
       return;
     }
 
     if (e.key === 'ArrowRight' && e.shiftKey) {
       e.preventDefault();
       internalHistoryRef.current.breakBurst();
-      const ast = parseLatexToAst(obj.latex);
-      const seq = getSeqAtPath(ast, cursor.path);
-      const maxLen = seq ? seq.length : 0;
-      const nextOffset = Math.min(maxLen, cursor.offset + 1);
-      const anchorOffset =
-        selection && pathsEqual(selection.path, cursor.path)
-          ? cursor.offset === selection.end
-            ? selection.start
-            : selection.end
-          : cursor.offset;
-      if (nextOffset !== anchorOffset) {
-        onSelectionChange?.({
-          path: cursor.path,
-          start: Math.min(anchorOffset, nextOffset),
-          end: Math.max(anchorOffset, nextOffset),
-        });
-      } else {
-        onSelectionChange?.(null);
-      }
-      onCursorChange?.({ path: cursor.path, offset: nextOffset });
+      const res = stepShiftSelection(obj.latex, cursor, selection, 'right');
+      onSelectionChange?.(res.selection);
+      onCursorChange?.(res.cursor);
       return;
     }
 
@@ -677,7 +663,7 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
   if (!isEditing) {
     return (
       <div
-        className={`w-full h-full flex items-center justify-center px-1 py-0.5 rounded-md overflow-visible select-none katex-canvas-node ${
+        className={`w-full h-full flex items-center justify-center px-1.5 py-1 rounded-md overflow-visible select-none katex-canvas-node ${
           obj.backgroundColor === 'transparent'
             ? 'border border-transparent'
             : 'border border-slate-200/80 dark:border-slate-700/80 shadow-xs'
@@ -702,10 +688,10 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
     );
   }
 
-  // V1.11.8-7b & 7e / V1.11.9-4: Edición transparente ceñida al contenido real
+  // V1.11.8-7b & 7e / V1.11.9-4 / V1.11.16: Edición transparente con holgura para fracciones y huecos activos
   return (
     <div
-      className={`relative w-full h-full flex items-center justify-center px-1 py-0.5 rounded-md overflow-visible select-none katex-canvas-node border border-blue-600 shadow-[0_0_0_1px_rgba(37,99,235,0.22)] ${
+      className={`relative w-full h-full flex items-center justify-center px-2.5 py-1.5 rounded-md overflow-visible select-none katex-canvas-node border border-blue-600 shadow-[0_0_0_1px_rgba(37,99,235,0.22)] ${
         isDragging ? 'opacity-65' : ''
       }`}
       style={{
@@ -777,7 +763,9 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
       <div
         data-scrollable-content="true"
         style={{ overscrollBehavior: 'contain' }}
-        className="w-full h-full flex overflow-auto canvas-no-scrollbar cursor-text"
+        className={`w-full h-full flex ${
+          obj.width >= MAX_EQ_WIDTH || obj.height >= MAX_EQ_HEIGHT ? 'overflow-auto' : 'overflow-visible'
+        } canvas-no-scrollbar cursor-text`}
         onMouseDown={handleSurfaceMouseDown}
         onClick={(e) => e.stopPropagation()}
       >

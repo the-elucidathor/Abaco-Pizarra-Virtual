@@ -1,5 +1,5 @@
 // OPT: 1.1 — Carga diferida de html-to-image y jspdf únicamente al exportar PNG/PDF
-import type { CanvasObject, WhiteboardProject } from '../types/whiteboard';
+import type { CanvasObject, TableObject, WhiteboardProject } from '../types/whiteboard';
 import { pxToMm } from './boardSizes';
 import { ensureKatexLoaded, isKatexLoaded } from './katexLoader';
 import type {
@@ -8,6 +8,11 @@ import type {
   PdfRasterCaptureOptions,
   PdfRasterCaptureResult,
 } from './pdfVectorExporter';
+import {
+  doesRowMatchTableFilters,
+  evaluateCellConditionalStyle,
+  normalizarTabla,
+} from './tableUtils';
 import { APP_VERSION } from '../version';
 
 export type { PdfExportContext };
@@ -1206,3 +1211,184 @@ export async function downloadProjectFile(project: WhiteboardProject): Promise<v
   downloadDataUrl(url, `${safeName}.pizarra`);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+function parseHexToRgb(hex: string | undefined, fallback: [number, number, number]): [number, number, number] {
+  if (!hex || typeof hex !== 'string') return fallback;
+  const h = hex.trim();
+  const m6 = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(h);
+  if (m6) {
+    return [parseInt(m6[1], 16), parseInt(m6[2], 16), parseInt(m6[3], 16)];
+  }
+  const m3 = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(h);
+  if (m3) {
+    return [parseInt(m3[1] + m3[1], 16), parseInt(m3[2] + m3[2], 16), parseInt(m3[3] + m3[3], 16)];
+  }
+  return fallback;
+}
+
+// V1.11.16: Exportación vectorial directa de tabla (o rango) a PDF respetando orientación, márgenes y escala
+export async function exportTableToPdf(
+  rawTable: TableObject,
+  filename: string
+): Promise<void> {
+  const table = normalizarTabla(rawTable);
+  const cfg = table.printConfig || {
+    orientation: 'portrait' as const,
+    marginMm: 12,
+    printArea: 'all' as const,
+    scalingMode: 'fit-width' as const,
+  };
+  const orientation = cfg.orientation === 'landscape' ? 'landscape' : 'portrait';
+  const marginMm = Math.max(0, Math.min(40, cfg.marginMm ?? 12));
+  const JsPDF = await loadJsPDF();
+  const pdf = new JsPDF({
+    orientation,
+    unit: 'mm',
+    format: 'letter',
+    compress: true,
+  });
+
+  const pageW = pdf.internal.pageSize.getWidth();
+  const pageH = pdf.internal.pageSize.getHeight();
+  const printableW = Math.max(30, pageW - marginMm * 2);
+  const printableH = Math.max(30, pageH - marginMm * 2);
+
+  const hiddenCols = new Set(table.hiddenCols || []);
+  const hiddenRows = new Set(table.hiddenRows || []);
+
+  const rMin =
+    cfg.printArea === 'range' && cfg.printRange
+      ? Math.max(0, Math.min(table.rows - 1, cfg.printRange.r1))
+      : 0;
+  const rMax =
+    cfg.printArea === 'range' && cfg.printRange
+      ? Math.max(rMin, Math.min(table.rows - 1, cfg.printRange.r2))
+      : table.rows - 1;
+  const cMin =
+    cfg.printArea === 'range' && cfg.printRange
+      ? Math.max(0, Math.min(table.cols - 1, cfg.printRange.c1))
+      : 0;
+  const cMax =
+    cfg.printArea === 'range' && cfg.printRange
+      ? Math.max(cMin, Math.min(table.cols - 1, cfg.printRange.c2))
+      : table.cols - 1;
+
+  const visCols: number[] = [];
+  for (let c = cMin; c <= cMax; c++) {
+    if (!hiddenCols.has(c)) visCols.push(c);
+  }
+  const visRows: number[] = [];
+  for (let r = rMin; r <= rMax; r++) {
+    if (!hiddenRows.has(r) && doesRowMatchTableFilters(table, r)) {
+      visRows.push(r);
+    }
+  }
+  if (visCols.length === 0 || visRows.length === 0) {
+    pdf.save(filename);
+    return;
+  }
+
+  const totalPxW = visCols.reduce((s, c) => s + (table.colWidths[c] ?? 100), 0);
+  const nativeWmm = pxToMm(totalPxW);
+  const scale =
+    cfg.scalingMode === 'fit-width' && nativeWmm > 0
+      ? Math.min(1.5, printableW / nativeWmm)
+      : 1;
+  const pxToScaledMm = (px: number) => pxToMm(px) * scale;
+
+  const colOffsetsMm: number[] = [0];
+  let accW = 0;
+  for (const c of visCols) {
+    accW += pxToScaledMm(table.colWidths[c] ?? 100);
+    colOffsetsMm.push(accW);
+  }
+
+  let cursorY = marginMm;
+  if (table.name) {
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(11);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text(table.name, marginMm, cursorY + 4);
+    cursorY += 7;
+  }
+
+  for (let vr = 0; vr < visRows.length; vr++) {
+    const r = visRows[vr];
+    const rowHmm = Math.max(5, pxToScaledMm(table.rowHeights[r] ?? 32));
+    if (cursorY + rowHmm > pageH - marginMm && vr > 0) {
+      pdf.addPage();
+      cursorY = marginMm;
+    }
+
+    for (let vc = 0; vc < visCols.length; vc++) {
+      const c = visCols[vc];
+      const cell = table.cells[r]?.[c];
+      if (!cell || cell.mergedInto) continue;
+
+      const x = marginMm + colOffsetsMm[vc];
+      let w = colOffsetsMm[vc + 1] - colOffsetsMm[vc];
+      const spanC = Math.max(1, cell.colSpan ?? 1);
+      for (let dc = 1; dc < spanC && vc + dc < visCols.length; dc++) {
+        w += colOffsetsMm[vc + dc + 1] - colOffsetsMm[vc + dc];
+      }
+      let h = rowHmm;
+      const spanR = Math.max(1, cell.rowSpan ?? 1);
+      for (let dr = 1; dr < spanR && vr + dr < visRows.length; dr++) {
+        h += Math.max(5, pxToScaledMm(table.rowHeights[visRows[vr + dr]] ?? 32));
+      }
+
+      const cond = evaluateCellConditionalStyle(table, r, c);
+      const isHdr = table.hasHeaderRow && r === 0;
+      const fillHex =
+        cond?.backgroundColor ||
+        (cell.backgroundColor && cell.backgroundColor !== 'transparent'
+          ? cell.backgroundColor
+          : isHdr
+          ? '#e2e8f0'
+          : undefined);
+
+      if (fillHex) {
+        const rgb = parseHexToRgb(fillHex, [241, 245, 249]);
+        pdf.setFillColor(rgb[0], rgb[1], rgb[2]);
+        pdf.rect(x, cursorY, w, h, 'F');
+      }
+
+      if (table.showGridlines !== false) {
+        pdf.setDrawColor(148, 163, 184);
+        pdf.setLineWidth(0.2);
+        pdf.rect(x, cursorY, w, h, 'S');
+      }
+
+      const firstRun = cell.paragraphs?.[0]?.runs?.[0];
+      const fsPx = firstRun?.fontSize ?? table.fontSize ?? 12;
+      const bold = Boolean(cond?.bold ?? firstRun?.bold ?? isHdr);
+      const italic = Boolean(firstRun?.italic);
+      const textRgb = parseHexToRgb(cond?.textColor || firstRun?.color || table.color, [15, 23, 42]);
+      const fontPt = Math.max(5, Math.min(28, fsPx * 0.75 * scale));
+
+      pdf.setFont('helvetica', bold && italic ? 'bolditalic' : bold ? 'bold' : italic ? 'italic' : 'normal');
+      pdf.setFontSize(fontPt);
+      pdf.setTextColor(textRgb[0], textRgb[1], textRgb[2]);
+
+      const txt = cell.content || '';
+      if (txt) {
+        const lines = pdf.splitTextToSize(txt, Math.max(4, w - 2.5)) as string[];
+        const align = cell.align === 'center' ? 'center' : cell.align === 'right' ? 'right' : 'left';
+        const tx =
+          align === 'center' ? x + w / 2 : align === 'right' ? x + w - 1.5 : x + 1.5;
+        let ty = cursorY + Math.min(h - 1, fontPt * 0.42 + 1.5);
+        for (const ln of lines) {
+          if (ty > cursorY + h - 0.5) break;
+          pdf.text(ln, tx, ty, { align });
+          ty += fontPt * 0.42;
+        }
+      }
+    }
+
+    cursorY += rowHmm;
+  }
+
+  void printableH;
+  pdf.save(filename);
+}
+

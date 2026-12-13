@@ -29,6 +29,7 @@ import {
   List,
   ListOrdered,
   Lock,
+  PaintBucket,
   Plus,
   Sliders,
   Trash2,
@@ -45,6 +46,7 @@ import type {
   DimensionObject,
   DocumentObject,
   EquationObject,
+  FillConfig,
   GraphObject,
   GroupRecord,
   ImageObject,
@@ -122,7 +124,17 @@ import {
 } from '../utils/boardSizes';
 import { CanvasColorPickerControl } from './CanvasColorPickerControl';
 import { ColorSwatchPicker } from './ColorSwatchPicker';
+import { FillStylePanel } from './FillStylePanel';
 import { FontSizeInput } from './FontSizeInput';
+import {
+  DEFAULT_FILL_CONFIG,
+  isFillableShapeObject,
+  normalizeFillConfig,
+  resolveEffectiveShapeFillConfig,
+  resolveShapeLayerColor,
+} from '../utils/fillUtils';
+import { getSelectionContextCapabilities } from '../utils/cad/cadContextActions';
+import { getEffectiveBoardColors } from '../utils/themePalette';
 import type { RichTextEditorHandle } from './RichTextEditor';
 import type { SpellcheckLanguage, TextAlign } from '../types/whiteboard';
 import {
@@ -197,6 +209,8 @@ interface RightInspectorProps {
   richTextSummary?: SelectionStyleSummary | null;
   // V1.11.10-12: Convertir hoja XLSX a tabla editable
   onConvertDocumentToTable?: (docId: string) => void;
+  // V1.11.16: Rellenar contorno cerrado desde selección/agrupación
+  onFillClosedSelection?: () => void;
 }
 
 const COLOR_SWATCHES = [
@@ -325,6 +339,26 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
   }
 
   const single = props.selectedObjects.length === 1 ? props.selectedObjects[0] : null;
+  const defaultInk = getEffectiveBoardColors(
+    props.settings.theme,
+    props.settings.canvasBgMode,
+    props.settings.canvasBgCustomColor,
+    props.settings.customThemeColors
+  ).defaultInk;
+  const applyFillConfigToShape = (shape: ShapeObject, nextCfg: FillConfig): ShapeObject => {
+    const normalized = normalizeFillConfig(nextCfg);
+    const effectiveColor =
+      normalized.mode === 'none'
+        ? 'transparent'
+        : normalized.useLayerColor
+        ? resolveShapeLayerColor(shape.layerId, props.board.layers, defaultInk)
+        : normalized.color;
+    return {
+      ...shape,
+      fillConfig: normalized,
+      fillColor: effectiveColor,
+    };
+  };
   const groupBox =
     !single && props.selectedObjects.length > 1
       ? getObjectsWorldBoundingBox(props.selectedObjects)
@@ -339,6 +373,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
       case 'stroke':
         return 'Trazo libre';
       case 'shape':
+        if (obj.isFillObject) return 'Relleno / Sombreado';
         return obj.shapeKind === 'custom-polygon'
           ? 'Figura (Polígono editado)'
           : `Figura (${obj.shapeKind})`;
@@ -529,19 +564,82 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
               </div>
             )}
 
-            {props.activeTool === 'cut' && (
-              <div className="space-y-2 pb-3 border-b border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                  Herramienta Cortar / Recortar
+            {props.activeTool === 'cut' && (() => {
+              const extendBoundaries = props.toolOptions.cutExtendBoundaries ?? true;
+              return (
+                <div className="space-y-2.5 pb-3 border-b border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    Herramienta Cortar / Alargar (CAD)
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium opacity-85">
+                      Límites de aristas
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => props.onUpdateToolOptions({ cutExtendBoundaries: true })}
+                        className={`px-2 py-1.5 rounded border text-xs font-medium transition-colors ${
+                          extendBoundaries
+                            ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                            : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        Extender
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => props.onUpdateToolOptions({ cutExtendBoundaries: false })}
+                        className={`px-2 py-1.5 rounded border text-xs font-medium transition-colors ${
+                          !extendBoundaries
+                            ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                            : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        No extender
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] opacity-80 leading-relaxed">
+                    <strong>Recortar:</strong> Haz clic o arrastra el cursor sobre varios tramos entre intersecciones para eliminarlos en una pasada.
+                  </p>
+                  <p className="text-[11px] opacity-80 leading-relaxed">
+                    <strong>Alargar (Shift + clic):</strong> Mantén <strong>Shift</strong> y haz clic cerca de un extremo para extenderlo hasta el límite más cercano.
+                  </p>
+                  <p className="text-[11px] opacity-70 leading-relaxed">
+                    La herramienta permanece activa hasta pulsar <strong>Esc</strong> o hacer clic derecho.
+                  </p>
                 </div>
-                <p className="text-[11px] opacity-80 leading-relaxed">
-                  <strong>1. Corte por línea:</strong> Arrastra de lado a lado sobre una figura o línea para dividirla en partes independientes.
-                </p>
-                <p className="text-[11px] opacity-80 leading-relaxed">
-                  <strong>2. Recorte en intersección:</strong> Haz clic sobre un tramo de línea o mitad de figura cruzada por otra línea para recortarla al instante.
-                </p>
-              </div>
-            )}
+              );
+            })()}
+
+            {props.activeTool === 'fill' && !single && props.selectedObjects.length === 0 && (() => {
+              const fillOpts = normalizeFillConfig(props.toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG);
+              return (
+                <div
+                  className="space-y-2.5 pb-3 border-b"
+                  style={{ borderColor: 'var(--ui-border)' }}
+                >
+                  <FillStylePanel
+                    title="Relleno y Sombreado (Hatch)"
+                    allowNone={false}
+                    config={fillOpts}
+                    layers={props.board.layers}
+                    activeLayerId={props.board.activeLayerId}
+                    defaultInk={defaultInk}
+                    customSwatches={props.settings.customColorSwatches}
+                    onUpdateCustomSwatches={updateCustomSwatches}
+                    onChange={(next) => props.onUpdateToolOptions({ fillOptions: next })}
+                  />
+                  <p className="text-[11px] opacity-75 leading-relaxed">
+                    Haz clic dentro de cualquier área cerrada (líneas, polilíneas, arcos o figuras visibles) para crear un relleno o sombreado técnico.
+                  </p>
+                  <p className="text-[10.5px] opacity-65 leading-relaxed">
+                    La herramienta permanece activa hasta pulsar <strong>Esc</strong> o hacer clic derecho.
+                  </p>
+                </div>
+              );
+            })()}
 
             {(props.activeTool === 'shape' ||
               props.activeTool === 'line' ||
@@ -555,16 +653,14 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                 const isLineToolPreDraw =
                   props.activeTool === 'line' || props.activeCadCommand === 'line';
                 const isLineOrPolylinePreDraw = isLineToolPreDraw || isPolylinePreDraw;
-                const preStartCap: LineEndpointCap =
-                  props.toolOptions.lineStartCap ??
-                  (isPolylinePreDraw
-                    ? 'none'
-                    : getDefaultCapsForLineKind(props.toolOptions.lineKind).startCap);
-                const preEndCap: LineEndpointCap =
-                  props.toolOptions.lineEndCap ??
-                  (isPolylinePreDraw
-                    ? 'none'
-                    : getDefaultCapsForLineKind(props.toolOptions.lineKind).endCap);
+                const preStartCap: LineEndpointCap = isPolylinePreDraw
+                  ? props.toolOptions.polylineStartCap ?? 'none'
+                  : props.toolOptions.lineStartCap ??
+                    getDefaultCapsForLineKind(props.toolOptions.lineKind).startCap;
+                const preEndCap: LineEndpointCap = isPolylinePreDraw
+                  ? props.toolOptions.polylineEndCap ?? 'none'
+                  : props.toolOptions.lineEndCap ??
+                    getDefaultCapsForLineKind(props.toolOptions.lineKind).endCap;
                 const effectivePreLineStyle = isLineToolPreDraw
                   ? resolveEffectiveLineStrokeStyle(
                       props.toolOptions.shapeStrokeStyle,
@@ -730,15 +826,17 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                             <option value="dotted">Punteado</option>
                           </select>
                         </div>
-                        {/* V1.11.9-11: Puntas de inicio y fin antes de insertar */}
+                        {/* V1.11.9-11 / V1.11.16: Puntas de inicio y fin antes de insertar */}
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-slate-600 dark:text-slate-400">Punta inicial</span>
                           <select
                             value={preStartCap}
                             onChange={(e) =>
-                              props.onUpdateToolOptions({
-                                lineStartCap: e.target.value as LineEndpointCap,
-                              })
+                              props.onUpdateToolOptions(
+                                isPolylinePreDraw
+                                  ? { polylineStartCap: e.target.value as LineEndpointCap }
+                                  : { lineStartCap: e.target.value as LineEndpointCap }
+                              )
                             }
                             className="max-w-[152px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
                           >
@@ -754,9 +852,11 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           <select
                             value={preEndCap}
                             onChange={(e) =>
-                              props.onUpdateToolOptions({
-                                lineEndCap: e.target.value as LineEndpointCap,
-                              })
+                              props.onUpdateToolOptions(
+                                isPolylinePreDraw
+                                  ? { polylineEndCap: e.target.value as LineEndpointCap }
+                                  : { lineEndCap: e.target.value as LineEndpointCap }
+                              )
                             }
                             className="max-w-[152px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
                           >
@@ -1287,6 +1387,24 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       </button>
                     </div>
 
+                    {props.onFillClosedSelection &&
+                      getSelectionContextCapabilities(props.selectedObjects).canFillClosedSelection && (
+                        <button
+                          type="button"
+                          onClick={props.onFillClosedSelection}
+                          style={{
+                            borderColor: 'var(--ui-border)',
+                            backgroundColor: 'var(--ui-surface-alt)',
+                            color: 'var(--ui-text)',
+                          }}
+                          className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded border text-[11px] font-medium hover:opacity-90 cursor-pointer"
+                          title="Detectar región cerrada en la selección y aplicar relleno o achurado"
+                        >
+                          <PaintBucket className="w-3.5 h-3.5" style={{ color: 'var(--ui-accent)' }} />
+                          <span>Rellenar contorno cerrado</span>
+                        </button>
+                      )}
+
                     {/* V1.11.8-3: Propiedades comunes aplicables en selección múltiple */}
                     {(() => {
                       const multiTargets =
@@ -1352,7 +1470,6 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
 
                       const fillObjs = multiTargets.filter(
                         (o) =>
-                          o.type === 'shape' ||
                           o.type === 'sticky' ||
                           o.type === 'equation' ||
                           o.type === 'graph' ||
@@ -1360,11 +1477,39 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       );
                       const fillIds = fillObjs.map((o) => o.id);
                       const commonFillColor = resolveUniform<string>(
-                        fillObjs.map((o) =>
-                          o.type === 'shape' ? o.fillColor : o.backgroundColor
-                        ),
+                        fillObjs.map((o) => o.backgroundColor),
                         (v) => v.trim().toLowerCase()
                       );
+                      const fillableShapeObjs = multiTargets.filter(
+                        (o): o is ShapeObject => o.type === 'shape' && isFillableShapeObject(o)
+                      );
+                      const fillableShapeIds = fillableShapeObjs.map((o) => o.id);
+                      const commonShapeFillConfig: FillConfig =
+                        fillableShapeObjs.length > 0
+                          ? resolveEffectiveShapeFillConfig(fillableShapeObjs[0])
+                          : DEFAULT_FILL_CONFIG;
+                      const isShapeFillModeMixed =
+                        fillableShapeObjs.length > 1 &&
+                        new Set(
+                          fillableShapeObjs.map((s) => resolveEffectiveShapeFillConfig(s).mode)
+                        ).size > 1;
+                      const applyMultiShapeFillConfig = (
+                        nextCfg: FillConfig,
+                        recordHistory = true
+                      ) => {
+                        try {
+                          props.onUpdateObjects(
+                            fillableShapeIds,
+                            (o) =>
+                              o.type === 'shape' && isFillableShapeObject(o)
+                                ? applyFillConfigToShape(o, nextCfg)
+                                : o,
+                            recordHistory
+                          );
+                        } catch {
+                          // noop
+                        }
+                      };
                       const applyMultiFillColor = (color: string, recordHistory = true) => {
                         try {
                           props.onUpdateObjects(
@@ -1462,6 +1607,65 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                                 ? { ...o, strokeWidth: clampedW }
                                 : o,
                             recordHistory
+                          );
+                        } catch {
+                          // noop
+                        }
+                      };
+
+                      // V1.11.16: Tipo / patrón de línea común para selección múltiple y grupos
+                      const lineStyleObjs = multiTargets.filter(
+                        (o) =>
+                          o.type === 'shape' ||
+                          o.type === 'line' ||
+                          o.type === 'stroke' ||
+                          o.type === 'dimension'
+                      );
+                      const lineStyleIds = lineStyleObjs.map((o) => o.id);
+                      const commonLineStyle = resolveUniform<StrokeStyle>(
+                        lineStyleObjs.map((o) => {
+                          if (o.type === 'line') {
+                            return resolveEffectiveLineStrokeStyle(o.strokeStyle, o.lineKind);
+                          }
+                          if (o.type === 'dimension') {
+                            return o.dimStrokeStyle ?? 'solid';
+                          }
+                          return o.strokeStyle ?? 'solid';
+                        })
+                      );
+                      const applyMultiLineStyle = (nextVal: StrokeStyle | 'by-layer') => {
+                        try {
+                          const targetStyle: StrokeStyle = nextVal === 'by-layer' ? 'solid' : nextVal;
+                          props.onUpdateObjects(
+                            lineStyleIds,
+                            (o) => {
+                              if (o.type === 'line') {
+                                const synced = syncLineKindAndStrokeStyle(
+                                  o.lineKind,
+                                  o.strokeStyle,
+                                  { strokeStyle: targetStyle }
+                                );
+                                return {
+                                  ...o,
+                                  lineKind: synced.lineKind,
+                                  strokeStyle: synced.strokeStyle,
+                                };
+                              }
+                              if (o.type === 'shape' || o.type === 'stroke') {
+                                return { ...o, strokeStyle: targetStyle };
+                              }
+                              if (o.type === 'dimension') {
+                                return {
+                                  ...o,
+                                  dimStrokeStyle:
+                                    nextVal === 'by-layer' ? undefined : targetStyle,
+                                  extStrokeStyle:
+                                    nextVal === 'by-layer' ? undefined : targetStyle,
+                                };
+                              }
+                              return o;
+                            },
+                            true
                           );
                         } catch {
                           // noop
@@ -1624,8 +1828,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       if (
                         strokeObjs.length === 0 &&
                         fillObjs.length === 0 &&
+                        fillableShapeObjs.length === 0 &&
                         textColorObjs.length === 0 &&
                         widthObjs.length === 0 &&
+                        lineStyleObjs.length === 0 &&
                         fontObjs.length === 0 &&
                         sizeObjs.length === 0 &&
                         capObjs.length === 0
@@ -1674,7 +1880,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           {fillObjs.length > 0 && (
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-slate-600 dark:text-slate-400">
-                                Relleno / fondo
+                                Fondo común
                               </span>
                               <ColorSwatchPicker
                                 disabled={multiDisabled}
@@ -1698,8 +1904,48 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                                 title={
                                   commonFillColor === 'mixed'
                                     ? 'Rellenos mixtos — clic para unificar'
-                                    : 'Color de relleno común'
+                                    : 'Color de fondo común'
                                 }
+                              />
+                            </div>
+                          )}
+
+                          {fillableShapeObjs.length > 0 && (
+                            <div
+                              className="pt-2 border-t"
+                              style={{ borderColor: 'var(--ui-border)' }}
+                            >
+                              <FillStylePanel
+                                title="Relleno y sombreado de figuras"
+                                compact
+                                disabled={multiDisabled}
+                                isMixed={isShapeFillModeMixed}
+                                config={commonShapeFillConfig}
+                                layers={props.board.layers}
+                                activeLayerId={
+                                  fillableShapeObjs[0]?.layerId ?? props.board.activeLayerId
+                                }
+                                defaultInk={defaultInk}
+                                customSwatches={props.settings.customColorSwatches}
+                                onUpdateCustomSwatches={updateCustomSwatches}
+                                onChange={(nextCfg, recordHistory = true) =>
+                                  applyMultiShapeFillConfig(nextCfg, recordHistory)
+                                }
+                                onStartColorPreview={startObjectColorPreview}
+                                onPreviewConfig={(nextCfg) =>
+                                  applyMultiShapeFillConfig(nextCfg, false)
+                                }
+                                onCommitConfig={(nextCfg) => {
+                                  const snap = colorPreviewSnapRef.current;
+                                  colorPreviewSnapRef.current = null;
+                                  if (snap && props.onPushHistorySnapshot) {
+                                    props.onPushHistorySnapshot(snap);
+                                    applyMultiShapeFillConfig(nextCfg, false);
+                                  } else {
+                                    applyMultiShapeFillConfig(nextCfg, true);
+                                  }
+                                }}
+                                onCancelColorPreview={cancelObjectColorPreview}
                               />
                             </div>
                           )}
@@ -1776,6 +2022,34 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                                 }}
                                 className="w-full accent-blue-600 disabled:opacity-50"
                               />
+                            </div>
+                          )}
+
+                          {lineStyleObjs.length > 0 && (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-slate-600 dark:text-slate-400">
+                                Tipo de línea
+                              </span>
+                              <select
+                                disabled={multiDisabled}
+                                value={commonLineStyle === 'mixed' ? '__mixed__' : commonLineStyle}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (val === '__mixed__') return;
+                                  applyMultiLineStyle(val as StrokeStyle | 'by-layer');
+                                }}
+                                className="max-w-[148px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs disabled:opacity-50"
+                              >
+                                {commonLineStyle === 'mixed' && (
+                                  <option value="__mixed__" disabled>
+                                    Mixto
+                                  </option>
+                                )}
+                                <option value="solid">Sólida / Continua</option>
+                                <option value="dashed">Discontinua</option>
+                                <option value="dotted">Punteada</option>
+                                <option value="by-layer">Por capa</option>
+                              </select>
                             </div>
                           )}
 
@@ -1916,50 +2190,62 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         title="Color de borde"
                       />
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 dark:text-slate-400">Relleno</span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            props.onUpdateObjects([single.id], (o) => ({
-                              ...(o as ShapeObject),
-                              fillColor: 'transparent',
-                            }))
-                          }
-                          className={`px-2 py-0.5 rounded border text-[11px] ${
-                            single.fillColor === 'transparent'
-                              ? 'border-blue-600 bg-blue-50 text-blue-700'
-                              : 'border-slate-300 text-slate-600'
-                          }`}
-                        >
-                          Ninguno
-                        </button>
-                        <ColorSwatchPicker
+                    {isFillableShapeObject(single) && (
+                      <div
+                        className="pt-2 border-t"
+                        style={{ borderColor: 'var(--ui-border)' }}
+                      >
+                        <FillStylePanel
+                          title="Relleno / Sombreado"
                           compact
-                          allowTransparent
-                          value={single.fillColor}
+                          config={resolveEffectiveShapeFillConfig(single)}
+                          layers={props.board.layers}
+                          activeLayerId={single.layerId}
+                          defaultInk={defaultInk}
                           customSwatches={props.settings.customColorSwatches}
                           onUpdateCustomSwatches={updateCustomSwatches}
-                          onStartPreview={startObjectColorPreview}
-                          onPreviewColor={(c) =>
+                          onChange={(nextCfg, recordHistory = true) =>
                             props.onUpdateObjects(
                               [single.id],
-                              (o) => ({ ...(o as ShapeObject), fillColor: c }),
+                              (o) => applyFillConfigToShape(o as ShapeObject, nextCfg),
+                              recordHistory
+                            )
+                          }
+                          onStartColorPreview={startObjectColorPreview}
+                          onPreviewConfig={(nextCfg) =>
+                            props.onUpdateObjects(
+                              [single.id],
+                              (o) => applyFillConfigToShape(o as ShapeObject, nextCfg),
                               false
                             )
                           }
-                          onCommitColor={(c) =>
-                            commitObjectColorWithPreview([single.id], (o) => ({
-                              ...(o as ShapeObject),
-                              fillColor: c,
-                            }))
+                          onCommitConfig={(nextCfg) =>
+                            commitObjectColorWithPreview([single.id], (o) =>
+                              applyFillConfigToShape(o as ShapeObject, nextCfg)
+                            )
                           }
-                          onCancelPreview={cancelObjectColorPreview}
-                          title="Color de relleno"
+                          onCancelColorPreview={cancelObjectColorPreview}
                         />
                       </div>
-                    </div>
+                    )}
+                    {single.shapeKind === 'polyline' &&
+                      props.onFillClosedSelection &&
+                      getSelectionContextCapabilities([single]).canFillClosedSelection && (
+                        <button
+                          type="button"
+                          onClick={props.onFillClosedSelection}
+                          style={{
+                            borderColor: 'var(--ui-border)',
+                            backgroundColor: 'var(--ui-surface-alt)',
+                            color: 'var(--ui-text)',
+                          }}
+                          className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded border text-[11px] font-medium hover:opacity-90 cursor-pointer"
+                          title="Detectar si esta polilínea forma un área cerrada y aplicar relleno"
+                        >
+                          <PaintBucket className="w-3.5 h-3.5" style={{ color: 'var(--ui-accent)' }} />
+                          <span>Rellenar contorno cerrado</span>
+                        </button>
+                      )}
                     <div>
                       <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
                         <span>Grosor</span>
@@ -4456,7 +4742,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       </div>
 
                       <div className="flex items-center justify-between">
-                        <span className="text-slate-600 dark:text-slate-400">Color de cota</span>
+                        <span className="text-slate-600 dark:text-slate-400">Color general</span>
                         <ColorSwatchPicker
                           value={dim.strokeColor}
                           customSwatches={props.settings.customColorSwatches}
@@ -4481,8 +4767,190 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                             }))
                           }
                           onCancelPreview={cancelObjectColorPreview}
-                          title="Color de cota"
+                          title="Color general de cota"
                         />
+                      </div>
+
+                      {/* Estilo de línea de cota y flechas */}
+                      <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            Línea de cota y flechas
+                          </span>
+                          {dim.dimStrokeColor && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                props.onUpdateObjects([dim.id], (o) => ({
+                                  ...(o as DimensionObject),
+                                  dimStrokeColor: undefined,
+                                }))
+                              }
+                              className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline"
+                            >
+                              Igualar
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-600 dark:text-slate-400">Color</span>
+                          <ColorSwatchPicker
+                            value={dim.dimStrokeColor || dim.strokeColor}
+                            customSwatches={props.settings.customColorSwatches}
+                            onUpdateCustomSwatches={updateCustomSwatches}
+                            onStartPreview={startObjectColorPreview}
+                            onPreviewColor={(c) =>
+                              props.onUpdateObjects(
+                                [dim.id],
+                                (o) => ({
+                                  ...(o as DimensionObject),
+                                  dimStrokeColor: c,
+                                }),
+                                false
+                              )
+                            }
+                            onCommitColor={(c) =>
+                              commitObjectColorWithPreview([dim.id], (o) => ({
+                                ...(o as DimensionObject),
+                                dimStrokeColor: c,
+                              }))
+                            }
+                            onCancelPreview={cancelObjectColorPreview}
+                            title="Color de línea de cota y flechas"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600 dark:text-slate-400">Estilo</span>
+                          <select
+                            value={dim.dimStrokeStyle ?? 'solid'}
+                            onChange={(e) =>
+                              props.onUpdateObjects([dim.id], (o) => ({
+                                ...(o as DimensionObject),
+                                dimStrokeStyle: e.target.value as StrokeStyle,
+                              }))
+                            }
+                            className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                          >
+                            <option value="solid">Sólido</option>
+                            <option value="dashed">Discontinuo</option>
+                            <option value="dotted">Punteado</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
+                            <span>Grosor</span>
+                            <span className="font-mono-tabular">
+                              {(dim.dimStrokeWidth ?? 1.4).toFixed(1)} px
+                            </span>
+                          </label>
+                          <input
+                            type="range"
+                            min={0.6}
+                            max={6}
+                            step={0.2}
+                            value={dim.dimStrokeWidth ?? 1.4}
+                            onChange={(e) =>
+                              props.onUpdateObjects([dim.id], (o) => ({
+                                ...(o as DimensionObject),
+                                dimStrokeWidth: Number(e.target.value),
+                              }))
+                            }
+                            className="w-full accent-blue-600"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Estilo de líneas auxiliares */}
+                      <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            Líneas auxiliares
+                          </span>
+                          {dim.extStrokeColor && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                props.onUpdateObjects([dim.id], (o) => ({
+                                  ...(o as DimensionObject),
+                                  extStrokeColor: undefined,
+                                }))
+                              }
+                              className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline"
+                            >
+                              Igualar
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-600 dark:text-slate-400">Color</span>
+                          <ColorSwatchPicker
+                            value={dim.extStrokeColor || dim.strokeColor}
+                            customSwatches={props.settings.customColorSwatches}
+                            onUpdateCustomSwatches={updateCustomSwatches}
+                            onStartPreview={startObjectColorPreview}
+                            onPreviewColor={(c) =>
+                              props.onUpdateObjects(
+                                [dim.id],
+                                (o) => ({
+                                  ...(o as DimensionObject),
+                                  extStrokeColor: c,
+                                }),
+                                false
+                              )
+                            }
+                            onCommitColor={(c) =>
+                              commitObjectColorWithPreview([dim.id], (o) => ({
+                                ...(o as DimensionObject),
+                                extStrokeColor: c,
+                              }))
+                            }
+                            onCancelPreview={cancelObjectColorPreview}
+                            title="Color de líneas auxiliares"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600 dark:text-slate-400">Estilo</span>
+                          <select
+                            value={dim.extStrokeStyle ?? 'solid'}
+                            onChange={(e) =>
+                              props.onUpdateObjects([dim.id], (o) => ({
+                                ...(o as DimensionObject),
+                                extStrokeStyle: e.target.value as StrokeStyle,
+                              }))
+                            }
+                            className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                          >
+                            <option value="solid">Sólido</option>
+                            <option value="dashed">Discontinuo</option>
+                            <option value="dotted">Punteado</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
+                            <span>Grosor</span>
+                            <span className="font-mono-tabular">
+                              {(dim.extStrokeWidth ?? Math.max(0.9, (dim.dimStrokeWidth ?? 1.4) * 0.78)).toFixed(1)}{' '}
+                              px
+                            </span>
+                          </label>
+                          <input
+                            type="range"
+                            min={0.6}
+                            max={6}
+                            step={0.2}
+                            value={
+                              dim.extStrokeWidth ??
+                              Math.round(Math.max(0.9, (dim.dimStrokeWidth ?? 1.4) * 0.78) * 10) / 10
+                            }
+                            onChange={(e) =>
+                              props.onUpdateObjects([dim.id], (o) => ({
+                                ...(o as DimensionObject),
+                                extStrokeWidth: Number(e.target.value),
+                              }))
+                            }
+                            className="w-full accent-blue-600"
+                          />
+                        </div>
                       </div>
 
                       <div className="flex items-center justify-between gap-2">
@@ -5017,6 +5485,23 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         </button>
                       )}
                       <div className="flex items-center gap-0.5 shrink-0">
+                        <label
+                          className="w-4 h-4 rounded border cursor-pointer shrink-0 mr-0.5 block"
+                          style={{
+                            backgroundColor: layer.color || defaultInk,
+                            borderColor: 'var(--ui-border)',
+                          }}
+                          title="Color de capa (usado por 'Por capa' en rellenos)"
+                        >
+                          <input
+                            type="color"
+                            value={layer.color || defaultInk}
+                            onChange={(e) =>
+                              props.onLayerUpdate(layer.id, { color: e.target.value })
+                            }
+                            className="sr-only"
+                          />
+                        </label>
                         <button
                           type="button"
                           onClick={() =>

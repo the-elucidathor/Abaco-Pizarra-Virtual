@@ -15,8 +15,16 @@ import {
   worldToCad,
 } from './cadCoords';
 import {
+  type SelfSnapGeometry,
+  arcCircleArcCircleIntersections,
   extractSnapGeometry,
+  lineArcCircleIntersections,
+  nearestPointOnArcCircle,
+  nearestPointOnSegment,
+  perpendicularPointsOnArcCircle,
   queryNearbyObjects,
+  queryObjectsInWorldBox,
+  raySegmentIntersection,
   segmentIntersection,
 } from './cadSpatialIndex';
 import {
@@ -179,6 +187,12 @@ export interface ResolverPuntoOpciones {
   trackingState?: TrackingSessionState | null;
   // IDs de objetos a excluir (por ejemplo, el objeto que se está moviendo o editando por sus extremos)
   excludeObjectIds?: string[];
+  // Vértices y segmentos ya trazados de la polilínea en curso (no presentes aún en visibleObjects)
+  draftPolylinePoints?: Point2D[];
+  // Geometría propia no editada al arrastrar un nodo de polilínea o polígono existente
+  selfSnapGeometry?: SelfSnapGeometry | null;
+  // IDs de segmentos ya creados dentro de la cadena activa de línea (LIN)
+  chainLineIds?: string[];
   // Marca de tiempo en ms para temporizador de adquisición (400 ms)
   nowMs?: number;
   // Callback opcional ante error en el cálculo de rastreo
@@ -243,6 +257,88 @@ function snapScalarWithHysteresis(
   return Math.round(rawVal / safeStep) * safeStep;
 }
 
+function buildSelfSnapFromOptions(
+  baseWorld: Point2D | null,
+  opciones: ResolverPuntoOpciones
+): SelfSnapGeometry | null {
+  if (opciones.selfSnapGeometry) {
+    return opciones.selfSnapGeometry;
+  }
+  const pts = opciones.draftPolylinePoints;
+  if (!pts || pts.length === 0) return null;
+
+  const vertices: { point: Point2D; isStart?: boolean }[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i];
+    if (
+      baseWorld &&
+      i === pts.length - 1 &&
+      Math.hypot(pt.x - baseWorld.x, pt.y - baseWorld.y) < 1e-2
+    ) {
+      continue;
+    }
+    vertices.push({ point: pt, isStart: i === 0 && pts.length >= 3 });
+  }
+
+  const segments: [Point2D, Point2D][] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y) > 1e-3) {
+      segments.push([pts[i], pts[i + 1]]);
+    }
+  }
+
+  if (vertices.length === 0 && segments.length === 0) return null;
+  return { objectId: '__draft_pline__', vertices, segments };
+}
+
+function computeActiveDirectionalConstraint(
+  rawWorld: Point2D,
+  puntoAnterior: Point2D | null,
+  config: CadDraftingConfig,
+  shiftKey: boolean,
+  hyst: SnapHysteresisState | null | undefined
+): {
+  origin: Point2D;
+  dir: Point2D;
+  label: string;
+  kind: 'ortho' | 'polar';
+} | null {
+  if (!puntoAnterior) return null;
+  const dxRaw = rawWorld.x - puntoAnterior.x;
+  const dyRaw = rawWorld.y - puntoAnterior.y;
+  const distRaw = Math.hypot(dxRaw, dyRaw);
+  if (config.ortho) {
+    const isHoriz = Math.abs(dxRaw) >= Math.abs(dyRaw);
+    return {
+      origin: puntoAnterior,
+      dir: isHoriz ? { x: dxRaw >= 0 ? 1 : -1, y: 0 } : { x: 0, y: dyRaw >= 0 ? 1 : -1 },
+      label: 'Orto',
+      kind: 'ortho',
+    };
+  }
+  if ((config.polar || shiftKey) && distRaw > 1) {
+    const stepDeg =
+      shiftKey && !config.polar ? 15 : Math.max(5, config.polarAngle || 45);
+    const curAng = worldDeltaToCadAngleDeg(dxRaw, dyRaw, config);
+    const nearestRaw = Math.round(curAng / stepDeg) * stepDeg;
+    const nearestNorm = ((nearestRaw % 360) + 360) % 360;
+    let diff = Math.abs(curAng - nearestRaw);
+    if (diff > 180) diff = 360 - diff;
+    const captureLimitDeg =
+      shiftKey ? 180 : hyst?.lastPolarAngleDeg === nearestNorm ? 12 : 9;
+    if (diff <= captureLimitDeg) {
+      const rad = (nearestNorm * Math.PI) / 180;
+      return {
+        origin: puntoAnterior,
+        dir: { x: Math.cos(rad), y: config.yAxisUp ? -Math.sin(rad) : Math.sin(rad) },
+        label: `Polar ${nearestNorm}°`,
+        kind: 'polar',
+      };
+    }
+  }
+  return null;
+}
+
 // Busca el punto de referencia geométrica (RG / OSNAP) más cercano al cursor en coordenadas del mundo
 function findBestOsnapTarget(
   rawWorld: Point2D,
@@ -250,21 +346,52 @@ function findBestOsnapTarget(
   visibleObjects: CanvasObject[],
   config: CadDraftingConfig,
   zoom: number,
-  excludeObjectIds?: string[]
+  excludeObjectIds?: string[],
+  selfSnap?: SelfSnapGeometry | null,
+  activeTrackingGuides?: CadTrackingGuideLine[] | null,
+  activeConstraint?: { origin: Point2D; dir: Point2D } | null,
+  chainLineIds?: string[]
 ): CadSnapTarget | null {
-  if (!config.osnapEnabled) return null;
+  const hasActiveTrackingGuides = Boolean(
+    config.trackingEnabled && activeTrackingGuides && activeTrackingGuides.length > 0
+  );
+  if (!config.osnapEnabled && !hasActiveTrackingGuides) return null;
 
   const snapRadius = 14 / Math.max(0.2, zoom);
-  const queryRadius = baseWorld ? Math.max(snapRadius * 3, 180) : snapRadius * 3;
-  const nearbyObjects = queryNearbyObjects(
-    visibleObjects,
-    rawWorld,
-    queryRadius,
-    excludeObjectIds
-  );
-  if (nearbyObjects.length === 0) return null;
+  const marginQuery = snapRadius * 3;
+  const nearbyObjects = baseWorld
+    ? queryObjectsInWorldBox(
+        visibleObjects,
+        Math.min(rawWorld.x, baseWorld.x) - marginQuery,
+        Math.min(rawWorld.y, baseWorld.y) - marginQuery,
+        Math.max(rawWorld.x, baseWorld.x) + marginQuery,
+        Math.max(rawWorld.y, baseWorld.y) + marginQuery,
+        excludeObjectIds
+      )
+    : queryNearbyObjects(visibleObjects, rawWorld, marginQuery, excludeObjectIds);
+
+  if (nearbyObjects.length === 0 && !selfSnap) return null;
 
   const pool = extractSnapGeometry(nearbyObjects);
+  if (selfSnap) {
+    const selfId = selfSnap.objectId ?? '__draft_pline__';
+    for (const v of selfSnap.vertices) {
+      pool.endpoints.push({
+        point: v.point,
+        objectId: v.isStart ? '__draft_pline_start__' : selfId,
+        isPolylineStart: v.isStart,
+      });
+    }
+    for (const seg of selfSnap.segments) {
+      pool.segments.push({ a: seg[0], b: seg[1], objectId: selfId });
+      pool.midpoints.push({
+        point: { x: (seg[0].x + seg[1].x) / 2, y: (seg[0].y + seg[1].y) / 2 },
+        objectId: selfId,
+        seg,
+      });
+    }
+  }
+
   const holder: { target: CadSnapTarget | null; score: number } = {
     target: null,
     score: Infinity,
@@ -281,22 +408,30 @@ function findBestOsnapTarget(
     }
   };
 
-  if (config.osnapModes.endpoint) {
+  const osnapOn = Boolean(config.osnapEnabled);
+  const selfId = selfSnap?.objectId ?? '__draft_pline__';
+  const chainIdSet = chainLineIds && chainLineIds.length > 0 ? new Set(chainLineIds) : null;
+
+  if (osnapOn && config.osnapModes.endpoint) {
     for (const ep of pool.endpoints) {
       consider(
         {
           point: ep.point,
           kind: 'endpoint',
-          label: 'Extremo',
+          label: ep.isPolylineStart ? 'Cerrar en inicio' : 'Extremo',
           objectId: ep.objectId,
           refSegment: ep.seg,
+          isPolylineStart: ep.isPolylineStart,
         },
-        0
+        ep.isPolylineStart ? -1.75 : -1.5
       );
     }
   }
 
-  if (config.osnapModes.intersection) {
+  const computeOsnapIntersections = osnapOn && config.osnapModes.intersection;
+  const computeRasIntersections = hasActiveTrackingGuides;
+
+  if (computeOsnapIntersections || computeRasIntersections) {
     const margin = snapRadius * 2.5;
     const nearbySegs = pool.segments.filter(({ a, b }) => {
       const minX = Math.min(a.x, b.x) - margin;
@@ -310,30 +445,192 @@ function findBestOsnapTarget(
         rawWorld.y <= maxY
       );
     });
-    for (let i = 0; i < nearbySegs.length; i++) {
-      for (let j = i + 1; j < nearbySegs.length; j++) {
-        const ix = segmentIntersection(
-          nearbySegs[i].a,
-          nearbySegs[i].b,
-          nearbySegs[j].a,
-          nearbySegs[j].b
-        );
-        if (ix) {
-          consider(
-            {
-              point: ix,
-              kind: 'intersection',
-              label: 'Intersección',
-              objectId: nearbySegs[i].objectId,
-            },
-            0.25
+    const nearbyArcs = pool.arcsCircles.filter((ac) => {
+      const maxR = Math.max(ac.rx, ac.ry) + margin;
+      return (
+        Math.abs(rawWorld.x - ac.center.x) <= maxR &&
+        Math.abs(rawWorld.y - ac.center.y) <= maxR
+      );
+    });
+
+    if (computeOsnapIntersections) {
+      // 1. Intersecciones estáticas entre segmentos existentes (y segmentos de la misma polilínea)
+      for (let i = 0; i < nearbySegs.length; i++) {
+        for (let j = i + 1; j < nearbySegs.length; j++) {
+          const ix = segmentIntersection(
+            nearbySegs[i].a,
+            nearbySegs[i].b,
+            nearbySegs[j].a,
+            nearbySegs[j].b
           );
+          if (ix) {
+            consider(
+              {
+                point: ix,
+                kind: 'intersection',
+                label: 'Intersección',
+                objectId: nearbySegs[i].objectId,
+              },
+              0.25
+            );
+          }
+        }
+      }
+
+      // 2. Intersecciones estáticas segmento <-> círculo/elipse/arco y entre círculos/arcos
+      for (const seg of nearbySegs) {
+        for (const ac of nearbyArcs) {
+          if (seg.objectId === ac.objectId) continue;
+          for (const ix of lineArcCircleIntersections(seg.a, seg.b, ac, 'segment')) {
+            consider(
+              {
+                point: ix,
+                kind: 'intersection',
+                label: 'Intersección',
+                objectId: ac.objectId,
+              },
+              0.25
+            );
+          }
+        }
+      }
+      for (let i = 0; i < nearbyArcs.length; i++) {
+        for (let j = i + 1; j < nearbyArcs.length; j++) {
+          for (const ix of arcCircleArcCircleIntersections(nearbyArcs[i], nearbyArcs[j])) {
+            consider(
+              {
+                point: ix,
+                kind: 'intersection',
+                label: 'Intersección',
+                objectId: nearbyArcs[i].objectId,
+              },
+              0.25
+            );
+          }
+        }
+      }
+
+      // 3. Intersección dinámica del trazo activo (o rayo ORT/SP) contra entidades y polilínea propia
+      if (baseWorld) {
+        let rayOrigin: Point2D | null = null;
+        let rayDir: Point2D | null = null;
+        if (activeConstraint) {
+          rayOrigin = activeConstraint.origin;
+          rayDir = activeConstraint.dir;
+        } else {
+          const dx = rawWorld.x - baseWorld.x;
+          const dy = rawWorld.y - baseWorld.y;
+          const len = Math.hypot(dx, dy);
+          if (len > 1) {
+            rayOrigin = baseWorld;
+            rayDir = { x: dx / len, y: dy / len };
+          }
+        }
+        if (rayOrigin && rayDir) {
+          const minAnchorDist = 2 / Math.max(0.2, zoom);
+          const rayFar = { x: rayOrigin.x + rayDir.x * 1000, y: rayOrigin.y + rayDir.y * 1000 };
+          for (const seg of nearbySegs) {
+            // Evita falsos cruces en el propio vértice origen compartido con el segmento anterior
+            if (
+              Math.hypot(seg.a.x - baseWorld.x, seg.a.y - baseWorld.y) < 1e-2 ||
+              Math.hypot(seg.b.x - baseWorld.x, seg.b.y - baseWorld.y) < 1e-2
+            ) {
+              continue;
+            }
+            const ix = raySegmentIntersection(rayOrigin, rayDir, seg.a, seg.b, 0.5);
+            if (ix && Math.hypot(ix.x - baseWorld.x, ix.y - baseWorld.y) > minAnchorDist) {
+              const isOwnOrChain = Boolean(
+                (selfSnap && seg.objectId === selfId) ||
+                  (chainIdSet && chainIdSet.has(seg.objectId))
+              );
+              let dynIxBias: number;
+              if (activeConstraint) {
+                dynIxBias = 0.25;
+              } else if (isOwnOrChain) {
+                const isDirectCross = Boolean(
+                  segmentIntersection(rayOrigin, rawWorld, seg.a, seg.b)
+                );
+                dynIxBias = isDirectCross ? 0.35 : 0.95;
+              } else {
+                dynIxBias = snapRadius * 1.3;
+              }
+              consider(
+                {
+                  point: ix,
+                  kind: 'intersection',
+                  label: 'Intersección',
+                  objectId: seg.objectId,
+                  refSegment: [seg.a, seg.b],
+                },
+                dynIxBias
+              );
+            }
+          }
+          const arcDynIxBias = activeConstraint ? 0.25 : snapRadius * 1.3;
+          for (const ac of nearbyArcs) {
+            for (const ix of lineArcCircleIntersections(rayOrigin, rayFar, ac, 'ray', 0.5)) {
+              if (Math.hypot(ix.x - baseWorld.x, ix.y - baseWorld.y) > minAnchorDist) {
+                consider(
+                  {
+                    point: ix,
+                    kind: 'intersection',
+                    label: 'Intersección',
+                    objectId: ac.objectId,
+                  },
+                  arcDynIxBias
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Intersección dinámica entre una guía activa de RAS y cualquier segmento/arco/círculo cercano
+    if (computeRasIntersections && activeTrackingGuides && activeTrackingGuides.length > 0) {
+      const minOriginDist = 1.5 / Math.max(0.2, zoom);
+      for (const guide of activeTrackingGuides) {
+        const gFar = {
+          x: guide.origin.x + guide.dir.x * 1000,
+          y: guide.origin.y + guide.dir.y * 1000,
+        };
+        for (const seg of nearbySegs) {
+          const ix = raySegmentIntersection(guide.origin, guide.dir, seg.a, seg.b, 0.5);
+          if (ix && Math.hypot(ix.x - guide.origin.x, ix.y - guide.origin.y) > minOriginDist) {
+            consider(
+              {
+                point: ix,
+                kind: 'intersection',
+                label: 'Intersección (RAS)',
+                objectId: seg.objectId,
+                refSegment: [seg.a, seg.b],
+                trackingGuide: guide,
+              },
+              0.2
+            );
+          }
+        }
+        for (const ac of nearbyArcs) {
+          for (const ix of lineArcCircleIntersections(guide.origin, gFar, ac, 'ray', 0.5)) {
+            if (Math.hypot(ix.x - guide.origin.x, ix.y - guide.origin.y) > minOriginDist) {
+              consider(
+                {
+                  point: ix,
+                  kind: 'intersection',
+                  label: 'Intersección (RAS)',
+                  objectId: ac.objectId,
+                  trackingGuide: guide,
+                },
+                0.2
+              );
+            }
+          }
         }
       }
     }
   }
 
-  if (config.osnapModes.center) {
+  if (osnapOn && config.osnapModes.center) {
     for (const c of pool.centers) {
       consider(
         {
@@ -347,7 +644,7 @@ function findBestOsnapTarget(
     }
   }
 
-  if (config.osnapModes.quadrant) {
+  if (osnapOn && config.osnapModes.quadrant) {
     for (const q of pool.quadrants) {
       consider(
         {
@@ -361,7 +658,7 @@ function findBestOsnapTarget(
     }
   }
 
-  if (config.osnapModes.midpoint) {
+  if (osnapOn && config.osnapModes.midpoint) {
     for (const mp of pool.midpoints) {
       consider(
         {
@@ -376,7 +673,7 @@ function findBestOsnapTarget(
     }
   }
 
-  if (config.osnapModes.perpendicular && baseWorld) {
+  if (osnapOn && config.osnapModes.perpendicular && baseWorld) {
     for (const seg of pool.segments) {
       const { a, b, objectId } = seg;
       const dx = b.x - a.x;
@@ -387,15 +684,64 @@ function findBestOsnapTarget(
       if (t >= -0.02 && t <= 1.02) {
         const clampedT = Math.max(0, Math.min(1, t));
         const foot = { x: a.x + clampedT * dx, y: a.y + clampedT * dy };
+        if (Math.hypot(foot.x - baseWorld.x, foot.y - baseWorld.y) > 1e-2) {
+          consider(
+            {
+              point: foot,
+              kind: 'perpendicular',
+              label: 'Perpendicular',
+              objectId,
+              refSegment: [a, b],
+            },
+            0.85
+          );
+        }
+      }
+    }
+    for (const ac of pool.arcsCircles) {
+      for (const foot of perpendicularPointsOnArcCircle(baseWorld, ac)) {
+        if (Math.hypot(foot.x - baseWorld.x, foot.y - baseWorld.y) > 1e-2) {
+          consider(
+            {
+              point: foot,
+              kind: 'perpendicular',
+              label: 'Perpendicular',
+              objectId: ac.objectId,
+            },
+            0.85
+          );
+        }
+      }
+    }
+  }
+
+  // Cercano: prioridad inferior a todos los puntos exactos y auto-intersecciones, pero prevalece siempre sobre GRID
+  if (osnapOn && config.osnapModes.nearest) {
+    const nearestBias = snapRadius * 1.15;
+    for (const seg of pool.segments) {
+      const pt = nearestPointOnSegment(rawWorld, seg.a, seg.b);
+      consider(
+        {
+          point: pt,
+          kind: 'nearest',
+          label: 'Cercano',
+          objectId: seg.objectId,
+          refSegment: [seg.a, seg.b],
+        },
+        nearestBias
+      );
+    }
+    for (const ac of pool.arcsCircles) {
+      const pt = nearestPointOnArcCircle(rawWorld, ac);
+      if (pt) {
         consider(
           {
-            point: foot,
-            kind: 'perpendicular',
-            label: 'Perpendicular',
-            objectId,
-            refSegment: [a, b],
+            point: pt,
+            kind: 'nearest',
+            label: 'Cercano',
+            objectId: ac.objectId,
           },
-          1.0
+          nearestBias
         );
       }
     }
@@ -607,18 +953,13 @@ export function resolverPunto(
   }
 
   const categoria = clasificarHerramientaRestriccion(herramienta, opciones.shapeKind);
+  const selfSnap = buildSelfSnapFromOptions(puntoAnterior, opciones);
+  const activeConstraintPreview =
+    categoria === 'directional'
+      ? computeActiveDirectionalConstraint(rawWorld, puntoAnterior, config, shiftKey, hyst)
+      : null;
 
-  // Prioridad 1: RG (punto exacto de un objeto)
-  const osnapTarget = findBestOsnapTarget(
-    rawWorld,
-    puntoAnterior,
-    opciones.visibleObjects,
-    config,
-    zoom,
-    opciones.excludeObjectIds
-  );
-
-  // Evaluación protegida de Rastreo de referencia (RAS) para guías visuales y prioridades 2 y 3
+  // Evaluación protegida de Rastreo de referencia (RAS) antes de RG para habilitar intersecciones RAS↔entidad
   let trackingRes: CadTrackingResolution | null = null;
   if (opciones.trackingState && config.trackingEnabled) {
     try {
@@ -630,7 +971,8 @@ export function resolverPunto(
         zoom,
         hyst,
         opciones.excludeObjectIds,
-        opciones.nowMs
+        opciones.nowMs,
+        selfSnap
       );
     } catch (err) {
       console.error('Error al calcular guías de rastreo de referencia:', err);
@@ -639,18 +981,43 @@ export function resolverPunto(
     }
   }
 
-  const attachTrackingOnly = (res: CadResolvedCursor): CadResolvedCursor =>
-    trackingRes
-      ? {
-          ...res,
-          tracking: {
-            ...trackingRes,
-            activeGuides: [],
-            intersectionPoint: null,
-            snappedPoint: null,
-          },
-        }
-      : res;
+  // Prioridad 1: RG (punto exacto, intersecciones dinámicas/RAS, perpendicular y cercano)
+  const osnapTarget = findBestOsnapTarget(
+    rawWorld,
+    puntoAnterior,
+    opciones.visibleObjects,
+    config,
+    zoom,
+    opciones.excludeObjectIds,
+    selfSnap,
+    trackingRes?.activeGuides,
+    activeConstraintPreview,
+    opciones.chainLineIds
+  );
+
+  const attachTrackingOnly = (res: CadResolvedCursor): CadResolvedCursor => {
+    if (!trackingRes) return res;
+    if (res.snap?.trackingGuide) {
+      return {
+        ...res,
+        tracking: {
+          ...trackingRes,
+          activeGuides: [buildSnappedSingleGuide(res.snap.trackingGuide, res.world, config)],
+          intersectionPoint: null,
+          snappedPoint: res.world,
+        },
+      };
+    }
+    return {
+      ...res,
+      tracking: {
+        ...trackingRes,
+        activeGuides: [],
+        intersectionPoint: null,
+        snappedPoint: null,
+      },
+    };
+  };
 
   const tolWorld = Math.max(3, config.trackingTolerancePx || 8) / Math.max(0.15, zoom);
 

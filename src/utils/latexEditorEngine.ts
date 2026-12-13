@@ -299,7 +299,8 @@ function readSingleNode(st: ParserState, stopOnRight = false): MathNode | null {
         return null;
       }
       const d = readDelimiterToken(st);
-      return { kind: 'raw', tex: `\\right${d}` };
+      if (!d || d === '.') return null;
+      return d.startsWith('\\') ? { kind: 'cmd', tex: d } : { kind: 'char', value: d };
     }
 
     if (cmd === '\\square') {
@@ -605,7 +606,7 @@ function serializeNode(node: MathNode): string {
       }
       return `${node.cmd}{${serializeAstToLatex(node.a)}}{${serializeAstToLatex(node.b)}}`;
     case 'delim':
-      return `\\left${node.left} ${serializeAstToLatex(node.body)} \\right${node.right}`;
+      return `\\left${node.left || '.'} ${serializeAstToLatex(node.body)} \\right${node.right || '.'}`;
     case 'env': {
       const isAlignedEnv = ALIGNED_ENVS.has(node.env);
       const rowStrs = node.rows.map((r) =>
@@ -694,10 +695,18 @@ export function clampCursor(root: MathNode[], cursor: MathCursor): MathCursor {
   if (!seq) {
     return { path: [], offset: root.length };
   }
+  if (seq.length === 1 && seq[0].kind === 'slot') {
+    return { path: cursor.path, offset: 0 };
+  }
   return {
     path: cursor.path,
     offset: Math.max(0, Math.min(seq.length, cursor.offset)),
   };
+}
+
+export function isLatexEquationEffectivelyEmpty(latex: string): boolean {
+  const ast = parseLatexToAst(latex);
+  return isSubtreeAllEmpty(ast);
 }
 
 // ---------------- INTERACTIVE RENDERING ----------------
@@ -792,22 +801,22 @@ function renderSeqForEditing(
           const fracCmd = node.cmd || '\\frac';
           const numTex = renderSeqForEditing(node.num, [...path, { nodeIdx: i, slot: 'num' }], cursor, selection);
           const denTex = renderSeqForEditing(node.den, [...path, { nodeIdx: i, slot: 'den' }], cursor, selection);
-          pushPiece(i, `${fracCmd}{${numTex}}{${denTex}}`);
+          pushPiece(i, `\\htmlData{p=${pathKey},i=${i}}{${fracCmd}{${numTex}}{${denTex}}}`);
           break;
         }
         case 'binom': {
           const topTex = renderSeqForEditing(node.top, [...path, { nodeIdx: i, slot: 'top' }], cursor, selection);
           const botTex = renderSeqForEditing(node.bot, [...path, { nodeIdx: i, slot: 'bot' }], cursor, selection);
-          pushPiece(i, `\\binom{${topTex}}{${botTex}}`);
+          pushPiece(i, `\\htmlData{p=${pathKey},i=${i}}{\\binom{${topTex}}{${botTex}}}`);
           break;
         }
         case 'sqrt': {
           const radTex = renderSeqForEditing(node.rad, [...path, { nodeIdx: i, slot: 'rad' }], cursor, selection);
           if (node.deg) {
             const degTex = renderSeqForEditing(node.deg, [...path, { nodeIdx: i, slot: 'deg' }], cursor, selection);
-            pushPiece(i, `\\sqrt[${degTex}]{${radTex}}`);
+            pushPiece(i, `\\htmlData{p=${pathKey},i=${i}}{\\sqrt[${degTex}]{${radTex}}}`);
           } else {
-            pushPiece(i, `\\sqrt{${radTex}}`);
+            pushPiece(i, `\\htmlData{p=${pathKey},i=${i}}{\\sqrt{${radTex}}}`);
           }
           break;
         }
@@ -826,22 +835,25 @@ function renderSeqForEditing(
         }
         case 'accent': {
           const bodyTex = renderSeqForEditing(node.body, [...path, { nodeIdx: i, slot: 'body' }], cursor, selection);
-          pushPiece(i, `${node.cmd}{${bodyTex}}`);
+          pushPiece(i, `\\htmlData{p=${pathKey},i=${i}}{${node.cmd}{${bodyTex}}}`);
           break;
         }
         case 'oversub': {
           const aTex = renderSeqForEditing(node.a, [...path, { nodeIdx: i, slot: 'a' }], cursor, selection);
           const bTex = renderSeqForEditing(node.b, [...path, { nodeIdx: i, slot: 'b' }], cursor, selection);
           if (node.cmd === '\\underbrace') {
-            pushPiece(i, `\\underbrace{${aTex}}_{${bTex}}`);
+            pushPiece(i, `\\htmlData{p=${pathKey},i=${i}}{\\underbrace{${aTex}}_{${bTex}}}`);
           } else {
-            pushPiece(i, `${node.cmd}{${aTex}}{${bTex}}`);
+            pushPiece(i, `\\htmlData{p=${pathKey},i=${i}}{${node.cmd}{${aTex}}{${bTex}}}`);
           }
           break;
         }
         case 'delim': {
           const bodyTex = renderSeqForEditing(node.body, [...path, { nodeIdx: i, slot: 'body' }], cursor, selection);
-          pushPiece(i, `\\left${node.left} ${bodyTex} \\right${node.right}`);
+          pushPiece(
+            i,
+            `\\htmlData{p=${pathKey},i=${i}}{\\left${node.left || '.'} ${bodyTex} \\right${node.right || '.'}}`
+          );
           break;
         }
         case 'env': {
@@ -875,9 +887,9 @@ function renderSeqForEditing(
             selection
           );
           if (node.styleKind === 'color') {
-            pushPiece(i, `\\textcolor{${node.cmd}}{${bodyTex}}`);
+            pushPiece(i, `\\htmlData{p=${pathKey},i=${i}}{\\textcolor{${node.cmd}}{${bodyTex}}}`);
           } else {
-            pushPiece(i, `{${node.cmd} ${bodyTex}}`);
+            pushPiece(i, `\\htmlData{p=${pathKey},i=${i}}{{${node.cmd} ${bodyTex}}}`);
           }
           break;
         }
@@ -1000,6 +1012,11 @@ export function jumpToNextSlotCursor(
 
 function collectAllStops(nodes: MathNode[], basePath: CursorStep[] = []): MathCursor[] {
   const stops: MathCursor[] = [];
+  if (nodes.length === 1 && nodes[0].kind === 'slot') {
+    // Un hueco único vacío solo tiene una parada efectiva (antes del hueco) para evitar doble pulsación de flecha
+    stops.push({ path: basePath, offset: 0 });
+    return stops;
+  }
   for (let i = 0; i <= nodes.length; i++) {
     stops.push({ path: basePath, offset: i });
     if (i < nodes.length) {
@@ -1042,7 +1059,6 @@ export function stepCursorVertical(
 ): MathCursor {
   const ast = parseLatexToAst(latex);
   const clamped = clampCursor(ast, cursor);
-  if (clamped.path.length === 0) return clamped;
 
   // Walk from deepest path outward to find a parent that supports vertical navigation
   for (let depth = clamped.path.length - 1; depth >= 0; depth--) {
@@ -1054,50 +1070,50 @@ export function stepCursorVertical(
 
     if (node.kind === 'frac') {
       if (step.slot === 'num' && dir === 'down') {
-        return {
+        return clampCursor(ast, {
           path: [...parentPath, { nodeIdx: step.nodeIdx, slot: 'den' }],
           offset: Math.min(clamped.offset, node.den.length),
-        };
+        });
       }
       if (step.slot === 'den' && dir === 'up') {
-        return {
+        return clampCursor(ast, {
           path: [...parentPath, { nodeIdx: step.nodeIdx, slot: 'num' }],
           offset: Math.min(clamped.offset, node.num.length),
-        };
+        });
       }
     }
 
     if (node.kind === 'binom') {
       if (step.slot === 'top' && dir === 'down') {
-        return {
+        return clampCursor(ast, {
           path: [...parentPath, { nodeIdx: step.nodeIdx, slot: 'bot' }],
           offset: Math.min(clamped.offset, node.bot.length),
-        };
+        });
       }
       if (step.slot === 'bot' && dir === 'up') {
-        return {
+        return clampCursor(ast, {
           path: [...parentPath, { nodeIdx: step.nodeIdx, slot: 'top' }],
           offset: Math.min(clamped.offset, node.top.length),
-        };
+        });
       }
     }
 
     if (node.kind === 'supsub') {
       if (step.slot === 'sup' && dir === 'down') {
         if (node.sub) {
-          return {
+          return clampCursor(ast, {
             path: [...parentPath, { nodeIdx: step.nodeIdx, slot: 'sub' }],
             offset: Math.min(clamped.offset, node.sub.length),
-          };
+          });
         }
         return { path: parentPath, offset: step.nodeIdx + 1 };
       }
       if (step.slot === 'sub' && dir === 'up') {
         if (node.sup) {
-          return {
+          return clampCursor(ast, {
             path: [...parentPath, { nodeIdx: step.nodeIdx, slot: 'sup' }],
             offset: Math.min(clamped.offset, node.sup.length),
-          };
+          });
         }
         return { path: parentPath, offset: step.nodeIdx + 1 };
       }
@@ -1105,16 +1121,16 @@ export function stepCursorVertical(
 
     if (node.kind === 'oversub') {
       if (step.slot === 'a' && dir === 'down') {
-        return {
+        return clampCursor(ast, {
           path: [...parentPath, { nodeIdx: step.nodeIdx, slot: 'b' }],
           offset: Math.min(clamped.offset, node.b.length),
-        };
+        });
       }
       if (step.slot === 'b' && dir === 'up') {
-        return {
+        return clampCursor(ast, {
           path: [...parentPath, { nodeIdx: step.nodeIdx, slot: 'a' }],
           offset: Math.min(clamped.offset, node.a.length),
-        };
+        });
       }
     }
 
@@ -1125,15 +1141,221 @@ export function stepCursorVertical(
       const nextR = dir === 'up' ? r - 1 : r + 1;
       if (nextR >= 0 && nextR < node.rows.length) {
         const colIdx = Math.min(c, node.rows[nextR].length - 1);
-        return {
+        return clampCursor(ast, {
           path: [...parentPath, { nodeIdx: step.nodeIdx, slot: `${nextR}.${colIdx}` }],
           offset: Math.min(clamped.offset, node.rows[nextR][colIdx].length),
-        };
+        });
+      }
+    }
+  }
+
+  // Si está en una secuencia adyacente a una estructura vertical (fracción, potencia/subíndice, binomio), entrar al hueco correspondiente
+  const curSeq = getSeqAtPath(ast, clamped.path);
+  if (curSeq) {
+    const candidates: Array<{ idx: number; fromAfter: boolean }> = [
+      { idx: clamped.offset, fromAfter: false },
+      { idx: clamped.offset - 1, fromAfter: true },
+    ];
+    for (const cand of candidates) {
+      if (cand.idx < 0 || cand.idx >= curSeq.length) continue;
+      const n = curSeq[cand.idx];
+      if (n.kind === 'frac') {
+        const slot = dir === 'up' ? 'num' : 'den';
+        const seq = slot === 'num' ? n.num : n.den;
+        return clampCursor(ast, {
+          path: [...clamped.path, { nodeIdx: cand.idx, slot }],
+          offset: cand.fromAfter ? seq.length : 0,
+        });
+      }
+      if (n.kind === 'binom') {
+        const slot = dir === 'up' ? 'top' : 'bot';
+        const seq = slot === 'top' ? n.top : n.bot;
+        return clampCursor(ast, {
+          path: [...clamped.path, { nodeIdx: cand.idx, slot }],
+          offset: cand.fromAfter ? seq.length : 0,
+        });
+      }
+      if (n.kind === 'supsub') {
+        if (dir === 'up' && n.sup) {
+          return clampCursor(ast, {
+            path: [...clamped.path, { nodeIdx: cand.idx, slot: 'sup' }],
+            offset: cand.fromAfter ? n.sup.length : 0,
+          });
+        }
+        if (dir === 'down' && n.sub) {
+          return clampCursor(ast, {
+            path: [...clamped.path, { nodeIdx: cand.idx, slot: 'sub' }],
+            offset: cand.fromAfter ? n.sub.length : 0,
+          });
+        }
+      }
+      if (n.kind === 'oversub') {
+        const slot = dir === 'up' ? 'a' : 'b';
+        const seq = slot === 'a' ? n.a : n.b;
+        return clampCursor(ast, {
+          path: [...clamped.path, { nodeIdx: cand.idx, slot }],
+          offset: cand.fromAfter ? seq.length : 0,
+        });
       }
     }
   }
 
   return clamped;
+}
+
+// V1.11.16: Selección bidireccional (izquierda↔derecha) elevando al ancestro común más bajo (LCA) entre nodos compuestos (\mathrm, \frac, \left(\right), etc.)
+export function buildBidirectionalMathSelection(
+  latex: string,
+  anchor: MathCursor,
+  focus: MathCursor
+): { selection: MathSelectionRange | null; cursor: MathCursor } {
+  const ast = parseLatexToAst(latex);
+  const a = clampCursor(ast, anchor);
+  const f = clampCursor(ast, focus);
+
+  let commonLen = 0;
+  const maxCommon = Math.min(a.path.length, f.path.length);
+  while (
+    commonLen < maxCommon &&
+    a.path[commonLen].nodeIdx === f.path[commonLen].nodeIdx &&
+    a.path[commonLen].slot === f.path[commonLen].slot
+  ) {
+    commonLen++;
+  }
+
+  const lcaPath = a.path.slice(0, commonLen);
+  const aIsDirect = a.path.length === commonLen;
+  const fIsDirect = f.path.length === commonLen;
+
+  if (aIsDirect && fIsDirect) {
+    if (a.offset === f.offset) {
+      return { selection: null, cursor: f };
+    }
+    return {
+      selection: {
+        path: lcaPath,
+        start: Math.min(a.offset, f.offset),
+        end: Math.max(a.offset, f.offset),
+      },
+      cursor: f,
+    };
+  }
+
+  if (aIsDirect && !fIsDirect) {
+    const fNodeIdx = f.path[commonLen].nodeIdx;
+    if (a.offset > fNodeIdx) {
+      const start = fNodeIdx;
+      const end = a.offset;
+      return {
+        selection: { path: lcaPath, start, end },
+        cursor: { path: lcaPath, offset: start },
+      };
+    }
+    const start = a.offset;
+    const end = fNodeIdx + 1;
+    return {
+      selection: { path: lcaPath, start, end },
+      cursor: { path: lcaPath, offset: end },
+    };
+  }
+
+  if (!aIsDirect && fIsDirect) {
+    const aNodeIdx = a.path[commonLen].nodeIdx;
+    if (f.offset <= aNodeIdx) {
+      const start = f.offset;
+      const end = aNodeIdx + 1;
+      return {
+        selection: { path: lcaPath, start, end },
+        cursor: { path: lcaPath, offset: start },
+      };
+    }
+    const start = aNodeIdx;
+    const end = f.offset;
+    return {
+      selection: { path: lcaPath, start, end },
+      cursor: { path: lcaPath, offset: end },
+    };
+  }
+
+  const aNodeIdx = a.path[commonLen].nodeIdx;
+  const fNodeIdx = f.path[commonLen].nodeIdx;
+  if (fNodeIdx < aNodeIdx) {
+    const start = fNodeIdx;
+    const end = aNodeIdx + 1;
+    return {
+      selection: { path: lcaPath, start, end },
+      cursor: { path: lcaPath, offset: start },
+    };
+  }
+  const start = aNodeIdx;
+  const end = fNodeIdx + 1;
+  return {
+    selection: { path: lcaPath, start, end },
+    cursor: { path: lcaPath, offset: end },
+  };
+}
+
+// V1.11.16: Shift+ArrowLeft / Shift+ArrowRight con salida limpia al nivel padre al llegar al borde de subcontenedores
+export function stepShiftSelection(
+  latex: string,
+  cursor: MathCursor,
+  selection: MathSelectionRange | null | undefined,
+  dir: 'left' | 'right'
+): { selection: MathSelectionRange | null; cursor: MathCursor } {
+  const ast = parseLatexToAst(latex);
+  const cur = clampCursor(ast, cursor);
+  const seq = getSeqAtPath(ast, cur.path);
+  if (!seq) return { selection: selection ?? null, cursor: cur };
+
+  const hasSamePathSel = Boolean(selection && pathEqual(selection.path, cur.path));
+  const anchorOffset =
+    hasSamePathSel && selection
+      ? cur.offset === selection.end
+        ? selection.start
+        : cur.offset === selection.start
+        ? selection.end
+        : selection.start
+      : cur.offset;
+
+  if (dir === 'left') {
+    if (cur.offset > 0) {
+      const nextOffset = cur.offset - 1;
+      return buildBidirectionalMathSelection(
+        latex,
+        { path: cur.path, offset: anchorOffset },
+        { path: cur.path, offset: nextOffset }
+      );
+    }
+    if (cur.path.length > 0) {
+      const parentPath = cur.path.slice(0, -1);
+      const step = cur.path[cur.path.length - 1];
+      return buildBidirectionalMathSelection(
+        latex,
+        { path: parentPath, offset: step.nodeIdx + 1 },
+        { path: parentPath, offset: step.nodeIdx }
+      );
+    }
+    return { selection: selection ?? null, cursor: cur };
+  }
+
+  if (cur.offset < seq.length) {
+    const nextOffset = cur.offset + 1;
+    return buildBidirectionalMathSelection(
+      latex,
+      { path: cur.path, offset: anchorOffset },
+      { path: cur.path, offset: nextOffset }
+    );
+  }
+  if (cur.path.length > 0) {
+    const parentPath = cur.path.slice(0, -1);
+    const step = cur.path[cur.path.length - 1];
+    return buildBidirectionalMathSelection(
+      latex,
+      { path: parentPath, offset: step.nodeIdx },
+      { path: parentPath, offset: step.nodeIdx + 1 }
+    );
+  }
+  return { selection: selection ?? null, cursor: cur };
 }
 
 // ---------------- EDITING MUTATIONS ----------------
@@ -1340,6 +1562,135 @@ function findNumeratorTermRange(seq: MathNode[], beforeOffset: number): number {
   return start;
 }
 
+const NON_SCRIPTABLE_CHAR_SET = new Set([
+  '=',
+  '+',
+  '-',
+  '−',
+  '*',
+  '/',
+  '\\',
+  '<',
+  '>',
+  '≤',
+  '≥',
+  '≠',
+  '≈',
+  '±',
+  '×',
+  '÷',
+  '·',
+  ',',
+  ';',
+  ':',
+  '(',
+  '[',
+  '{',
+  '!',
+  '?',
+  '&',
+  '^',
+  '_',
+]);
+
+const NON_SCRIPTABLE_CMD_SET = new Set([
+  '\\ ',
+  '\\,',
+  '\\;',
+  '\\:',
+  '\\!',
+  '\\quad',
+  '\\qquad',
+  '\\pm',
+  '\\mp',
+  '\\times',
+  '\\div',
+  '\\cdot',
+  '\\ast',
+  '\\star',
+  '\\circ',
+  '\\bullet',
+  '\\le',
+  '\\leq',
+  '\\ge',
+  '\\geq',
+  '\\ne',
+  '\\neq',
+  '\\approx',
+  '\\equiv',
+  '\\sim',
+  '\\simeq',
+  '\\cong',
+  '\\propto',
+  '\\to',
+  '\\rightarrow',
+  '\\leftarrow',
+  '\\leftrightarrow',
+  '\\Rightarrow',
+  '\\Leftarrow',
+  '\\Leftrightarrow',
+  '\\mapsto',
+  '\\in',
+  '\\notin',
+  '\\subset',
+  '\\subseteq',
+  '\\supset',
+  '\\supseteq',
+  '\\cup',
+  '\\cap',
+  '\\land',
+  '\\lor',
+  '\\implies',
+  '\\iff',
+]);
+
+function canAttachScriptToNode(node: MathNode | undefined): boolean {
+  if (!node) return false;
+  switch (node.kind) {
+    case 'slot':
+    case 'supsub':
+      return false;
+    case 'char':
+      return !NON_SCRIPTABLE_CHAR_SET.has(node.value) && !/\s/.test(node.value);
+    case 'cmd':
+      return !NON_SCRIPTABLE_CMD_SET.has(node.tex);
+    case 'frac':
+    case 'binom':
+    case 'sqrt':
+    case 'accent':
+    case 'oversub':
+    case 'delim':
+    case 'env':
+    case 'styled':
+    case 'raw':
+      return true;
+  }
+}
+
+function canAttachScriptAtOffset(seq: MathNode[], offset: number): boolean {
+  if (offset <= 0 || offset > seq.length) return false;
+  const prev = seq[offset - 1];
+  if (!prev) return false;
+  if (prev.kind === 'supsub') {
+    return canAttachScriptAtOffset(seq, offset - 1);
+  }
+  return canAttachScriptToNode(prev);
+}
+
+function shouldAutoPairOpenDelimiter(seq: MathNode[], offset: number): boolean {
+  if (offset >= seq.length) return true;
+  const next = seq[offset];
+  if (!next) return true;
+  if (next.kind === 'slot') return true;
+  if (next.kind === 'cmd' && (isVisibleSpaceNode(next) || NON_SCRIPTABLE_CMD_SET.has(next.tex))) {
+    return true;
+  }
+  if (next.kind === 'char' && (NON_SCRIPTABLE_CHAR_SET.has(next.value) || next.value === ')' || next.value === ']')) {
+    return true;
+  }
+  return false;
+}
+
 function insertSingleKey(
   root: MathNode[],
   cursor: MathCursor,
@@ -1379,40 +1730,115 @@ function insertSingleKey(
     return { path: [...c.path, { nodeIdx: c.offset, slot: 'num' }], offset: 0 };
   }
 
-  // Smart '^' / '_' -> superscript / subscript
+  // Smart '^' / '_' -> superscript / subscript (bloqueado sobre operadores o sin operando previo)
   if (ch === '^' || ch === '_') {
+    if (!canAttachScriptAtOffset(seq, c.offset)) {
+      return c;
+    }
     const slotKey = ch === '^' ? 'sup' : 'sub';
     const prev = c.offset > 0 ? seq[c.offset - 1] : null;
-    if (prev && prev.kind === 'supsub' && !prev[slotKey]) {
-      prev[slotKey] = [{ kind: 'slot' }];
-      return { path: [...c.path, { nodeIdx: c.offset - 1, slot: slotKey }], offset: 0 };
+    if (prev && prev.kind === 'supsub') {
+      if (!prev[slotKey]) {
+        prev[slotKey] = [{ kind: 'slot' }];
+        return { path: [...c.path, { nodeIdx: c.offset - 1, slot: slotKey }], offset: 0 };
+      }
+      return c;
     }
     const node: MathNode =
       ch === '^'
         ? { kind: 'supsub', sup: [{ kind: 'slot' }] }
         : { kind: 'supsub', sub: [{ kind: 'slot' }] };
-    if (seq.length === 1 && seq[0].kind === 'slot' && c.offset === 0) {
-      seq.splice(1, 0, node);
-      return { path: [...c.path, { nodeIdx: 1, slot: slotKey }], offset: 0 };
-    }
-    if (seq[c.offset]?.kind === 'slot') {
-      seq.splice(c.offset + 1, 0, node);
-      return { path: [...c.path, { nodeIdx: c.offset + 1, slot: slotKey }], offset: 0 };
-    }
     seq.splice(c.offset, 0, node);
     return { path: [...c.path, { nodeIdx: c.offset, slot: slotKey }], offset: 0 };
   }
 
-  // Superíndices Unicode frecuentes en unidades ('²', '³', '¹') -> convierte a superíndice matemático limpio
+  // Superíndices Unicode frecuentes en unidades ('²', '³', '¹') -> requiere operando válido previo
   if (ch === '²' || ch === '³' || ch === '¹') {
-    const digit = ch === '¹' ? '1' : ch === '²' ? '2' : '3';
-    const supNode: MathNode = { kind: 'supsub', sup: [{ kind: 'char', value: digit }] };
-    if (seq[c.offset]?.kind === 'slot') {
-      seq.splice(c.offset, 1, supNode);
-      return { path: c.path, offset: c.offset + 1 };
+    if (!canAttachScriptAtOffset(seq, c.offset)) {
+      return c;
     }
+    const digit = ch === '¹' ? '1' : ch === '²' ? '2' : '3';
+    const prev = c.offset > 0 ? seq[c.offset - 1] : null;
+    if (prev && prev.kind === 'supsub') {
+      if (!prev.sup) {
+        prev.sup = [{ kind: 'char', value: digit }];
+        return { path: c.path, offset: c.offset };
+      }
+      return c;
+    }
+    const supNode: MathNode = { kind: 'supsub', sup: [{ kind: 'char', value: digit }] };
     seq.splice(c.offset, 0, supNode);
     return { path: c.path, offset: c.offset + 1 };
+  }
+
+  // Estabilidad de paréntesis y corchetes: auto-emparejar '(' / '[' y salir limpiamente al pulsar ')' / ']'
+  if (ch === '(' || ch === '[') {
+    if (shouldAutoPairOpenDelimiter(seq, c.offset)) {
+      const delimNode: MathNode = {
+        kind: 'delim',
+        left: ch,
+        right: ch === '(' ? ')' : ']',
+        body: [{ kind: 'slot' }],
+      };
+      let insertAt = c.offset;
+      if (seq[c.offset]?.kind === 'slot') {
+        seq.splice(c.offset, 1, delimNode);
+      } else if (c.offset > 0 && seq.length === 1 && seq[0].kind === 'slot') {
+        insertAt = 0;
+        seq.splice(0, 1, delimNode);
+      } else {
+        seq.splice(c.offset, 0, delimNode);
+      }
+      return { path: [...c.path, { nodeIdx: insertAt, slot: 'body' }], offset: 0 };
+    }
+    seq.splice(c.offset, 0, { kind: 'char', value: ch });
+    return { path: c.path, offset: c.offset + 1 };
+  }
+
+  if (ch === ')' || ch === ']') {
+    const matchOpen = ch === ')' ? '(' : '[';
+    // 1. Si el cursor está al final del cuerpo de un delim coincidente, salir al nivel padre
+    if (c.path.length > 0) {
+      const lastStep = c.path[c.path.length - 1];
+      const parentPath = c.path.slice(0, -1);
+      const parentSeq = getSeqAtPath(root, parentPath);
+      const parentNode = parentSeq?.[lastStep.nodeIdx];
+      if (
+        parentNode?.kind === 'delim' &&
+        lastStep.slot === 'body' &&
+        parentNode.right === ch &&
+        (c.offset === seq.length || (seq.length === 1 && seq[0].kind === 'slot'))
+      ) {
+        return { path: parentPath, offset: lastStep.nodeIdx + 1 };
+      }
+    }
+
+    // 2. Si existe un delimitador abierto sin cerrar en la secuencia actual, convertir el bloque a \left...\right
+    let depth = 0;
+    for (let k = c.offset - 1; k >= 0; k--) {
+      const n = seq[k];
+      if (n.kind === 'char') {
+        if (n.value === ch) {
+          depth++;
+        } else if (n.value === matchOpen) {
+          if (depth === 0) {
+            const inner = seq.slice(k + 1, c.offset).filter((item, idx, arr) =>
+              !(arr.length > 1 && item.kind === 'slot')
+            );
+            const replaceLen =
+              c.offset - k + (seq[c.offset]?.kind === 'slot' ? 1 : 0);
+            seq.splice(k, replaceLen, {
+              kind: 'delim',
+              left: matchOpen,
+              right: ch,
+              body: inner.length > 0 ? inner : [{ kind: 'slot' }],
+            });
+            return { path: c.path, offset: k + 1 };
+          }
+          depth--;
+        }
+      }
+    }
   }
 
   // Barra espaciadora -> inserta espacio visible y persistente en LaTeX ('\ ')
@@ -1798,6 +2224,9 @@ export function applySnippetAtCursor(
           snippetNodes[0].kind === 'slot' &&
           snippetNodes[1].kind === 'supsub'
         ) {
+          if (!canAttachScriptToNode(slice[slice.length - 1])) {
+            return { latex, cursor: clampCursor(astSel, cursor) };
+          }
           const supSubNode = snippetNodes[1];
           seqSel.splice(hi, 0, supSubNode);
           const subSlots = findAllSlotCursors([supSubNode], selection.path);
@@ -1967,13 +2396,14 @@ export function applySnippetAtCursor(
     }
   }
 
-  // Special case: snippet is a supsub like \square^{\square} and user already typed a base or parenthesized group before cursor
+  // Special case: snippet is a supsub like \square^{\square} and user already typed a valid base (no operador) before cursor
   if (
     snippetNodes.length === 2 &&
     snippetNodes[0].kind === 'slot' &&
     snippetNodes[1].kind === 'supsub' &&
     c.offset > 0 &&
-    seq[c.offset - 1]?.kind !== 'slot'
+    seq[c.offset - 1]?.kind !== 'slot' &&
+    canAttachScriptAtOffset(seq, c.offset)
   ) {
     const supSubNode = snippetNodes[1];
     const insertAt = c.offset;
@@ -1990,6 +2420,14 @@ export function applySnippetAtCursor(
       latex: serializeAstToLatex(ast),
       cursor: clampCursor(ast, nextCursor),
     };
+  }
+
+  if (
+    snippetNodes.length === 1 &&
+    snippetNodes[0].kind === 'supsub' &&
+    !canAttachScriptAtOffset(seq, c.offset)
+  ) {
+    return { latex, cursor: c };
   }
 
   let insertAt = c.offset;
@@ -2060,6 +2498,15 @@ export function applyBackspaceAtCursor(
     }
 
     // For frac/sqrt/accent/delim when at start of first/single non-empty child: unwrap contents into parent
+    if (parentNode.kind === 'delim' && step.slot === 'body') {
+      const inner = parentNode.body.filter((n) => n.kind !== 'slot');
+      parentSeq.splice(step.nodeIdx, 1, ...inner);
+      ensureNonEmptySlot(parentSeq);
+      return {
+        latex: serializeAstToLatex(ast),
+        cursor: { path: parentPath, offset: step.nodeIdx },
+      };
+    }
     if (parentNode.kind === 'sqrt' && step.slot === 'rad' && !parentNode.deg) {
       const inner = parentNode.rad.filter((n) => n.kind !== 'slot');
       parentSeq.splice(step.nodeIdx, 1, ...inner);

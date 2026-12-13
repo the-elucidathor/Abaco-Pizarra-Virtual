@@ -593,6 +593,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
                     ['shape', 'Figuras geométricas', 'S'],
                     ['line', 'Líneas y conectores', 'L'],
                     ['cut', 'Cortar / Recortar', 'C'],
+                    ['fill', 'Relleno y sombreado (Hatch)', 'F'],
                   ] as [ToolId, string, string][]
                 ).map(([toolId, label, key]) => (
                   <button

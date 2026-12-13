@@ -9,7 +9,8 @@ export type ToolId =
   | 'line'
   | 'equation'
   | 'graph'
-  | 'cut';
+  | 'cut'
+  | 'fill';
 
 export type ShapeKind =
   | 'rectangle'
@@ -91,6 +92,33 @@ export interface Layer {
   name: string;
   visible: boolean;
   locked: boolean;
+  color?: string;
+}
+
+export type FillMode = 'none' | 'solid' | 'gradient' | 'hatch';
+
+export type GradientKind = 'linear' | 'radial';
+
+export type HatchPatternKind =
+  | 'lines'
+  | 'crosshatch'
+  | 'horizontal'
+  | 'vertical'
+  | 'dots';
+
+export interface FillConfig {
+  mode: FillMode;
+  color: string;
+  secondaryColor: string;
+  secondaryTransparent?: boolean;
+  useLayerColor?: boolean;
+  opacity: number; // 0.05..1
+  gradientKind: GradientKind;
+  gradientAngle: number; // 0..360
+  hatchPattern: HatchPatternKind;
+  hatchAngle: number; // -90..180
+  hatchSpacing: number; // px (4..40)
+  hatchStrokeWidth: number; // px (0.5..6)
 }
 
 export interface Point2D {
@@ -164,11 +192,15 @@ export interface ShapeObject extends BaseCanvasObject {
   arcEndAngle?: number; // degrees
   customPoints?: Point2D[]; // normalized or local points for polyline / curve
   customVertices?: Point2D[]; // editable polygon vertices local to (x, y)
+  customHoles?: Point2D[][]; // inner island holes local to (x, y) for area fills
   flipX?: boolean;
   flipY?: boolean;
   // V1.11.9-11: Puntas inicial y final opcionales para polilíneas abiertas
   startCap?: LineEndpointCap;
   endCap?: LineEndpointCap;
+  // V1.11.16: Configuración avanzada de relleno y sombreado técnico (sólido, degradado, achurado)
+  fillConfig?: FillConfig;
+  isFillObject?: boolean;
 }
 
 export interface LineObject extends BaseCanvasObject {
@@ -379,6 +411,13 @@ export interface DimensionObject extends BaseCanvasObject {
   textOverride?: string;
   // V1.11.9-14: Desplazamiento horizontal manual opcional del texto de cota (px en mundo)
   textOffsetX?: number;
+  // V1.11.16: Estilos independientes para líneas auxiliares y línea de cota/flechas
+  extStrokeStyle?: StrokeStyle;
+  extStrokeColor?: string;
+  extStrokeWidth?: number;
+  dimStrokeStyle?: StrokeStyle;
+  dimStrokeColor?: string;
+  dimStrokeWidth?: number;
 }
 
 // V1.11.10-5 / V1.11.10-10: Alineación vertical y bordes compartidos opcionales para celdas de tabla
@@ -397,12 +436,86 @@ export type TableBorderPresetId =
   | 'none'
   | 'all'
   | 'outer'
+  | 'inner'
   | 'outer-thick'
   | 'bottom-thick'
   | 'top-bottom'
   | 'top-bottom-thick';
 
-// Celda individual dentro de un objeto de tabla con soporte de texto enriquecido
+export type TableNumberFormatKind =
+  | 'general'
+  | 'number'
+  | 'decimal'
+  | 'percent'
+  | 'currency'
+  | 'date'
+  | 'text';
+
+export interface TableNumberFormat {
+  kind: TableNumberFormatKind;
+  decimals?: number;
+  thousandsSeparator?: boolean;
+  currencySymbol?: string;
+}
+
+export type TableFormulaErrorCode = '#CICLO!' | '#DIV/0!' | '#REF!' | '#VALOR!';
+
+export type TableConditionOperator =
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'eq'
+  | 'neq'
+  | 'between'
+  | 'contains';
+
+export interface TableCellRangeRef {
+  r1: number;
+  c1: number;
+  r2: number;
+  c2: number;
+}
+
+export interface TableConditionalRule {
+  id: string;
+  range: TableCellRangeRef;
+  operator: TableConditionOperator;
+  value1: string;
+  value2?: string;
+  backgroundColor?: string;
+  textColor?: string;
+  bold?: boolean;
+}
+
+export type TableFilterOperator =
+  | 'equals'
+  | 'not_equals'
+  | 'contains'
+  | 'gt'
+  | 'lt'
+  | 'gte'
+  | 'lte'
+  | 'non_empty'
+  | 'empty';
+
+export interface TableFilterRule {
+  col: number;
+  operator: TableFilterOperator;
+  value: string;
+}
+
+export type TablePresetId = 'default' | 'header-accent' | 'banded' | 'minimal-tech';
+
+export interface TablePrintConfig {
+  orientation: 'portrait' | 'landscape';
+  marginMm: number;
+  printArea: 'all' | 'range';
+  printRange?: TableCellRangeRef;
+  scalingMode: '100' | 'fit-width';
+}
+
+// Celda individual dentro de un objeto de tabla con soporte de texto enriquecido y cálculo
 export interface TableCellData {
   id: string;
   content: string;
@@ -414,11 +527,21 @@ export interface TableCellData {
   listStyle?: 'none' | 'bullet' | 'numbered';
   // V1.11.10-8: Color de relleno individual opcional ('#rrggbb' o 'transparent')
   backgroundColor?: string;
+  // V1.11.16: Motor de fórmulas, formato numérico, ajuste de texto y fusión de celdas
+  formula?: string;
+  evalError?: TableFormulaErrorCode;
+  evalErrorTooltip?: string;
+  numberFormat?: TableNumberFormat;
+  wrapText?: boolean;
+  rowSpan?: number;
+  colSpan?: number;
+  mergedInto?: { r: number; c: number };
 }
 
 // Tabla editable posicionada en coordenadas del mundo sobre el lienzo
 export interface TableObject extends BaseCanvasObject {
   type: 'table';
+  name?: string;
   rows: number;
   cols: number;
   colWidths: number[];
@@ -434,6 +557,16 @@ export interface TableObject extends BaseCanvasObject {
   // V1.11.10-10: Aristas compartidas horizontales ("r:c", r=0..rows, c=0..cols-1) y verticales ("r:c", r=0..rows-1, c=0..cols)
   hBorders?: Record<string, TableBorderEdge>;
   vBorders?: Record<string, TableBorderEdge>;
+  // V1.11.16: Filas/columnas ocultas, inmovilizadas, cuadrícula, estilos predefinidos, formato condicional, filtros e impresión
+  hiddenRows?: number[];
+  hiddenCols?: number[];
+  frozenRows?: number;
+  frozenCols?: number;
+  showGridlines?: boolean;
+  preset?: TablePresetId;
+  conditionalRules?: TableConditionalRule[];
+  filters?: TableFilterRule[];
+  printConfig?: TablePrintConfig;
 }
 
 export type CanvasObject =
@@ -594,9 +727,12 @@ export interface ToolOptions {
   eraserRadius: number;
   shapeKind: ShapeKind;
   lineKind: LineKind;
-  // V1.11.9-11: Puntas inicial y final activas para nuevas líneas y polilíneas
+  // V1.11.9-11: Puntas inicial y final activas para nuevas líneas
   lineStartCap?: LineEndpointCap;
   lineEndCap?: LineEndpointCap;
+  // V1.11.16: Puntas separadas para polilíneas (PL) para no sobrescribir la variante activa de línea en la sesión
+  polylineStartCap?: LineEndpointCap;
+  polylineEndCap?: LineEndpointCap;
   shapeStrokeColor: string;
   shapeFillColor: string;
   shapeStrokeWidth: number;
@@ -605,4 +741,6 @@ export interface ToolOptions {
   stickyColor: string;
   textColor: string;
   textFontSize: number;
+  cutExtendBoundaries?: boolean;
+  fillOptions?: FillConfig;
 }

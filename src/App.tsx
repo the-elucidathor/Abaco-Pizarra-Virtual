@@ -6,6 +6,7 @@ import { RightInspector } from './components/RightInspector';
 import { BottomBar } from './components/BottomBar';
 import { CanvasStage } from './components/CanvasStage';
 import { EquationRibbonBar } from './components/EquationRibbonBar';
+import { TableStatusBar, TableToolbar } from './components/TableToolbar';
 import { TextRibbonBar } from './components/TextRibbonBar';
 import type { ExportCropRect } from './components/modals/ExportModal';
 import type {
@@ -148,14 +149,54 @@ import {
   validateAndNormalizeProject,
 } from './utils/richText';
 import {
+  type TableCellCoord,
+  type TableCellFormatSnapshot,
+  type TableRangeClipboardData,
+  addTableCol,
+  addTableRow,
+  applyCellFormatSnapshot,
+  applyFormattingToTableCells,
+  applyTableBorderPreset,
+  applyTablePreset,
+  autoFitTableColWidth,
+  autoFitTableRowHeight,
+  captureCellFormatSnapshot,
+  clearTableCellsContent,
+  copyTableCellsRange,
   createTableObject,
   createTableObjectFromMatrix,
-  getTableDefaultRunStyle,
+  duplicateTableRange,
+  duplicateWholeTable,
+  getTableCellsBatchSummary,
+  hideTableCols,
+  hideTableRows,
+  mergeTableCells,
+  moveTableCol,
+  moveTableRow,
   normalizarTabla,
   parseClipboardTabularMatrix,
-  type TableCellCoord,
+  pasteTableRangeClipboard,
+  pasteTabularTextIntoTable,
+  removeTableCols,
+  removeTableRows,
+  renameTable,
+  setTableCellRawValue,
+  setTableCellsNumberFormat,
+  setTableCellsWrapText,
+  setTableColWidth,
+  setTableFrozenPanes,
+  setTableRowHeight,
+  setTableShowGridlines,
+  showTableCols,
+  showTableRows,
+  sortTableByColumn,
+  stepTableCellsDecimals,
+  toggleTableCellsThousands,
+  unmergeTableCells,
   updateTableCellParagraphs,
+  updateTablePrintConfig,
 } from './utils/tableUtils';
+import { exportTableToPdf } from './utils/exportEngine';
 import { getRememberedTextLang } from './utils/spellcheck/personalDictionary';
 import {
   createPastedTextObject,
@@ -221,6 +262,12 @@ import {
 import type { CadCatalogItem } from './utils/cad/cadCommandCatalog';
 import type { CanvasContextActions } from './components/CanvasContextMenu';
 import { computeSweptEraserResult } from './utils/partialEraser';
+import { computeCadTrimSweepStep } from './utils/cad/cadCutExtend';
+import { DEFAULT_FILL_CONFIG, normalizeFillConfig } from './utils/fillUtils';
+import {
+  buildFillShapeFromFace,
+  detectClosedRegionsFromSelection,
+} from './utils/cad/cadRegionFill';
 import {
   deriveCustomThemeTokens,
   getEffectiveBoardColors,
@@ -471,7 +518,22 @@ export default function App() {
     Record<string, TableCellCoord[]>
   >({});
   const [clearTableCellSelVersion, setClearTableCellSelVersion] = useState(0);
-  const tableRibbonColorSnapRef = useRef<TableObject | null>(null);
+  const [externalTableSelSync, setExternalTableSelSync] = useState<{
+    tableId: string;
+    cells: TableCellCoord[];
+    version: number;
+  } | null>(null);
+  const [tableCellClipboard, setTableCellClipboard] = useState<{
+    data: TableRangeClipboardData;
+    copiedAt: number;
+  } | null>(null);
+  const tableCellClipboardRef = useRef<{
+    data: TableRangeClipboardData;
+    copiedAt: number;
+  } | null>(null);
+  tableCellClipboardRef.current = tableCellClipboard;
+  const [tableFormatPainter, setTableFormatPainter] = useState<TableCellFormatSnapshot | null>(null);
+  const [tableFindOpenVersion, setTableFindOpenVersion] = useState(0);
   const cadInputRef = useRef<HTMLInputElement | null>(null);
   const savedGridPatternRef = useRef<Board['backgroundPattern']>('grid');
   const fileImportInputRef = useRef<HTMLInputElement | null>(null);
@@ -514,6 +576,11 @@ export default function App() {
     groups: GroupRecord[];
   } | null>(null);
   const eraserModifiedRef = useRef(false);
+  const cutSweepSnapshotRef = useRef<{
+    objects: CanvasObject[];
+    groups: GroupRecord[];
+  } | null>(null);
+  const cutSweepModifiedRef = useRef(false);
 
   // V1.11.8-14: Sincroniza tema de interfaz (incluyendo tokens CSS dinámicos del tema Personalizado con contraste WCAG),
   // color efectivo del lienzo y tintas predeterminadas.
@@ -809,6 +876,7 @@ export default function App() {
     },
     []
   );
+
 
   // V1.11.9-19: Compensa mínimamente panY una única vez al abrir la cinta si el objeto editado quedaría tapado arriba
   useEffect(() => {
@@ -1281,6 +1349,104 @@ export default function App() {
     [activeBoard.objects, activeBoard.groups, cadConfig, mutateActiveBoard, pushHistory]
   );
 
+  const pushTableSelectionSync = useCallback((tableId: string, cells: TableCellCoord[]) => {
+    setSelectedTableCellsByTableId((prev) => ({ ...prev, [tableId]: cells }));
+    setExternalTableSelSync((prev) => ({
+      tableId,
+      cells,
+      version: (prev?.version ?? 0) + 1,
+    }));
+  }, []);
+
+  const handleTableCopyCells = useCallback(
+    (tableId: string, coords: TableCellCoord[]) => {
+      const tbl = activeBoard.objects.find(
+        (o): o is TableObject => o.id === tableId && o.type === 'table'
+      );
+      if (!tbl || coords.length === 0) return;
+      const clip = copyTableCellsRange(tbl, coords);
+      if (!clip) return;
+      const payload = { data: clip, copiedAt: Date.now() };
+      tableCellClipboardRef.current = payload;
+      setTableCellClipboard(payload);
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(clip.tsv).catch(() => {});
+      }
+    },
+    [activeBoard.objects]
+  );
+
+  const handleTableCutCells = useCallback(
+    (tableId: string, coords: TableCellCoord[]) => {
+      const tbl = activeBoard.objects.find(
+        (o): o is TableObject => o.id === tableId && o.type === 'table'
+      );
+      if (!tbl || coords.length === 0) return;
+      const clip = copyTableCellsRange(tbl, coords);
+      if (!clip) return;
+      const payload = { data: clip, copiedAt: Date.now() };
+      tableCellClipboardRef.current = payload;
+      setTableCellClipboard(payload);
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(clip.tsv).catch(() => {});
+      }
+      handleUpdateObjects(
+        [tableId],
+        (o) => clearTableCellsContent(o as TableObject, coords),
+        true
+      );
+    },
+    [activeBoard.objects, handleUpdateObjects]
+  );
+
+  const handleTablePasteCells = useCallback(
+    (tableId: string, target: TableCellCoord) => {
+      const clip = tableCellClipboardRef.current?.data;
+      if (!clip) return;
+      const tbl = activeBoard.objects.find(
+        (o): o is TableObject => o.id === tableId && o.type === 'table'
+      );
+      if (!tbl) return;
+      const res = pasteTableRangeClipboard(tbl, target.r, target.c, clip);
+      handleUpdateObjects([tableId], () => res.table, true);
+      if (res.pastedCoords.length > 0) {
+        pushTableSelectionSync(tableId, res.pastedCoords);
+      }
+    },
+    [activeBoard.objects, handleUpdateObjects, pushTableSelectionSync]
+  );
+
+  const handleToggleTableFormatPainter = useCallback(() => {
+    setTableFormatPainter((prev) => {
+      if (prev) return null;
+      const selTbl =
+        selectedObjects.length === 1 && selectedObjects[0].type === 'table'
+          ? (selectedObjects[0] as TableObject)
+          : null;
+      if (!selTbl) return null;
+      const coords = selectedTableCellsByTableId[selTbl.id] || [];
+      const pt =
+        editingTableCell?.objectId === selTbl.id
+          ? { r: editingTableCell.r, c: editingTableCell.c }
+          : coords[0] || { r: 0, c: 0 };
+      return captureCellFormatSnapshot(selTbl, pt);
+    });
+  }, [selectedObjects, selectedTableCellsByTableId, editingTableCell]);
+
+  const handleTableApplyFormatPainter = useCallback(
+    (tableId: string, coords: TableCellCoord[]) => {
+      const snap = tableFormatPainter;
+      if (!snap || coords.length === 0) return;
+      handleUpdateObjects(
+        [tableId],
+        (o) => applyCellFormatSnapshot(o as TableObject, coords, snap),
+        true
+      );
+      setTableFormatPainter(null);
+    },
+    [tableFormatPainter, handleUpdateObjects]
+  );
+
   const handleDeleteObjects = useCallback(
     (ids: string[]) => {
       if (ids.length === 0) return;
@@ -1536,10 +1702,82 @@ export default function App() {
           groups: pruneEmptyGroups(nextObjs, ensureGroupsArray(b.groups)),
         };
       });
-      setSelectedIds(addObjects.map((o) => o.id));
+      setSelectedIds([]);
     },
     [activeBoard.objects, activeBoard.groups, cadConfig, mutateActiveBoard, pushHistory]
   );
+
+  const handleStartCutPass = useCallback(() => {
+    cutSweepSnapshotRef.current = captureBoardHistorySnapshot(
+      activeBoard.objects,
+      ensureGroupsArray(activeBoard.groups)
+    );
+    cutSweepModifiedRef.current = false;
+  }, [activeBoard.objects, activeBoard.groups]);
+
+  const handleCutSweepStep = useCallback(
+    (
+      prevWorld: Point2D,
+      currWorld: Point2D,
+      hitTolerance: number,
+      extendBoundaries: boolean
+    ) => {
+      setProject((prev) => {
+        const board = prev.boards.find((b) => b.id === prev.activeBoardId);
+        if (!board) return prev;
+        const layerMap = new Map(board.layers.map((l) => [l.id, l]));
+        const unlockedVisible = board.objects.filter((obj) => {
+          const l = layerMap.get(obj.layerId);
+          const visible = l ? l.visible : true;
+          const locked = obj.locked || Boolean(l?.locked);
+          return visible && !locked;
+        });
+        const nextZ = board.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
+        const res = computeCadTrimSweepStep(
+          prevWorld,
+          currWorld,
+          unlockedVisible,
+          hitTolerance,
+          nextZ,
+          { extendBoundaries }
+        );
+        if (!res.changed) return prev;
+        cutSweepModifiedRef.current = true;
+        const removeSet = new Set(res.deleteIds);
+        const nextObjects = [
+          ...board.objects.filter((o) => !removeSet.has(o.id)),
+          ...res.addObjects,
+        ];
+        return {
+          ...prev,
+          updatedAt: Date.now(),
+          boards: prev.boards.map((b) =>
+            b.id === prev.activeBoardId ? { ...b, objects: nextObjects } : b
+          ),
+        };
+      });
+    },
+    []
+  );
+
+  const handleEndCutPass = useCallback(() => {
+    const snap = cutSweepSnapshotRef.current;
+    const didModify = cutSweepModifiedRef.current;
+    cutSweepSnapshotRef.current = null;
+    cutSweepModifiedRef.current = false;
+    if (!didModify || !snap) return;
+
+    pushHistory(snap.objects, snap.groups);
+    mutateActiveBoard((b) => {
+      const recomputed = recomputeAssociativeDimensions(b.objects, cadConfig);
+      return {
+        ...b,
+        objects: recomputed,
+        groups: pruneEmptyGroups(recomputed, ensureGroupsArray(b.groups)),
+      };
+    }, true);
+    setSelectedIds([]);
+  }, [cadConfig, mutateActiveBoard, pushHistory]);
 
   // Inicio de pasada completa de borrado parcial: guarda la instantánea previa al arrastre
   const handleStartEraserPass = useCallback(() => {
@@ -1654,7 +1892,9 @@ export default function App() {
       ensureGroupsArray(activeBoard.groups)
     );
     if (!draft) {
-      setNoticeToast('Selecciona una agrupación o al menos 2 elementos válidos para guardar como bloque.');
+      setNoticeToast(
+        'Selecciona una agrupación, una polilínea o al menos 2 elementos válidos para guardar como bloque.'
+      );
       return;
     }
     setSaveBlockModal({ open: true, draft });
@@ -2289,23 +2529,21 @@ export default function App() {
       setPendingMarkerKind(null);
       setAreaExportMode(false);
       if (cmd === 'line') {
-        // V1.11.9-11: Restablece las puntas por defecto de LIN al activar la herramienta desde el historial/CAD
+        // V1.11.16: Conserva la variante y puntas elegidas durante la sesión activa al reactivar LIN
         setToolOptions((p) => {
           const defCaps = getDefaultCapsForLineKind(p.lineKind);
           return {
             ...p,
-            lineStartCap: defCaps.startCap,
-            lineEndCap: defCaps.endCap,
+            lineStartCap: p.lineStartCap ?? defCaps.startCap,
+            lineEndCap: p.lineEndCap ?? defCaps.endCap,
           };
         });
         setActiveTool('line');
       } else if (cmd === 'pline') {
-        // V1.11.9-11: Restablece las puntas por defecto de PL ('none') al iniciar polilínea
+        // V1.11.16: Mantiene intactas lineStartCap/lineEndCap elegidas para la herramienta de líneas durante la sesión
         setToolOptions((p) => ({
           ...p,
           shapeKind: 'polyline',
-          lineStartCap: 'none',
-          lineEndCap: 'none',
         }));
         setActiveTool('shape');
       } else if (
@@ -3356,9 +3594,9 @@ export default function App() {
         x: center.x,
         y: center.y,
         zIndex: maxZ,
-        // V1.11.10-5: Tablas nuevas inician por defecto en Times New Roman 12
+        // V1.11.16: Tablas nuevas inician por defecto en Times New Roman 10 pt
         fontFamily: 'times',
-        fontSize: 12,
+        fontSize: 10,
         color: toolOptions.textColor,
         lang: getRememberedTextLang(settings.spellcheckDefaultLang),
       });
@@ -3507,6 +3745,66 @@ export default function App() {
     ]
   );
 
+  const handleFillClosedSelection = useCallback(() => {
+    if (selectedObjects.length === 0) return;
+    const layerMap = new Map(activeBoard.layers.map((l) => [l.id, l]));
+    const unlockedTargets = selectedObjects.filter((o) => {
+      const layer = layerMap.get(o.layerId);
+      const visible = layer ? layer.visible : true;
+      return visible && !o.locked && !layer?.locked;
+    });
+    const faces = detectClosedRegionsFromSelection(unlockedTargets, activeBoard.layers);
+    if (faces.length === 0) {
+      setNoticeToast('Contorno abierto: no se detectó un área cerrada en la selección.');
+      return;
+    }
+    const defaultInk = getEffectiveBoardColors(
+      settings.theme,
+      settings.canvasBgMode,
+      settings.canvasBgCustomColor,
+      settings.customThemeColors
+    ).defaultInk;
+    const cfg = normalizeFillConfig(toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG);
+    const activeLayer = layerMap.get(activeBoard.activeLayerId);
+    const created = faces.map((face) => {
+      const candidateLayer = face.contributorLayerIds[0]
+        ? layerMap.get(face.contributorLayerIds[0])
+        : undefined;
+      const targetLayerId =
+        candidateLayer && candidateLayer.visible && !candidateLayer.locked
+          ? candidateLayer.id
+          : activeLayer && activeLayer.visible && !activeLayer.locked
+          ? activeLayer.id
+          : activeBoard.activeLayerId;
+      return buildFillShapeFromFace(face, cfg, targetLayerId, activeBoard.layers, defaultInk);
+    });
+    pushHistory(activeBoard.objects, activeBoard.groups);
+    mutateActiveBoard((b) => ({
+      ...b,
+      objects: recomputeAssociativeDimensions([...b.objects, ...created], cadConfig),
+    }));
+    setSelectedIds(created.map((c) => c.id));
+    setNoticeToast(
+      created.length === 1
+        ? 'Relleno aplicado al contorno cerrado.'
+        : `Se rellenaron ${created.length} áreas cerradas.`
+    );
+  }, [
+    activeBoard.activeLayerId,
+    activeBoard.groups,
+    activeBoard.layers,
+    activeBoard.objects,
+    cadConfig,
+    mutateActiveBoard,
+    pushHistory,
+    selectedObjects,
+    settings.canvasBgCustomColor,
+    settings.canvasBgMode,
+    settings.customThemeColors,
+    settings.theme,
+    toolOptions.fillOptions,
+  ]);
+
   const handleExecuteQuickCatalogItem = useCallback(
     (item: CadCatalogItem) => {
       setQuickCmdOpen(false);
@@ -3539,6 +3837,10 @@ export default function App() {
           break;
         case 'cut':
           setActiveTool('cut');
+          break;
+        case 'fill':
+          setSelectedIds([]);
+          setActiveTool('fill');
           break;
         case 'text':
           handleInsertTextObject();
@@ -3620,7 +3922,7 @@ export default function App() {
         layerId: board.activeLayerId,
         zIndex: maxZ,
         fontFamily: 'times',
-        fontSize: 12,
+        fontSize: 10,
         color: toolOptions.textColor,
         lang: getRememberedTextLang(settings.spellcheckDefaultLang),
       });
@@ -3706,7 +4008,7 @@ export default function App() {
           Math.max(maxZ, doc.zIndex),
           {
             fontFamily: 'times',
-            fontSize: 12,
+            fontSize: 10,
             color: toolOptions.textColor,
             lang: getRememberedTextLang(settings.spellcheckDefaultLang),
           }
@@ -3776,7 +4078,7 @@ export default function App() {
             {
               preferTable: options?.preferTable,
               fontFamily: 'times',
-              fontSize: 12,
+              fontSize: 10,
               color: toolOptions.textColor,
               lang: getRememberedTextLang(settings.spellcheckDefaultLang),
               onTableTruncated: (rows, cols) => {
@@ -3962,11 +4264,40 @@ export default function App() {
         return;
       }
 
-      const meta = getInternalClipboardMeta();
-      const internalClip = getInternalClipboard();
       const rawPlainText = e.clipboardData?.getData('text/plain') || '';
       const plainText = rawPlainText.trim();
       const htmlText = e.clipboardData?.getData('text/html') || '';
+
+      // V1.11.16: Si hay una tabla seleccionada con celdas seleccionadas, pegar celdas (fórmulas/TSV) dentro de la tabla
+      const selTbl =
+        selectedObjects.length === 1 && selectedObjects[0].type === 'table' && !selectedObjects[0].locked
+          ? (selectedObjects[0] as TableObject)
+          : null;
+      const selTblCoords = selTbl ? selectedTableCellsByTableId[selTbl.id] || [] : [];
+      if (selTbl && selTblCoords.length > 0) {
+        const anchorPt = selTblCoords[0];
+        const cellClip = tableCellClipboardRef.current;
+        if (cellClip && (!plainText || plainText === cellClip.data.tsv.trim())) {
+          e.preventDefault();
+          handleTablePasteCells(selTbl.id, anchorPt);
+          return;
+        }
+        const pastedExternal = pasteTabularTextIntoTable(
+          selTbl,
+          anchorPt.r,
+          anchorPt.c,
+          rawPlainText,
+          htmlText
+        );
+        if (pastedExternal) {
+          e.preventDefault();
+          handleUpdateObjects([selTbl.id], () => pastedExternal.table, true);
+          return;
+        }
+      }
+
+      const meta = getInternalClipboardMeta();
+      const internalClip = getInternalClipboard();
       const shouldPreferInternal = Boolean(
         internalClip &&
           internalClip.objects.length > 0 &&
@@ -4049,7 +4380,16 @@ export default function App() {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [editingTableCell, handlePaste, insertTableFromMatrix, processIncomingFiles]);
+  }, [
+    editingTableCell,
+    handlePaste,
+    insertTableFromMatrix,
+    processIncomingFiles,
+    selectedObjects,
+    selectedTableCellsByTableId,
+    handleTablePasteCells,
+    handleUpdateObjects,
+  ]);
 
   // Cierra la edición de celda si la tabla deja de estar seleccionada
   useEffect(() => {
@@ -4169,6 +4509,10 @@ export default function App() {
         }
         if (e.key === 'Escape') {
           e.preventDefault();
+          if (activeInlineEquation) {
+            activeRichTextEditorRef.current?.finishInlineEquationEditing(true);
+            return;
+          }
           handleSetEditingEquationId(null);
           handleSetEditingTextId(null);
           setEditingDimensionId(null);
@@ -4271,12 +4615,44 @@ export default function App() {
         handleSaveNow();
         return;
       }
+      if (ctrl && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'h')) {
+        if (selectedObjects.length === 1 && selectedObjects[0].type === 'table') {
+          e.preventDefault();
+          setTableFindOpenVersion((v) => v + 1);
+          return;
+        }
+      }
       if (ctrl && e.key.toLowerCase() === 'c') {
+        if (
+          selectedObjects.length === 1 &&
+          selectedObjects[0].type === 'table' &&
+          (selectedTableCellsByTableId[selectedObjects[0].id]?.length ?? 0) > 0
+        ) {
+          e.preventDefault();
+          handleTableCopyCells(
+            selectedObjects[0].id,
+            selectedTableCellsByTableId[selectedObjects[0].id]
+          );
+          return;
+        }
         e.preventDefault();
         handleCopy();
         return;
       }
       if (ctrl && e.key.toLowerCase() === 'x') {
+        if (
+          selectedObjects.length === 1 &&
+          selectedObjects[0].type === 'table' &&
+          !selectedObjects[0].locked &&
+          (selectedTableCellsByTableId[selectedObjects[0].id]?.length ?? 0) > 0
+        ) {
+          e.preventDefault();
+          handleTableCutCells(
+            selectedObjects[0].id,
+            selectedTableCellsByTableId[selectedObjects[0].id]
+          );
+          return;
+        }
         e.preventDefault();
         handleCut();
         return;
@@ -4297,7 +4673,7 @@ export default function App() {
         else handleGroup();
         return;
       }
-      // Atajos de formato de texto cuando hay cuadros de texto seleccionados como objeto (fuera de edición)
+      // Atajos de formato de texto cuando hay cuadros de texto o celdas de tabla seleccionadas (fuera de edición)
       if (
         ctrl &&
         !anyBlockingModal &&
@@ -4306,6 +4682,28 @@ export default function App() {
           e.key.toLowerCase() === 'u' ||
           e.key.toLowerCase() === 'j')
       ) {
+        if (
+          selectedObjects.length === 1 &&
+          selectedObjects[0].type === 'table' &&
+          !selectedObjects[0].locked &&
+          (selectedTableCellsByTableId[selectedObjects[0].id]?.length ?? 0) > 0 &&
+          e.key.toLowerCase() !== 'j'
+        ) {
+          e.preventDefault();
+          const tbl = selectedObjects[0] as TableObject;
+          const coords = selectedTableCellsByTableId[tbl.id];
+          const prop = e.key.toLowerCase() === 'b' ? 'bold' : e.key.toLowerCase() === 'i' ? 'italic' : 'underline';
+          const sum = getTableCellsBatchSummary(tbl, coords);
+          handleUpdateObjects(
+            [tbl.id],
+            (o) =>
+              applyFormattingToTableCells(o as TableObject, coords, {
+                stylePatch: { [prop]: sum?.[prop] !== true },
+              }),
+            true
+          );
+          return;
+        }
         const editableTexts = selectedObjects.filter(
           (o): o is TextObject => o.type === 'text' && !o.locked
         );
@@ -4371,6 +4769,22 @@ export default function App() {
         return;
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (
+          selectedObjects.length === 1 &&
+          selectedObjects[0].type === 'table' &&
+          !selectedObjects[0].locked &&
+          (selectedTableCellsByTableId[selectedObjects[0].id]?.length ?? 0) > 0
+        ) {
+          e.preventDefault();
+          const tbl = selectedObjects[0] as TableObject;
+          const coords = selectedTableCellsByTableId[tbl.id];
+          handleUpdateObjects(
+            [tbl.id],
+            (o) => clearTableCellsContent(o as TableObject, coords),
+            true
+          );
+          return;
+        }
         if (selectedIds.length > 0) {
           e.preventDefault();
           handleDeleteObjects(selectedIds);
@@ -4463,6 +4877,12 @@ export default function App() {
             setCadSession(INITIAL_CAD_SESSION);
             setActiveTool('cut');
             break;
+          case 'f':
+            setPendingMarkerKind(null);
+            setCadSession(INITIAL_CAD_SESSION);
+            setSelectedIds([]);
+            setActiveTool('fill');
+            break;
           case 'n':
             setPendingMarkerKind(null);
             setCadSession(INITIAL_CAD_SESSION);
@@ -4528,6 +4948,9 @@ export default function App() {
     editingEquationId,
     editingDimensionId,
     editingTableCell,
+    selectedTableCellsByTableId,
+    handleTableCopyCells,
+    handleTableCutCells,
     deleteSheetConfirm,
     cadInputValue,
   ]);
@@ -4674,6 +5097,7 @@ export default function App() {
       onDistribute: handleDistribute,
       onJoinSegments: handleJoinSegments,
       onCreatePolylineFromSelection: handleCreatePolylineFromSelection,
+      onFillClosedSelection: handleFillClosedSelection,
       onAlignEndpoints: handleAlignEndpoints,
       onStartCadCommand: handleCadStartCommand,
       onSelectShapeAndDraw: (shapeKind) => {
@@ -4730,6 +5154,7 @@ export default function App() {
       handleDeleteObjects,
       handleDistribute,
       handleDuplicate,
+      handleFillClosedSelection,
       handleGroup,
       handleInsertStickyObject,
       handleInsertTable,
@@ -4855,6 +5280,7 @@ export default function App() {
             setAreaExportMode(false);
             setCadSession(INITIAL_CAD_SESSION);
             setCadInputValue('');
+            if (t === 'fill') setSelectedIds([]);
             setActiveTool(t);
           }}
           onStartCadCommand={handleCadStartCommand}
@@ -4875,6 +5301,10 @@ export default function App() {
           boards={project.boards}
           activeBoardId={activeBoard.id}
           onSelectBoard={(boardId) => {
+            handleSetEditingTableCell(null, null);
+            if (document.activeElement instanceof HTMLElement && stageRef.current?.contains(document.activeElement)) {
+              document.activeElement.blur();
+            }
             setProject((prev) => ({
               ...prev,
               activeBoardId: boardId,
@@ -4882,6 +5312,7 @@ export default function App() {
             }));
             scheduleViewportPersist();
             setSelectedIds([]);
+            setSelectedTableCellsByTableId({});
             equationEditSnapRef.current = null;
             textEditSnapRef.current = null;
             tableCellEditSnapRef.current = null;
@@ -4904,6 +5335,7 @@ export default function App() {
           onDuplicateBoard={(boardId) => {
             const src = project.boards.find((b) => b.id === boardId);
             if (!src) return;
+            handleSetEditingTableCell(null, null);
             const copy: Board = {
               ...JSON.parse(JSON.stringify(src)),
               id: uid('board'),
@@ -4929,6 +5361,7 @@ export default function App() {
           }}
           onDeleteBoard={(boardId) => {
             if (project.boards.length <= 1) return;
+            handleSetEditingTableCell(null, null);
             setProject((prev) => {
               const remaining = prev.boards.filter((b) => b.id !== boardId);
               const nextActive =
@@ -4941,6 +5374,8 @@ export default function App() {
               };
             });
             setSelectedIds([]);
+            setSelectedTableCellsByTableId({});
+            setEditingTableCell(null);
             setActiveSheetIndex(0);
             markProjectDirty();
           }}
@@ -5039,6 +5474,7 @@ export default function App() {
                 setAreaExportMode(false);
                 setCadSession(INITIAL_CAD_SESSION);
                 setCadInputValue('');
+                if (t === 'fill') setSelectedIds([]);
                 setActiveTool(t);
               }}
               onSelectShapeKind={(kind) => {
@@ -5078,64 +5514,67 @@ export default function App() {
 
         {/* V1.11.9-fix: Restaurar flex-col en el área central para que CanvasStage ocupe el espacio disponible y CadCommandBar quede anclada abajo */}
         <div className="relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-          {/* V1.11.9-19 & V1.11.10-7: Cinta superior contextual compartida para Ecuación, Cuadro de texto y Celda de tabla */}
+          {/* V1.11.9-19 & V1.11.16: Cinta superior contextual compartida para Ecuación, Cuadro de texto y Barra integral de Tablas */}
           {(() => {
-            const editingTableRaw = editingTableCell
+            const selectedSingleTable =
+              selectedObjects.length === 1 && selectedObjects[0].type === 'table'
+                ? (selectedObjects[0] as TableObject)
+                : null;
+            const activeTableRaw = editingTableCell
               ? activeBoard.objects.find(
                   (o): o is TableObject =>
                     o.id === editingTableCell.objectId && o.type === 'table'
-                ) || null
+                ) || selectedSingleTable
+              : selectedSingleTable;
+
+            const activeTableMeta = activeTableRaw
+              ? (() => {
+                  const safeTbl = normalizarTabla(activeTableRaw);
+                  const storedSel = selectedTableCellsByTableId[safeTbl.id] || [];
+                  const editCoord =
+                    editingTableCell && editingTableCell.objectId === safeTbl.id
+                      ? {
+                          r: Math.max(0, Math.min(safeTbl.rows - 1, editingTableCell.r)),
+                          c: Math.max(0, Math.min(safeTbl.cols - 1, editingTableCell.c)),
+                        }
+                      : null;
+                  const targetCoords: TableCellCoord[] =
+                    storedSel.length > 0
+                      ? storedSel
+                      : editCoord
+                      ? [editCoord]
+                      : [{ r: 0, c: 0 }];
+                  const primaryPt = editCoord || targetCoords[0] || { r: 0, c: 0 };
+                  const fallbackSummary = {
+                    fontFamily: safeTbl.fontFamily ?? 'times',
+                    fontSize: safeTbl.fontSize ?? 10,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    align: 'left' as const,
+                    listStyle: 'none' as const,
+                    verticalAlign: 'top' as const,
+                    color: safeTbl.color || '#0f172a',
+                    backgroundColor: 'auto',
+                  };
+                  const summary =
+                    getTableCellsBatchSummary(safeTbl, targetCoords) || fallbackSummary;
+                  return {
+                    table: safeTbl,
+                    selectedCells: storedSel.length > 0 ? storedSel : targetCoords,
+                    targetCoords,
+                    primaryPt,
+                    editingCell: editCoord,
+                    summary,
+                  };
+                })()
               : null;
-            const editingTableMeta =
-              editingTableCell && editingTableRaw
-                ? (() => {
-                    const safeTbl = normalizarTabla(editingTableRaw);
-                    const cell = safeTbl.cells[editingTableCell.r]?.[editingTableCell.c];
-                    if (!cell) return null;
-                    const isHdr = safeTbl.hasHeaderRow && editingTableCell.r === 0;
-                    const defaults = getTableDefaultRunStyle(safeTbl, isHdr);
-                    const ribbonTextObj: TextObject = {
-                      id: `${safeTbl.id}_cell_${editingTableCell.r}_${editingTableCell.c}`,
-                      type: 'text',
-                      layerId: safeTbl.layerId,
-                      x: safeTbl.x,
-                      y: safeTbl.y,
-                      width: safeTbl.colWidths[editingTableCell.c] ?? 120,
-                      height: safeTbl.rowHeights[editingTableCell.r] ?? 36,
-                      widthMode: 'fixed',
-                      autoWidth: false,
-                      rotation: 0,
-                      opacity: safeTbl.opacity,
-                      locked: safeTbl.locked,
-                      zIndex: safeTbl.zIndex,
-                      content: cell.content,
-                      paragraphs: cell.paragraphs,
-                      fontFamily: defaults.fontFamily,
-                      fontSize: defaults.fontSize,
-                      color: defaults.color,
-                      backgroundColor: 'transparent',
-                      bold: defaults.bold,
-                      italic: defaults.italic,
-                      underline: defaults.underline,
-                      align: cell.align || 'left',
-                      listStyle: cell.listStyle ?? 'none',
-                      lang: safeTbl.lang,
-                    };
-                    return {
-                      table: safeTbl,
-                      r: editingTableCell.r,
-                      c: editingTableCell.c,
-                      defaults,
-                      ribbonTextObj,
-                    };
-                  })()
-                : null;
 
             const showTopRibbon = Boolean(
               editingEquation ||
                 (inlineRibbonEquation && activeInlineEquation) ||
                 editingText ||
-                editingTableMeta
+                activeTableMeta
             );
             if (!showTopRibbon) return null;
 
@@ -5275,6 +5714,9 @@ export default function App() {
                         setEquationSelection(null);
                         handleSetEditingEquationId(null);
                       }}
+                      onRestoreFocus={() => {
+                        equationInputRef.current?.focus({ preventScroll: true });
+                      }}
                     />
                   ) : inlineRibbonEquation && activeInlineEquation ? (
                     <EquationRibbonBar
@@ -5320,6 +5762,9 @@ export default function App() {
                       }}
                       onFinish={() => {
                         activeRichTextEditorRef.current?.finishInlineEquationEditing(true);
+                      }}
+                      onRestoreFocus={() => {
+                        activeRichTextEditorRef.current?.focusInlineEquationInput();
                       }}
                     />
                   ) : editingText ? (
@@ -5387,70 +5832,464 @@ export default function App() {
                       onFinish={() => handleSetEditingTextId(null)}
                       onCancelFocus={() => activeRichTextEditorRef.current?.focus()}
                     />
-                  ) : editingTableMeta ? (
-                    <TextRibbonBar
-                      textObject={editingTableMeta.ribbonTextObj}
-                      summary={richTextSummary}
-                      lang={
-                        editingTableMeta.table.lang ??
-                        getRememberedTextLang(settings.spellcheckDefaultLang)
-                      }
-                      customSwatches={settings.customColorSwatches}
-                      onUpdateCustomSwatches={(next) =>
-                        setSettings((s) => ({ ...s, customColorSwatches: next }))
-                      }
-                      onApplyStyle={(patch, opts) =>
-                        activeRichTextEditorRef.current?.applyStyle(patch, opts)
-                      }
-                      onStepFontSize={(delta) =>
-                        activeRichTextEditorRef.current?.stepFontSize(delta, { restoreFocus: true })
-                      }
-                      onApplyAlign={(align) =>
-                        activeRichTextEditorRef.current?.applyAlign(align, { restoreFocus: true })
-                      }
-                      onChangeListStyle={(nextListStyle) => {
-                        activeRichTextEditorRef.current?.applyListStyle(nextListStyle, {
-                          restoreFocus: true,
-                        });
-                      }}
-                      onChangeLang={(nextLang) => {
-                        handleUpdateObjects(
-                          [editingTableMeta.table.id],
-                          (o) => ({ ...(o as TableObject), lang: nextLang }),
-                          false
-                        );
-                        requestAnimationFrame(() => activeRichTextEditorRef.current?.focus());
-                      }}
-                      onStartColorPreview={() => {
-                        activeRichTextEditorRef.current?.pushCheckpoint('discrete');
-                        tableRibbonColorSnapRef.current = editingTableMeta.table;
-                      }}
-                      onPreviewColor={(hex) => {
-                        activeRichTextEditorRef.current?.applyStyle(
-                          { color: hex },
-                          { restoreFocus: false, recordHistory: false }
-                        );
-                      }}
-                      onCommitColor={(hex) => {
-                        tableRibbonColorSnapRef.current = null;
-                        activeRichTextEditorRef.current?.applyStyle(
-                          { color: hex },
-                          { restoreFocus: true, recordHistory: false }
-                        );
-                      }}
-                      onCancelColorPreview={() => {
-                        const snap = tableRibbonColorSnapRef.current;
-                        tableRibbonColorSnapRef.current = null;
-                        if (snap) {
-                          handleUpdateObjects([snap.id], () => snap, false);
-                        }
-                      }}
-                      onInsertEquation={() => {
-                        activeRichTextEditorRef.current?.openInlineEquation();
-                      }}
-                      onFinish={() => handleSetEditingTableCell(null, null)}
-                      onCancelFocus={() => activeRichTextEditorRef.current?.focus()}
-                    />
+                  ) : activeTableMeta ? (
+                    (() => {
+                      const { table: safeTbl, selectedCells, targetCoords, primaryPt, editingCell, summary } =
+                        activeTableMeta;
+                      const isLiveCellEditor =
+                        Boolean(editingCell) &&
+                        Boolean(activeRichTextEditorRef.current) &&
+                        selectedCells.length <= 1;
+                      const uniqueRows = Array.from(new Set(targetCoords.map((pt) => pt.r)));
+                      const uniqueCols = Array.from(new Set(targetCoords.map((pt) => pt.c)));
+                      const minRow = Math.min(...uniqueRows);
+                      const maxRow = Math.max(...uniqueRows);
+                      const minCol = Math.min(...uniqueCols);
+                      const maxCol = Math.max(...uniqueCols);
+                      return (
+                        <TableToolbar
+                          table={safeTbl}
+                          selectedCells={selectedCells}
+                          activeCell={primaryPt}
+                          editingCell={editingCell}
+                          summary={
+                            isLiveCellEditor && richTextSummary
+                              ? {
+                                  ...summary,
+                                  fontFamily: richTextSummary.fontFamily,
+                                  fontSize: richTextSummary.fontSize,
+                                  bold: richTextSummary.bold,
+                                  italic: richTextSummary.italic,
+                                  underline: richTextSummary.underline,
+                                  align: richTextSummary.align,
+                                  listStyle: richTextSummary.listStyle,
+                                  color: richTextSummary.color,
+                                }
+                              : summary
+                          }
+                          canUndo={undoStack.length > 0}
+                          canRedo={redoStack.length > 0}
+                          canPasteCells={Boolean(tableCellClipboard)}
+                          formatPainterActive={Boolean(tableFormatPainter)}
+                          findOpenRequestVersion={tableFindOpenVersion}
+                          documentName={safeTbl.name || 'Tabla 1'}
+                          zoomPercent={Math.round(activeBoard.viewport.zoom * 100)}
+                          customSwatches={settings.customColorSwatches}
+                          onUpdateCustomSwatches={(next) =>
+                            setSettings((s) => ({ ...s, customColorSwatches: next }))
+                          }
+                          onUndo={handleUndo}
+                          onRedo={handleRedo}
+                          onCutCells={() => handleTableCutCells(safeTbl.id, targetCoords)}
+                          onCopyCells={() => handleTableCopyCells(safeTbl.id, targetCoords)}
+                          onPasteCells={() => handleTablePasteCells(safeTbl.id, primaryPt)}
+                          onToggleFormatPainter={handleToggleTableFormatPainter}
+                          onClearCells={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => clearTableCellsContent(o as TableObject, targetCoords),
+                              true
+                            )
+                          }
+                          onSelectMatches={(matches) => pushTableSelectionSync(safeTbl.id, matches)}
+                          onCommitCellFormulaOrValue={(r, c, rawValue) => {
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => setTableCellRawValue(o as TableObject, r, c, rawValue),
+                              true
+                            );
+                            if (editingTableCell?.objectId === safeTbl.id) {
+                              handleSetEditingTableCell(null, null);
+                            }
+                          }}
+                          onCancelFormulaEdit={() => {
+                            if (editingTableCell?.objectId === safeTbl.id) {
+                              handleSetEditingTableCell(null, null);
+                            }
+                          }}
+                          onInsertRow={(where) => {
+                            const idx = where === 'above' ? minRow : maxRow + 1;
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => addTableRow(o as TableObject, idx),
+                              true
+                            );
+                          }}
+                          onInsertCol={(where) => {
+                            const idx = where === 'left' ? minCol : maxCol + 1;
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => addTableCol(o as TableObject, idx),
+                              true
+                            );
+                          }}
+                          onDeleteSelectedRows={() => {
+                            if (safeTbl.rows <= 1) return;
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => removeTableRows(o as TableObject, uniqueRows),
+                              true
+                            );
+                            if (editingTableCell?.objectId === safeTbl.id) {
+                              handleSetEditingTableCell(null, null);
+                            }
+                          }}
+                          onDeleteSelectedCols={() => {
+                            if (safeTbl.cols <= 1) return;
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => removeTableCols(o as TableObject, uniqueCols),
+                              true
+                            );
+                            if (editingTableCell?.objectId === safeTbl.id) {
+                              handleSetEditingTableCell(null, null);
+                            }
+                          }}
+                          onSetColWidth={(colIdx, widthPx) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => setTableColWidth(o as TableObject, colIdx, widthPx),
+                              true
+                            )
+                          }
+                          onSetRowHeight={(rowIdx, heightPx) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => setTableRowHeight(o as TableObject, rowIdx, heightPx),
+                              true
+                            )
+                          }
+                          onAutoFitCol={(colIdx) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => autoFitTableColWidth(o as TableObject, colIdx),
+                              true
+                            )
+                          }
+                          onAutoFitRow={(rowIdx) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => autoFitTableRowHeight(o as TableObject, rowIdx),
+                              true
+                            )
+                          }
+                          onHideRows={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => hideTableRows(o as TableObject, uniqueRows),
+                              true
+                            )
+                          }
+                          onShowAllRows={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => showTableRows(o as TableObject),
+                              true
+                            )
+                          }
+                          onHideCols={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => hideTableCols(o as TableObject, uniqueCols),
+                              true
+                            )
+                          }
+                          onShowAllCols={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => showTableCols(o as TableObject),
+                              true
+                            )
+                          }
+                          onMoveRow={(delta) => {
+                            const fromIdx = primaryPt.r;
+                            const toIdx = Math.max(0, Math.min(safeTbl.rows - 1, fromIdx + delta));
+                            if (fromIdx === toIdx) return;
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => moveTableRow(o as TableObject, fromIdx, toIdx),
+                              true
+                            );
+                            pushTableSelectionSync(safeTbl.id, [{ r: toIdx, c: primaryPt.c }]);
+                          }}
+                          onMoveCol={(delta) => {
+                            const fromIdx = primaryPt.c;
+                            const toIdx = Math.max(0, Math.min(safeTbl.cols - 1, fromIdx + delta));
+                            if (fromIdx === toIdx) return;
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => moveTableCol(o as TableObject, fromIdx, toIdx),
+                              true
+                            );
+                            pushTableSelectionSync(safeTbl.id, [{ r: primaryPt.r, c: toIdx }]);
+                          }}
+                          onApplyStylePatch={(patch) => {
+                            if (isLiveCellEditor) {
+                              activeRichTextEditorRef.current?.applyStyle(patch, {
+                                restoreFocus: true,
+                              });
+                              return;
+                            }
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) =>
+                                applyFormattingToTableCells(o as TableObject, targetCoords, {
+                                  stylePatch: patch,
+                                }),
+                              true
+                            );
+                          }}
+                          onStepFontSize={(delta) => {
+                            if (isLiveCellEditor) {
+                              activeRichTextEditorRef.current?.stepFontSize(delta, {
+                                restoreFocus: true,
+                              });
+                              return;
+                            }
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) =>
+                                applyFormattingToTableCells(o as TableObject, targetCoords, {
+                                  stepFontSizeDelta: delta,
+                                }),
+                              true
+                            );
+                          }}
+                          onApplyAlign={(align) => {
+                            if (isLiveCellEditor) {
+                              activeRichTextEditorRef.current?.applyAlign(align, {
+                                restoreFocus: true,
+                              });
+                              return;
+                            }
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) =>
+                                applyFormattingToTableCells(o as TableObject, targetCoords, {
+                                  align,
+                                }),
+                              true
+                            );
+                          }}
+                          onApplyVerticalAlign={(verticalAlign) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) =>
+                                applyFormattingToTableCells(o as TableObject, targetCoords, {
+                                  verticalAlign,
+                                }),
+                              true
+                            )
+                          }
+                          onToggleWrapText={() => {
+                            const cur =
+                              safeTbl.cells[primaryPt.r]?.[primaryPt.c]?.wrapText !== false;
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => setTableCellsWrapText(o as TableObject, targetCoords, !cur),
+                              true
+                            );
+                          }}
+                          onApplyFillColor={(color) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) =>
+                                applyFormattingToTableCells(o as TableObject, targetCoords, {
+                                  backgroundColor: color === 'transparent' ? null : color,
+                                }),
+                              true
+                            )
+                          }
+                          onMergeCells={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => mergeTableCells(o as TableObject, targetCoords),
+                              true
+                            )
+                          }
+                          onUnmergeCells={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => unmergeTableCells(o as TableObject, targetCoords),
+                              true
+                            )
+                          }
+                          onApplyBorderPreset={(preset, opts) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) =>
+                                applyTableBorderPreset(
+                                  o as TableObject,
+                                  targetCoords,
+                                  preset,
+                                  opts
+                                ),
+                              true
+                            )
+                          }
+                          onSetNumberFormat={(kind) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) =>
+                                setTableCellsNumberFormat(o as TableObject, targetCoords, {
+                                  kind,
+                                }),
+                              true
+                            )
+                          }
+                          onStepDecimals={(delta) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => stepTableCellsDecimals(o as TableObject, targetCoords, delta),
+                              true
+                            )
+                          }
+                          onToggleThousands={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => toggleTableCellsThousands(o as TableObject, targetCoords),
+                              true
+                            )
+                          }
+                          onSortColumn={(direction) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => sortTableByColumn(o as TableObject, primaryPt.c, direction),
+                              true
+                            )
+                          }
+                          onApplyFilter={(col, operator, value) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => {
+                                const t = o as TableObject;
+                                const cur = t.filters || [];
+                                return {
+                                  ...t,
+                                  filters: [...cur.filter((f) => f.col !== col), { col, operator, value }],
+                                };
+                              },
+                              true
+                            )
+                          }
+                          onClearFilters={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => {
+                                const next = { ...(o as TableObject) };
+                                delete next.filters;
+                                return next;
+                              },
+                              true
+                            )
+                          }
+                          onSetFrozenPanes={(frozenRows, frozenCols) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => setTableFrozenPanes(o as TableObject, frozenRows, frozenCols),
+                              true
+                            )
+                          }
+                          onAddConditionalRule={(rule) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => {
+                                const t = o as TableObject;
+                                const cur = t.conditionalRules || [];
+                                return {
+                                  ...t,
+                                  conditionalRules: [...cur, { ...rule, id: uid('cond') }],
+                                };
+                              },
+                              true
+                            )
+                          }
+                          onRemoveConditionalRule={(id) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => {
+                                const t = o as TableObject;
+                                const nextRules = (t.conditionalRules || []).filter(
+                                  (r) => r.id !== id
+                                );
+                                const next = { ...t };
+                                if (nextRules.length > 0) next.conditionalRules = nextRules;
+                                else delete next.conditionalRules;
+                                return next;
+                              },
+                              true
+                            )
+                          }
+                          onDuplicateRange={() => {
+                            const res = duplicateTableRange(safeTbl, targetCoords);
+                            handleUpdateObjects([safeTbl.id], () => res.table, true);
+                            if (res.newCoords.length > 0) {
+                              pushTableSelectionSync(safeTbl.id, res.newCoords);
+                            }
+                          }}
+                          onDuplicateTable={() => {
+                            const maxZ =
+                              activeBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
+                            const copy = duplicateWholeTable(safeTbl, maxZ);
+                            handleAddObject(copy);
+                            setSelectedIds([copy.id]);
+                          }}
+                          onReplaceTableMutation={(nextTable, recordHistory = true) =>
+                            handleUpdateObjects([safeTbl.id], () => nextTable, recordHistory)
+                          }
+                          onCreateNewTable={(rows, cols) => handleInsertTable(rows, cols, 'center')}
+                          onRenameTable={(name) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => renameTable(o as TableObject, name),
+                              true
+                            )
+                          }
+                          onApplyPreset={(preset) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => applyTablePreset(o as TableObject, preset),
+                              true
+                            )
+                          }
+                          onToggleGridlines={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) =>
+                                setTableShowGridlines(
+                                  o as TableObject,
+                                  (o as TableObject).showGridlines === false
+                                ),
+                              true
+                            )
+                          }
+                          onToggleHeaderRow={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => {
+                                const t = o as TableObject;
+                                return normalizarTabla({ ...t, hasHeaderRow: !t.hasHeaderRow });
+                              },
+                              true
+                            )
+                          }
+                          onUpdatePrintConfig={(patch) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => updateTablePrintConfig(o as TableObject, patch),
+                              true
+                            )
+                          }
+                          onExportTablePdf={() => {
+                            const safeName = (safeTbl.name || 'tabla')
+                              .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                              .slice(0, 48);
+                            void exportTableToPdf(safeTbl, `${safeName || 'tabla'}.pdf`);
+                          }}
+                          onFinishCellEdit={() => handleSetEditingTableCell(null, null)}
+                        />
+                      );
+                    })()
                   ) : null}
                 </div>
               </div>
@@ -5519,6 +6358,10 @@ export default function App() {
             onEraserSweep={handleEraserSweep}
             onEndEraserPass={handleEndEraserPass}
             onApplyCutChanges={handleApplyCutChanges}
+            onStartCutPass={handleStartCutPass}
+            onCutSweepStep={handleCutSweepStep}
+            onEndCutPass={handleEndCutPass}
+            onUpdateToolOptions={(patch) => setToolOptions((prev) => ({ ...prev, ...patch }))}
             onCursorMove={handleCanvasCursorMove}
             onInteractionActiveChange={handleCanvasInteractionActiveChange}
             onCanvasPointerActivity={setPointerOverCanvas}
@@ -5629,9 +6472,56 @@ export default function App() {
               (typeof navigator !== 'undefined' && Boolean(navigator.clipboard))
             }
             clearTableCellSelectionVersion={clearTableCellSelVersion}
+            externalTableSelectedCells={externalTableSelSync}
+            tableFormatPainterActive={Boolean(tableFormatPainter)}
+            canPasteTableCells={Boolean(tableCellClipboard)}
             onTableSelectedCellsChange={handleTableSelectedCellsChange}
+            onTableCutCells={handleTableCutCells}
+            onTableCopyCells={handleTableCopyCells}
+            onTablePasteCells={handleTablePasteCells}
+            onToggleTableFormatPainter={handleToggleTableFormatPainter}
+            onTableApplyFormatPainter={handleTableApplyFormatPainter}
             onConvertDocumentToTable={handleConvertDocumentToTable}
           />
+
+          {(() => {
+            if (
+              editingEquation ||
+              (inlineRibbonEquation && activeInlineEquation) ||
+              editingText
+            ) {
+              return null;
+            }
+            const selectedSingleTable =
+              selectedObjects.length === 1 && selectedObjects[0].type === 'table'
+                ? (selectedObjects[0] as TableObject)
+                : null;
+            const activeTableRaw = editingTableCell
+              ? activeBoard.objects.find(
+                  (o): o is TableObject =>
+                    o.id === editingTableCell.objectId && o.type === 'table'
+                ) || selectedSingleTable
+              : selectedSingleTable;
+            if (!activeTableRaw) return null;
+            const safeTbl = normalizarTabla(activeTableRaw);
+            const storedSel = selectedTableCellsByTableId[safeTbl.id] || [];
+            const editCoord =
+              editingTableCell && editingTableCell.objectId === safeTbl.id
+                ? {
+                    r: Math.max(0, Math.min(safeTbl.rows - 1, editingTableCell.r)),
+                    c: Math.max(0, Math.min(safeTbl.cols - 1, editingTableCell.c)),
+                  }
+                : null;
+            const statusSelectedCells: TableCellCoord[] =
+              storedSel.length > 0 ? storedSel : editCoord ? [editCoord] : [];
+            return (
+              <TableStatusBar
+                table={safeTbl}
+                selectedCells={statusSelectedCells}
+                zoomPercent={Math.round(activeBoard.viewport.zoom * 100)}
+              />
+            );
+          })()}
 
           {!cleanWorkMode && !bottomBarsCollapsed && (
             <div
@@ -5706,6 +6596,7 @@ export default function App() {
               activeRichTextEditorRef={activeRichTextEditorRef}
               richTextSummary={richTextSummary}
               onConvertDocumentToTable={handleConvertDocumentToTable}
+              onFillClosedSelection={handleFillClosedSelection}
               onToggleCollapse={() => setRightCollapsed((v) => !v)}
               onUpdateSettings={setSettings}
               onUpdateToolOptions={(patch) => setToolOptions((prev) => ({ ...prev, ...patch }))}

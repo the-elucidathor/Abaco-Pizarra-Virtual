@@ -43,6 +43,7 @@ interface EquationRibbonBarProps {
   onJumpNextPlaceholder: () => void;
   onOpenExpandedModal: () => void;
   onFinish: () => void;
+  onRestoreFocus?: () => void;
 }
 
 type RibbonMenuKind = 'builtins' | 'greek' | 'symbols' | 'structures' | null;
@@ -73,6 +74,7 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
   onJumpNextPlaceholder,
   onOpenExpandedModal,
   onFinish,
+  onRestoreFocus,
 }) => {
   const [openMenu, setOpenMenu] = useState<RibbonMenuKind>(null);
   const [symbolGroupId, setSymbolGroupId] = useState<string>(
@@ -546,6 +548,7 @@ export const EquationRibbonBar: React.FC<EquationRibbonBarProps> = React.memo(({
               onStep={(delta) =>
                 onUpdateMeta({ fontSize: Math.max(5, Math.min(96, equation.fontSize + delta)) })
               }
+              onCancelFocus={onRestoreFocus}
               ariaLabel="Tamaño de ecuación (px)"
               title="Tamaño de ecuación (5–96 px)"
             />

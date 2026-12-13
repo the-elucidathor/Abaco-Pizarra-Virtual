@@ -740,6 +740,20 @@ export function applyCadPointPick(
 
   if (cmd === 'pline') {
     const pts = session.points;
+    if (pts.length >= 3) {
+      const startPt = pts[0];
+      if (Math.hypot(pickedWorld.x - startPt.x, pickedWorld.y - startPt.y) <= 1e-2) {
+        return finishOrCloseCadSession(
+          session,
+          true,
+          ctx,
+          objects,
+          selectedIds,
+          config,
+          groups
+        );
+      }
+    }
     if (pts.length > 0) {
       const prevPt = pts[pts.length - 1];
       if (Math.hypot(pickedWorld.x - prevPt.x, pickedWorld.y - prevPt.y) < 1e-3) {
@@ -1729,7 +1743,7 @@ export function executeCadCommandText(
   if (parsed.kind === 'option') {
     const key = parsed.key;
     if (key === 'C' && session.activeCommand === 'pline') {
-      return finishOrCloseCadSession(session, true, ctx);
+      return finishOrCloseCadSession(session, true, ctx, objects, selectedIds, config, groups);
     }
     if (key === 'U') {
       if (session.activeCommand === 'line' && session.lastLineIds.length > 0) {

@@ -19,6 +19,7 @@ export type QuickCatalogExecution =
         | 'pen'
         | 'eraser'
         | 'cut'
+        | 'fill'
         | 'text'
         | 'sticky'
         | 'equation'
@@ -363,6 +364,16 @@ export const CAD_COMMAND_CATALOG: CadCatalogItem[] = [
     aliases: ['RECORTAR', 'TIJERA'],
     keywords: ['dividir', 'recorte'],
     execution: { kind: 'board-action', actionId: 'cut' },
+  },
+  {
+    id: 'tool-fill',
+    code: 'RELLENO',
+    label: 'Relleno / Sombreado (Hatch)',
+    description: 'Detectar área cerrada y aplicar relleno sólido, degradado o achurado (F)',
+    category: 'Tablero',
+    aliases: ['HATCH', 'SOMBREAR', 'ACHURADO'],
+    keywords: ['rellenar', 'sombreado', 'patron', 'contorno'],
+    execution: { kind: 'board-action', actionId: 'fill' },
   },
   {
     id: 'tool-text',

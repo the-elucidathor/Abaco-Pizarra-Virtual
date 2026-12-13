@@ -410,7 +410,7 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
         return (
           <g key={`${g.id}-${idx}`} opacity={0.78}>
             <polyline
-              points={trimmedPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
+              points={trimmedPts.map((p) => `${Number(p.x.toFixed(4))},${Number(p.y.toFixed(4))}`).join(' ')}
               fill="none"
               stroke={strokeCol}
               strokeWidth={effSw}
@@ -472,7 +472,7 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
           <polyline
             key={`${g.id}-${idx}`}
             points={st.points
-              .map((p) => `${(st.x + p.x).toFixed(1)},${(st.y + p.y).toFixed(1)}`)
+              .map((p) => `${Number((st.x + p.x).toFixed(4))},${Number((st.y + p.y).toFixed(4))}`)
               .join(' ')}
             fill="none"
             stroke={strokeCol}
@@ -847,11 +847,21 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
         })()}
 
       {cadSession.activeCommand === 'pline' && cadSession.points.length >= 1 && (() => {
-        const rawPts = [...cadSession.points, ...(cursorPt ? [cursorPt] : [])];
-        const startCap = toolOptions.lineStartCap ?? 'none';
-        const endCap = toolOptions.lineEndCap ?? 'none';
+        const startPt = cadSession.points[0];
+        const isClosingSnap =
+          cadSession.points.length >= 3 &&
+          Boolean(
+            resolvedCursor?.snap?.isPolylineStart ||
+              (cursorPt &&
+                Math.hypot(cursorPt.x - startPt.x, cursorPt.y - startPt.y) <= 8 * invZ)
+          );
+        const rawPts = isClosingSnap
+          ? cadSession.points
+          : [...cadSession.points, ...(cursorPt ? [cursorPt] : [])];
+        const startCap = isClosingSnap ? 'none' : toolOptions.polylineStartCap ?? 'none';
+        const endCap = isClosingSnap ? 'none' : toolOptions.polylineEndCap ?? 'none';
         const trimmedPts =
-          rawPts.length >= 2
+          !isClosingSnap && rawPts.length >= 2
             ? trimPolylineEndpointsForCaps(
                 rawPts,
                 startCap,
@@ -866,17 +876,58 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
         );
         const liveDash = resolveLineStrokeDash(synced.strokeStyle, 'line');
         return (
-          <g opacity={0.9}>
-            <polyline
-              points={trimmedPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
-              fill="none"
-              stroke={toolOptions.shapeStrokeColor}
-              strokeWidth={toolOptions.shapeStrokeWidth}
-              strokeDasharray={liveDash ?? `${6 * invZ} ${4 * invZ}`}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            {rawPts.length >= 2 &&
+          <g opacity={0.92}>
+            {isClosingSnap ? (
+              <polygon
+                points={cadSession.points
+                  .map((p) => `${Number(p.x.toFixed(4))},${Number(p.y.toFixed(4))}`)
+                  .join(' ')}
+                fill={
+                  toolOptions.shapeFillColor && toolOptions.shapeFillColor !== 'transparent'
+                    ? toolOptions.shapeFillColor
+                    : 'rgba(16, 185, 129, 0.08)'
+                }
+                stroke={toolOptions.shapeStrokeColor}
+                strokeWidth={toolOptions.shapeStrokeWidth}
+                strokeDasharray={liveDash ?? `${6 * invZ} ${4 * invZ}`}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            ) : (
+              <polyline
+                points={trimmedPts
+                  .map((p) => `${Number(p.x.toFixed(4))},${Number(p.y.toFixed(4))}`)
+                  .join(' ')}
+                fill="none"
+                stroke={toolOptions.shapeStrokeColor}
+                strokeWidth={toolOptions.shapeStrokeWidth}
+                strokeDasharray={liveDash ?? `${6 * invZ} ${4 * invZ}`}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
+            {isClosingSnap && (
+              <g>
+                <circle
+                  cx={startPt.x}
+                  cy={startPt.y}
+                  r={10 * invZ}
+                  fill="rgba(16, 185, 129, 0.18)"
+                  stroke="#ffffff"
+                  strokeWidth={3 * invZ}
+                />
+                <circle
+                  cx={startPt.x}
+                  cy={startPt.y}
+                  r={10 * invZ}
+                  fill="none"
+                  stroke="#10b981"
+                  strokeWidth={2 * invZ}
+                />
+              </g>
+            )}
+            {!isClosingSnap &&
+              rawPts.length >= 2 &&
               renderEndpointCapSvg(
                 startCap,
                 rawPts[1],
@@ -885,7 +936,8 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                 toolOptions.shapeStrokeWidth,
                 'cad-pl-s'
               )}
-            {rawPts.length >= 2 &&
+            {!isClosingSnap &&
+              rawPts.length >= 2 &&
               renderEndpointCapSvg(
                 endCap,
                 rawPts[rawPts.length - 2],
@@ -1225,11 +1277,12 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
 
       {/* RG (Referencias geométricas) Marker Symbol */}
       {resolvedCursor?.snap && (() => {
-        const { point, kind } = resolvedCursor.snap;
+        const { point, kind, isPolylineStart } = resolvedCursor.snap;
         const r = 6 * invZ;
         const sw = 2 * invZ;
         const haloSw = 3.4 * invZ;
         if (kind === 'endpoint') {
+          const strokeCol = isPolylineStart ? '#10b981' : '#f59e0b';
           return (
             <g>
               <rect
@@ -1248,7 +1301,7 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                 width={r * 2}
                 height={r * 2}
                 fill="none"
-                stroke="#f59e0b"
+                stroke={strokeCol}
                 strokeWidth={sw}
               />
             </g>
@@ -1291,21 +1344,48 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
         }
         if (kind === 'intersection') {
           return (
-            <g stroke="#ef4444" strokeWidth={sw} strokeLinecap="round">
-              <line x1={point.x - r} y1={point.y - r} x2={point.x + r} y2={point.y + r} />
-              <line x1={point.x - r} y1={point.y + r} x2={point.x + r} y2={point.y - r} />
+            <g strokeLinecap="round">
+              <g stroke="#ffffff" strokeOpacity={0.85} strokeWidth={haloSw}>
+                <line x1={point.x - r} y1={point.y - r} x2={point.x + r} y2={point.y + r} />
+                <line x1={point.x - r} y1={point.y + r} x2={point.x + r} y2={point.y - r} />
+              </g>
+              <g stroke="#ef4444" strokeWidth={sw}>
+                <line x1={point.x - r} y1={point.y - r} x2={point.x + r} y2={point.y + r} />
+                <line x1={point.x - r} y1={point.y + r} x2={point.x + r} y2={point.y - r} />
+              </g>
             </g>
           );
         }
         if (kind === 'perpendicular') {
           return (
-            <g stroke="#8b5cf6" strokeWidth={sw} fill="none">
-              <polyline
-                points={`${point.x - r},${point.y - r * 0.4} ${point.x - r},${point.y + r * 0.6} ${point.x + r},${point.y + r * 0.6}`}
-              />
-              <polyline
-                points={`${point.x - r},${point.y} ${point.x},${point.y} ${point.x},${point.y + r * 0.6}`}
-              />
+            <g fill="none">
+              <g stroke="#ffffff" strokeOpacity={0.85} strokeWidth={haloSw}>
+                <polyline
+                  points={`${point.x - r},${point.y - r * 0.4} ${point.x - r},${point.y + r * 0.6} ${point.x + r},${point.y + r * 0.6}`}
+                />
+                <polyline
+                  points={`${point.x - r},${point.y} ${point.x},${point.y} ${point.x},${point.y + r * 0.6}`}
+                />
+              </g>
+              <g stroke="#8b5cf6" strokeWidth={sw}>
+                <polyline
+                  points={`${point.x - r},${point.y - r * 0.4} ${point.x - r},${point.y + r * 0.6} ${point.x + r},${point.y + r * 0.6}`}
+                />
+                <polyline
+                  points={`${point.x - r},${point.y} ${point.x},${point.y} ${point.x},${point.y + r * 0.6}`}
+                />
+              </g>
+            </g>
+          );
+        }
+        if (kind === 'nearest') {
+          const pts = `${point.x - r * 0.9},${point.y - r * 0.9} ${point.x + r * 0.9},${point.y - r * 0.9} ${point.x - r * 0.9},${point.y + r * 0.9} ${point.x + r * 0.9},${point.y + r * 0.9}`;
+          return (
+            <g strokeLinejoin="round">
+              <polygon points={pts} fill="none" stroke="#ffffff" strokeOpacity={0.85} strokeWidth={haloSw} />
+              <polygon points={pts} fill="none" stroke="#14b8a6" strokeWidth={sw} />
+              <circle cx={point.x} cy={point.y} r={2.8 * invZ} fill="#ffffff" fillOpacity={0.95} />
+              <circle cx={point.x} cy={point.y} r={1.8 * invZ} fill="#14b8a6" />
             </g>
           );
         }

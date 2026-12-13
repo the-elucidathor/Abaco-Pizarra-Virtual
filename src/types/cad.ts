@@ -34,6 +34,7 @@ export type CadSnapKind =
   | 'quadrant'
   | 'intersection'
   | 'perpendicular'
+  | 'nearest'
   | 'parallel';
 
 export type CadArcMethod = '3point' | 'center-start-angle';
@@ -73,6 +74,8 @@ export interface CadSnapTarget {
   label: string;
   objectId?: string;
   refSegment?: [Point2D, Point2D];
+  isPolylineStart?: boolean;
+  trackingGuide?: CadTrackingGuideLine | null;
 }
 
 export interface CadConstraintGuide {
@@ -173,6 +176,7 @@ export const DEFAULT_CAD_CONFIG: CadDraftingConfig = {
     quadrant: true,
     intersection: true,
     perpendicular: true,
+    nearest: true,
     parallel: true,
   },
   dynInput: true,

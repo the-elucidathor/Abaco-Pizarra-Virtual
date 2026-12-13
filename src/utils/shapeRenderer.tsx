@@ -1,5 +1,6 @@
 import React from 'react';
 import type {
+  FillConfig,
   LineEndpointCap,
   LineKind,
   Point2D,
@@ -7,6 +8,7 @@ import type {
   StrokeStyle,
 } from '../types/whiteboard';
 import { renderEndpointCapSvg, trimPolylineEndpointsForCaps } from './lineCaps';
+import { buildPolygonWithHolesSvgPath, normalizeFillConfig } from './fillUtils';
 
 export interface ShapeCatalogItem {
   kind: ShapeKind;
@@ -135,7 +137,7 @@ function buildArcPath(w: number, h: number, startAngle: number, endAngle: number
   const end = polarToCartesian(cx, cy, rx, ry, startAngle);
   const diff = (((endAngle - startAngle) % 360) + 360) % 360;
   const largeArcFlag = diff <= 180 ? '0' : '1';
-  return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${rx.toFixed(2)} ${ry.toFixed(2)} 0 ${largeArcFlag} 0 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
+  return `M ${Number(start.x.toFixed(4))} ${Number(start.y.toFixed(4))} A ${Number(rx.toFixed(4))} ${Number(ry.toFixed(4))} 0 ${largeArcFlag} 0 ${Number(end.x.toFixed(4))} ${Number(end.y.toFixed(4))}`;
 }
 
 function regularPolygonPoints(
@@ -149,7 +151,7 @@ function regularPolygonPoints(
   const pts: string[] = [];
   for (let i = 0; i < sides; i++) {
     const ang = (i * 2 * Math.PI) / sides + offsetRad;
-    pts.push(`${(cx + rx * Math.cos(ang)).toFixed(1)},${(cy + ry * Math.sin(ang)).toFixed(1)}`);
+    pts.push(`${Number((cx + rx * Math.cos(ang)).toFixed(4))},${Number((cy + ry * Math.sin(ang)).toFixed(4))}`);
   }
   return pts.join(' ');
 }
@@ -165,11 +167,178 @@ export interface ShapeRenderOptions {
   arcEndAngle?: number;
   customPoints?: Point2D[];
   customVertices?: Point2D[];
+  customHoles?: Point2D[][];
   flipX?: boolean;
   flipY?: boolean;
   // V1.11.9-11: Puntas configurables en polilíneas abiertas
   startCap?: LineEndpointCap;
   endCap?: LineEndpointCap;
+  // V1.11.16: Relleno y sombreado técnico configurable
+  fillConfig?: FillConfig;
+  layerColor?: string;
+  svgUid?: string;
+}
+
+let fallbackSvgUidCounter = 0;
+
+function sanitizeSvgId(raw?: string): string {
+  if (raw && raw.trim()) {
+    return raw.replace(/[^A-Za-z0-9_-]/g, '_');
+  }
+  fallbackSvgUidCounter = (fallbackSvgUidCounter + 1) % 1000000;
+  return `auto_${fallbackSvgUidCounter}`;
+}
+
+interface ResolvedSvgFillPaint {
+  fill: string;
+  fillOpacity: number;
+  defs: React.ReactNode;
+}
+
+function resolveShapeSvgFillPaint(
+  kind: ShapeKind,
+  opts: ShapeRenderOptions
+): ResolvedSvgFillPaint {
+  if (kind === 'arc' || kind === 'curve') {
+    return { fill: 'none', fillOpacity: 1, defs: null };
+  }
+
+  const cfg = opts.fillConfig ? normalizeFillConfig(opts.fillConfig) : null;
+  if (!cfg) {
+    const legacyFill =
+      opts.fillColor && opts.fillColor !== 'transparent' && opts.fillColor !== 'none'
+        ? opts.fillColor
+        : 'none';
+    return { fill: legacyFill, fillOpacity: 1, defs: null };
+  }
+
+  if (cfg.mode === 'none') {
+    return { fill: 'none', fillOpacity: 1, defs: null };
+  }
+
+  const primaryColor = cfg.useLayerColor
+    ? opts.layerColor && opts.layerColor !== 'transparent' && opts.layerColor !== 'none'
+      ? opts.layerColor
+      : opts.strokeColor && opts.strokeColor !== 'transparent' && opts.strokeColor !== 'none'
+      ? opts.strokeColor
+      : cfg.color
+    : cfg.color;
+
+  const opacity = Math.max(0.05, Math.min(1, cfg.opacity));
+
+  if (cfg.mode === 'solid') {
+    return { fill: primaryColor, fillOpacity: opacity, defs: null };
+  }
+
+  const uid = sanitizeSvgId(opts.svgUid);
+
+  if (cfg.mode === 'gradient') {
+    const gradId = `abaco-grad-${uid}`;
+    const secondaryColor = cfg.secondaryTransparent ? primaryColor : cfg.secondaryColor;
+    const secondaryOpacity = cfg.secondaryTransparent ? 0 : opacity;
+
+    if (cfg.gradientKind === 'radial') {
+      return {
+        fill: `url(#${gradId})`,
+        fillOpacity: 1,
+        defs: (
+          <defs>
+            <radialGradient id={gradId} cx="50%" cy="50%" r="55%" fx="50%" fy="50%">
+              <stop offset="0%" stopColor={primaryColor} stopOpacity={opacity} />
+              <stop offset="100%" stopColor={secondaryColor} stopOpacity={secondaryOpacity} />
+            </radialGradient>
+          </defs>
+        ),
+      };
+    }
+
+    const rad = (cfg.gradientAngle * Math.PI) / 180;
+    const dx = Math.cos(rad) * 50;
+    const dy = Math.sin(rad) * 50;
+    return {
+      fill: `url(#${gradId})`,
+      fillOpacity: 1,
+      defs: (
+        <defs>
+          <linearGradient
+            id={gradId}
+            x1={`${(50 - dx).toFixed(2)}%`}
+            y1={`${(50 - dy).toFixed(2)}%`}
+            x2={`${(50 + dx).toFixed(2)}%`}
+            y2={`${(50 + dy).toFixed(2)}%`}
+          >
+            <stop offset="0%" stopColor={primaryColor} stopOpacity={opacity} />
+            <stop offset="100%" stopColor={secondaryColor} stopOpacity={secondaryOpacity} />
+          </linearGradient>
+        </defs>
+      ),
+    };
+  }
+
+  // Hatch / technical pattern
+  const patId = `abaco-hatch-${uid}`;
+  const step = Math.max(4, Math.min(64, cfg.hatchSpacing));
+  const sw = Math.max(0.5, Math.min(8, cfg.hatchStrokeWidth));
+  const angle =
+    cfg.hatchPattern === 'horizontal'
+      ? 0
+      : cfg.hatchPattern === 'vertical'
+      ? 90
+      : cfg.hatchAngle;
+
+  if (cfg.hatchPattern === 'dots') {
+    const r = Math.max(0.75, Math.min(step * 0.35, sw * 0.85));
+    return {
+      fill: `url(#${patId})`,
+      fillOpacity: 1,
+      defs: (
+        <defs>
+          <pattern id={patId} width={step} height={step} patternUnits="userSpaceOnUse">
+            <circle cx={step / 2} cy={step / 2} r={r} fill={primaryColor} fillOpacity={opacity} />
+          </pattern>
+        </defs>
+      ),
+    };
+  }
+
+  return {
+    fill: `url(#${patId})`,
+    fillOpacity: 1,
+    defs: (
+      <defs>
+        <pattern
+          id={patId}
+          width={step}
+          height={step}
+          patternUnits="userSpaceOnUse"
+          patternTransform={`rotate(${-angle})`}
+        >
+          <line
+            x1={0}
+            y1={step / 2}
+            x2={step}
+            y2={step / 2}
+            stroke={primaryColor}
+            strokeWidth={sw}
+            strokeOpacity={opacity}
+            strokeLinecap="square"
+          />
+          {cfg.hatchPattern === 'crosshatch' && (
+            <line
+              x1={step / 2}
+              y1={0}
+              x2={step / 2}
+              y2={step}
+              stroke={primaryColor}
+              strokeWidth={sw}
+              strokeOpacity={opacity}
+              strokeLinecap="square"
+            />
+          )}
+        </pattern>
+      </defs>
+    ),
+  };
 }
 
 export function renderShapeSvgElement(
@@ -178,30 +347,54 @@ export function renderShapeSvgElement(
   h: number,
   opts: ShapeRenderOptions
 ): React.ReactNode {
-  const rendered = renderShapeSvgElementInner(kind, w, h, opts);
-  if (!opts.flipX && !opts.flipY) return rendered;
-  const tx = opts.flipX ? w : 0;
-  const ty = opts.flipY ? h : 0;
-  const sx = opts.flipX ? -1 : 1;
-  const sy = opts.flipY ? -1 : 1;
-  return <g transform={`translate(${tx}, ${ty}) scale(${sx}, ${sy})`}>{rendered}</g>;
+  const paint = resolveShapeSvgFillPaint(kind, opts);
+  const rendered = renderShapeSvgElementInner(kind, w, h, opts, paint);
+  const body =
+    !opts.flipX && !opts.flipY ? (
+      rendered
+    ) : (
+      <g
+        transform={`translate(${opts.flipX ? w : 0}, ${opts.flipY ? h : 0}) scale(${
+          opts.flipX ? -1 : 1
+        }, ${opts.flipY ? -1 : 1})`}
+      >
+        {rendered}
+      </g>
+    );
+  if (!paint.defs) return body;
+  return (
+    <>
+      {paint.defs}
+      {body}
+    </>
+  );
 }
 
 function renderShapeSvgElementInner(
   kind: ShapeKind,
   w: number,
   h: number,
-  opts: ShapeRenderOptions
+  opts: ShapeRenderOptions,
+  paint: ResolvedSvgFillPaint
 ): React.ReactNode {
-  const sw = opts.strokeWidth;
+  const hasVisibleStroke =
+    opts.strokeColor !== 'transparent' &&
+    opts.strokeColor !== 'none' &&
+    opts.strokeWidth > 0;
+  const sw = hasVisibleStroke ? opts.strokeWidth : 0;
   const pad = sw / 2 + 2;
   const iw = Math.max(6, w - pad * 2);
   const ih = Math.max(6, h - pad * 2);
   const dash =
-    opts.strokeStyle === 'dashed' ? '8 5' : opts.strokeStyle === 'dotted' ? '2 5' : undefined;
-  const fill = opts.fillColor === 'transparent' ? 'none' : opts.fillColor;
+    hasVisibleStroke && opts.strokeStyle === 'dashed'
+      ? '8 5'
+      : hasVisibleStroke && opts.strokeStyle === 'dotted'
+      ? '2 5'
+      : undefined;
+  const fill = paint.fill;
+  const fillOpacity = paint.fillOpacity;
   const hiddenDash = `${Math.max(2, sw * 1.4)} ${Math.max(2.5, sw * 1.8)}`;
-  const stroke = opts.strokeColor;
+  const stroke = hasVisibleStroke ? opts.strokeColor : 'none';
 
   if (kind === 'custom-polygon' || (opts.customVertices && opts.customVertices.length >= 2)) {
     const verts = opts.customVertices && opts.customVertices.length >= 2 ? opts.customVertices : [
@@ -224,13 +417,31 @@ function renderShapeSvgElementInner(
         />
       );
     }
+    if (opts.customHoles && opts.customHoles.length > 0) {
+      const pathD = buildPolygonWithHolesSvgPath(verts, opts.customHoles);
+      return (
+        <path
+          d={pathD}
+          fill={fill}
+          fillOpacity={fillOpacity}
+          fillRule="evenodd"
+          stroke={stroke}
+          strokeWidth={sw}
+          strokeDasharray={dash}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      );
+    }
     return (
       <polygon
-        points={verts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
+        points={verts.map((p) => `${Number(p.x.toFixed(4))},${Number(p.y.toFixed(4))}`).join(' ')}
         fill={fill}
+        fillOpacity={fillOpacity}
         stroke={stroke}
         strokeWidth={sw}
         strokeDasharray={dash}
+        strokeLinecap="round"
         strokeLinejoin="round"
       />
     );
@@ -247,6 +458,7 @@ function renderShapeSvgElementInner(
           height={ih}
           rx={opts.cornerRadius || 0}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -261,6 +473,7 @@ function renderShapeSvgElementInner(
           height={ih}
           rx={Math.min(iw, ih) * 0.22}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -275,6 +488,7 @@ function renderShapeSvgElementInner(
           rx={iw / 2}
           ry={ih / 2}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -285,6 +499,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={`${w / 2},${pad} ${w - pad},${h - pad} ${pad},${h - pad}`}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -296,6 +511,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={`${pad},${pad} ${w - pad},${h - pad} ${pad},${h - pad}`}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -307,6 +523,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={`${pad},${pad} ${pad + iw * 0.72},${pad} ${w - pad},${h - pad} ${pad},${h - pad}`}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -318,6 +535,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={`${pad + iw * 0.2},${pad} ${pad + iw * 0.8},${pad} ${w - pad},${h - pad} ${pad},${h - pad}`}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -329,6 +547,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={`${pad + iw * 0.25},${pad} ${w - pad},${pad} ${pad + iw * 0.75},${h - pad} ${pad},${h - pad}`}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -340,6 +559,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={`${w / 2},${pad} ${w - pad},${h / 2} ${w / 2},${h - pad} ${pad},${h / 2}`}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -351,6 +571,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={regularPolygonPoints(w / 2, h / 2, iw / 2, ih / 2, 5)}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -362,6 +583,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={regularPolygonPoints(w / 2, h / 2, iw / 2, ih / 2, 6, 0)}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -373,6 +595,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={regularPolygonPoints(w / 2, h / 2, iw / 2, ih / 2, 8, Math.PI / 8)}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -385,6 +608,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={regularPolygonPoints(w / 2, h / 2, iw / 2, ih / 2, sides)}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -405,6 +629,7 @@ function renderShapeSvgElementInner(
         <polygon
           points={pts.join(' ')}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -420,6 +645,7 @@ function renderShapeSvgElementInner(
         <path
           d={`M ${pad} ${baseY} A ${rX} ${rY} 0 0 1 ${w - pad} ${baseY} Z`}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -434,6 +660,7 @@ function renderShapeSvgElementInner(
         <path
           d={`M ${sx} ${sy} L ${sx} ${pad} A ${iw} ${ih} 0 0 1 ${w - pad} ${sy} Z`}
           fill={fill}
+          fillOpacity={fillOpacity}
           stroke={stroke}
           strokeWidth={sw}
           strokeDasharray={dash}
@@ -477,7 +704,7 @@ function renderShapeSvgElementInner(
       const p0 = opts.customPoints?.[0] ?? { x: pad, y: h - pad };
       const p1 = opts.customPoints?.[1] ?? { x: w / 2, y: pad - h * 0.35 };
       const p2 = opts.customPoints?.[2] ?? { x: w - pad, y: h - pad };
-      const d = `M ${p0.x.toFixed(1)} ${p0.y.toFixed(1)} Q ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+      const d = `M ${Number(p0.x.toFixed(4))} ${Number(p0.y.toFixed(4))} Q ${Number(p1.x.toFixed(4))} ${Number(p1.y.toFixed(4))} ${Number(p2.x.toFixed(4))} ${Number(p2.y.toFixed(4))}`;
       return (
         <path
           d={d}
@@ -501,11 +728,37 @@ function renderShapeSvgElementInner(
             ];
       const startCap = opts.startCap ?? 'none';
       const endCap = opts.endCap ?? 'none';
+      const isClosedLoop =
+        rawPts.length >= 4 &&
+        startCap === 'none' &&
+        endCap === 'none' &&
+        Math.hypot(
+          rawPts[rawPts.length - 1].x - rawPts[0].x,
+          rawPts[rawPts.length - 1].y - rawPts[0].y
+        ) < 1e-2;
+      if (isClosedLoop) {
+        const polyPts = rawPts
+          .slice(0, -1)
+          .map((p) => `${Number(p.x.toFixed(4))},${Number(p.y.toFixed(4))}`)
+          .join(' ');
+        return (
+          <polygon
+            points={polyPts}
+            fill={fill}
+            fillOpacity={fillOpacity}
+            stroke={stroke}
+            strokeWidth={sw}
+            strokeDasharray={dash}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        );
+      }
       const trimmed =
         rawPts.length >= 2 && (startCap !== 'none' || endCap !== 'none')
           ? trimPolylineEndpointsForCaps(rawPts, startCap, endCap, sw)
           : rawPts;
-      const pts = trimmed.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+      const pts = trimmed.map((p) => `${Number(p.x.toFixed(4))},${Number(p.y.toFixed(4))}`).join(' ');
       return (
         <g>
           <polyline
@@ -544,7 +797,7 @@ function renderShapeSvgElementInner(
       const fw = iw - dx;
       const fh = ih - dy;
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round" strokeLinecap="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" strokeLinecap="round" fillOpacity={fillOpacity}>
           <rect x={fx} y={fy} width={fw} height={fh} fill={fill} />
           <polygon
             points={`${fx},${fy} ${fx + dx},${pad} ${w - pad},${pad} ${fx + fw},${fy}`}
@@ -572,7 +825,7 @@ function renderShapeSvgElementInner(
       const frontTopY = pad + dy;
       const botY = h - pad;
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round" fill={fill}>
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity} fill={fill}>
           {/* Top face */}
           <polygon
             points={`${pad + skew + dx},${topY} ${w - pad},${topY} ${w - pad - dx},${frontTopY} ${pad + skew},${frontTopY}`}
@@ -594,7 +847,7 @@ function renderShapeSvgElementInner(
       const topCy = pad + ry;
       const botCy = h - pad - ry;
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <path
             d={`M ${pad} ${topCy} L ${pad} ${botCy} A ${rx} ${ry} 0 0 0 ${w - pad} ${botCy} L ${w - pad} ${topCy}`}
             fill={fill}
@@ -617,7 +870,7 @@ function renderShapeSvgElementInner(
       const br = { x: w - pad, y: h - pad - ih * 0.14 };
       const bb = { x: w * 0.58, y: h - pad - ih * 0.28 };
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <polygon points={`${apexX},${apexY} ${bl.x},${bl.y} ${bf.x},${bf.y}`} fill={fill} />
           <polygon points={`${apexX},${apexY} ${bf.x},${bf.y} ${br.x},${br.y}`} fill={fill} />
           <g strokeDasharray={hiddenDash} opacity={0.68} fill="none">
@@ -633,7 +886,7 @@ function renderShapeSvgElementInner(
       const ry = Math.max(4, ih * 0.15);
       const botCy = h - pad - ry;
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <path
             d={`M ${w / 2} ${pad} L ${pad} ${botCy} A ${rx} ${ry} 0 0 0 ${w - pad} ${botCy} Z`}
             fill={fill}
@@ -654,7 +907,7 @@ function renderShapeSvgElementInner(
       const ry = ih / 2;
       const eqRy = Math.max(4, ry * 0.32);
       return (
-        <g stroke={stroke} strokeWidth={sw}>
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} fillOpacity={fillOpacity}>
           <ellipse cx={cx} cy={cy} rx={rx} ry={ry} fill={fill} />
           <path
             d={`M ${cx - rx} ${cy} A ${rx} ${eqRy} 0 0 0 ${cx + rx} ${cy}`}
@@ -675,7 +928,7 @@ function renderShapeSvgElementInner(
       const bf = { x: w * 0.45, y: h - pad };
       const br = { x: w - pad, y: h - pad - ih * 0.24 };
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <polygon points={`${apex.x},${apex.y} ${bl.x},${bl.y} ${bf.x},${bf.y}`} fill={fill} />
           <polygon points={`${apex.x},${apex.y} ${bf.x},${bf.y} ${br.x},${br.y}`} fill={fill} />
           <line
@@ -697,7 +950,7 @@ function renderShapeSvgElementInner(
       const b2 = { x: t2.x, y: h - pad - ih * 0.1 };
       const b3 = { x: pad + iw * 0.12, y: h - pad };
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <polygon
             points={`${t3.x},${t3.y} ${t2.x},${t2.y} ${b2.x},${b2.y} ${b3.x},${b3.y}`}
             fill={fill}
@@ -722,7 +975,7 @@ function renderShapeSvgElementInner(
         pts.push({ x: w / 2 + rx * Math.cos(ang), y: cy + ry * Math.sin(ang) });
       }
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <polygon
             points={`${apex.x},${apex.y} ${pts[3].x},${pts[3].y} ${pts[2].x},${pts[2].y}`}
             fill={fill}
@@ -759,7 +1012,7 @@ function renderShapeSvgElementInner(
         botPts.push({ x: px, y: botCy + ry * Math.sin(ang) });
       }
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <polygon
             points={`${topPts[3].x},${topPts[3].y} ${topPts[2].x},${topPts[2].y} ${botPts[2].x},${botPts[2].y} ${botPts[3].x},${botPts[3].y}`}
             fill={fill}
@@ -794,7 +1047,7 @@ function renderShapeSvgElementInner(
       const midFront = { x: w * 0.44, y: h * 0.58 };
       const midBack = { x: w * 0.56, y: h * 0.42 };
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <polygon points={`${top.x},${top.y} ${left.x},${left.y} ${midFront.x},${midFront.y}`} fill={fill} />
           <polygon points={`${top.x},${top.y} ${midFront.x},${midFront.y} ${right.x},${right.y}`} fill={fill} />
           <polygon points={`${bot.x},${bot.y} ${left.x},${left.y} ${midFront.x},${midFront.y}`} fill={fill} />
@@ -818,7 +1071,7 @@ function renderShapeSvgElementInner(
       const br = { x: w - pad, y: h - pad - ih * 0.14 };
       const bb = { x: pad + iw * 0.28, y: h - pad - ih * 0.22 };
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <polygon
             points={`${tfl.x},${tfl.y} ${tf.x},${tf.y} ${bf.x},${bf.y} ${bl.x},${bl.y}`}
             fill={fill}
@@ -847,7 +1100,7 @@ function renderShapeSvgElementInner(
       const topCy = pad + topRy;
       const botCy = h - pad - botRy;
       return (
-        <g stroke={stroke} strokeWidth={sw} strokeLinejoin="round">
+        <g stroke={stroke} strokeWidth={sw} strokeDasharray={dash} strokeLinejoin="round" fillOpacity={fillOpacity}>
           <path
             d={`M ${w / 2 - topRx} ${topCy} L ${pad} ${botCy} A ${botRx} ${botRy} 0 0 0 ${w - pad} ${botCy} L ${w / 2 + topRx} ${topCy}`}
             fill={fill}

@@ -1,7 +1,25 @@
 import React from 'react';
-import type { TextFontFamily } from '../../types/whiteboard';
+import type { StrokeStyle, TextFontFamily } from '../../types/whiteboard';
 import { getTextFontCss } from '../textFonts';
 import type { DimensionMetrics } from './cadDimensions';
+
+function resolveDimensionDashArray(
+  style?: StrokeStyle,
+  width = 1.4,
+  dashedPreview = false
+): string | undefined {
+  if (dashedPreview) return '5 3';
+  if (style === 'dashed') {
+    const dash = Math.max(5, Math.round(width * 5.2 * 10) / 10);
+    const gap = Math.max(3.5, Math.round(width * 3.4 * 10) / 10);
+    return `${dash} ${gap}`;
+  }
+  if (style === 'dotted') {
+    const gap = Math.max(3.2, Math.round(width * 3.2 * 10) / 10);
+    return `1 ${gap}`;
+  }
+  return undefined;
+}
 
 interface DimensionSvgContentProps {
   metrics: DimensionMetrics;
@@ -14,6 +32,12 @@ interface DimensionSvgContentProps {
   strokeWidth?: number;
   hideLabel?: boolean;
   dashedPreview?: boolean;
+  extStrokeColor?: string;
+  extStrokeWidth?: number;
+  extStrokeStyle?: StrokeStyle;
+  dimStrokeColor?: string;
+  dimStrokeWidth?: number;
+  dimStrokeStyle?: StrokeStyle;
 }
 
 export const DimensionSvgContent: React.FC<DimensionSvgContentProps> = ({
@@ -27,18 +51,36 @@ export const DimensionSvgContent: React.FC<DimensionSvgContentProps> = ({
   strokeWidth = 1.4,
   hideLabel = false,
   dashedPreview = false,
+  extStrokeColor,
+  extStrokeWidth,
+  extStrokeStyle,
+  dimStrokeColor,
+  dimStrokeWidth,
+  dimStrokeStyle,
 }) => {
   const ox = originX;
   const oy = originY;
   const effectiveTextColor = textColor || strokeColor;
-  const dashAttr = dashedPreview ? '5 3' : undefined;
+  const effectiveDimColor = dimStrokeColor || strokeColor;
+  const effectiveExtColor = extStrokeColor || strokeColor;
+  const effectiveDimWidth =
+    typeof dimStrokeWidth === 'number' && Number.isFinite(dimStrokeWidth) && dimStrokeWidth > 0
+      ? dimStrokeWidth
+      : strokeWidth;
+  const effectiveExtWidth =
+    typeof extStrokeWidth === 'number' && Number.isFinite(extStrokeWidth) && extStrokeWidth > 0
+      ? extStrokeWidth
+      : Math.max(0.9, effectiveDimWidth * 0.78);
+  const extOpacity = extStrokeColor || extStrokeStyle || typeof extStrokeWidth === 'number' ? 0.95 : 0.78;
+  const extDash = resolveDimensionDashArray(extStrokeStyle, effectiveExtWidth, dashedPreview);
+  const dimDash = resolveDimensionDashArray(dimStrokeStyle, effectiveDimWidth, dashedPreview);
   // V1.11.9-15: Permite flechas proporcionales cuando el texto de cota baja hasta 5 px
   const arrowLen = Math.max(4, fontSize * 0.68);
   const arrowHalfW = arrowLen * 0.34;
 
   return (
     <g>
-      {/* Extension lines */}
+      {/* Líneas auxiliares (extensión) */}
       {metrics.extLines.map(([a, b], idx) => (
         <line
           key={`ext-${idx}`}
@@ -46,15 +88,15 @@ export const DimensionSvgContent: React.FC<DimensionSvgContentProps> = ({
           y1={a.y - oy}
           x2={b.x - ox}
           y2={b.y - oy}
-          stroke={strokeColor}
-          strokeWidth={Math.max(0.9, strokeWidth * 0.78)}
-          strokeOpacity={0.78}
-          strokeDasharray={dashAttr}
+          stroke={effectiveExtColor}
+          strokeWidth={effectiveExtWidth}
+          strokeOpacity={extOpacity}
+          strokeDasharray={extDash}
           strokeLinecap="round"
         />
       ))}
 
-      {/* Dimension lines */}
+      {/* Línea principal de cota */}
       {metrics.dimLines.map(([a, b], idx) => (
         <line
           key={`dim-${idx}`}
@@ -62,14 +104,14 @@ export const DimensionSvgContent: React.FC<DimensionSvgContentProps> = ({
           y1={a.y - oy}
           x2={b.x - ox}
           y2={b.y - oy}
-          stroke={strokeColor}
-          strokeWidth={strokeWidth}
-          strokeDasharray={dashAttr}
+          stroke={effectiveDimColor}
+          strokeWidth={effectiveDimWidth}
+          strokeDasharray={dimDash}
           strokeLinecap="round"
         />
       ))}
 
-      {/* Angular dimension arc */}
+      {/* Arco de cota angular */}
       {metrics.dimArc && (() => {
         const { startPt, endPt, radius, largeArc, sweepFlag } = metrics.dimArc;
         const d = `M ${(startPt.x - ox).toFixed(2)} ${(startPt.y - oy).toFixed(2)} A ${radius.toFixed(2)} ${radius.toFixed(2)} 0 ${largeArc ? 1 : 0} ${sweepFlag} ${(endPt.x - ox).toFixed(2)} ${(endPt.y - oy).toFixed(2)}`;
@@ -77,17 +119,22 @@ export const DimensionSvgContent: React.FC<DimensionSvgContentProps> = ({
           <path
             d={d}
             fill="none"
-            stroke={strokeColor}
-            strokeWidth={strokeWidth}
-            strokeDasharray={dashAttr}
+            stroke={effectiveDimColor}
+            strokeWidth={effectiveDimWidth}
+            strokeDasharray={dimDash}
             strokeLinecap="round"
           />
         );
       })()}
 
-      {/* Center mark cross for radial/diametral */}
+      {/* Marca de centro en cotas radiales y diametrales */}
       {metrics.centerCross && (
-        <g stroke={strokeColor} strokeWidth={Math.max(1, strokeWidth * 0.8)} strokeOpacity={0.8}>
+        <g
+          stroke={effectiveExtColor}
+          strokeWidth={Math.max(1, effectiveExtWidth)}
+          strokeOpacity={extOpacity}
+          strokeLinecap="round"
+        >
           <line
             x1={metrics.centerCross.x - ox - 4}
             y1={metrics.centerCross.y - oy}
@@ -103,7 +150,7 @@ export const DimensionSvgContent: React.FC<DimensionSvgContentProps> = ({
         </g>
       )}
 
-      {/* Arrowheads / origin dot */}
+      {/* Flechas / punto de origen */}
       {metrics.arrows.map((ar, idx) => {
         const len = Math.hypot(ar.dirX, ar.dirY);
         if (len < 1e-4) {
@@ -113,7 +160,7 @@ export const DimensionSvgContent: React.FC<DimensionSvgContentProps> = ({
               cx={ar.tip.x - ox}
               cy={ar.tip.y - oy}
               r={2.5}
-              fill={strokeColor}
+              fill={effectiveDimColor}
             />
           );
         }
@@ -133,7 +180,7 @@ export const DimensionSvgContent: React.FC<DimensionSvgContentProps> = ({
           <polygon
             key={`arr-${idx}`}
             points={`${tx.toFixed(2)},${ty.toFixed(2)} ${p1x.toFixed(2)},${p1y.toFixed(2)} ${p2x.toFixed(2)},${p2y.toFixed(2)}`}
-            fill={strokeColor}
+            fill={effectiveDimColor}
           />
         );
       })}

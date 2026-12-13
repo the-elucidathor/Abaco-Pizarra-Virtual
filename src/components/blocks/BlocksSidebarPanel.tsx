@@ -174,8 +174,8 @@ export const BlocksSidebarPanel: React.FC<BlocksSidebarPanelProps> = ({
           onClick={onRequestSaveSelection}
           title={
             canSaveSelection
-              ? 'Guardar la agrupación o selección actual como bloque reutilizable'
-              : 'Selecciona una agrupación o 2 o más elementos en el lienzo'
+              ? 'Guardar la agrupación, polilínea o selección actual como bloque reutilizable'
+              : 'Selecciona una agrupación, polilínea o 2 o más elementos en el lienzo'
           }
           className="theme-accent-btn blk-focus w-full min-h-[38px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-45 disabled:pointer-events-none"
         >
@@ -229,7 +229,7 @@ export const BlocksSidebarPanel: React.FC<BlocksSidebarPanelProps> = ({
             </div>
             <p className="text-xs font-semibold">Sin bloques guardados todavía</p>
             <p className="text-[11px] leading-relaxed" style={{ color: 'var(--blk-muted)' }}>
-              Selecciona una agrupación o 2 o más elementos en el lienzo y pulsa{' '}
+              Selecciona una agrupación, polilínea o 2 o más elementos en el lienzo y pulsa{' '}
               <strong>«+ Guardar selección»</strong> o clic derecho →{' '}
               <strong>«Guardar como bloque...»</strong>.
             </p>

@@ -3,12 +3,35 @@ import { getShapeEditableGeometry, localToWorld } from '../geometryCad';
 // OPT: 2.4 — Protección por feature flag y fallback seguro en consultas espaciales
 import { isOptEnabled, safeRunOpt } from '../optFlags';
 
+export interface ArcCircleSnapGeom {
+  objectId: string;
+  center: Point2D;
+  rx: number;
+  ry: number;
+  rotRad: number;
+  isArc: boolean;
+  startAngleDeg?: number;
+  endAngleDeg?: number;
+}
+
+export interface SelfSnapGeometry {
+  objectId?: string;
+  vertices: { point: Point2D; isStart?: boolean }[];
+  segments: [Point2D, Point2D][];
+}
+
 export interface SnapGeometryPool {
-  endpoints: { point: Point2D; objectId: string; seg?: [Point2D, Point2D] }[];
+  endpoints: {
+    point: Point2D;
+    objectId: string;
+    seg?: [Point2D, Point2D];
+    isPolylineStart?: boolean;
+  }[];
   midpoints: { point: Point2D; objectId: string; seg: [Point2D, Point2D] }[];
   centers: { point: Point2D; objectId: string }[];
   quadrants: { point: Point2D; objectId: string }[];
   segments: { a: Point2D; b: Point2D; objectId: string }[];
+  arcsCircles: ArcCircleSnapGeom[];
 }
 
 interface WorldBounds {
@@ -277,6 +300,246 @@ export function segmentIntersection(
   return null;
 }
 
+export function raySegmentIntersection(
+  rayOrigin: Point2D,
+  rayDir: Point2D,
+  b1: Point2D,
+  b2: Point2D,
+  minS = 0.5
+): Point2D | null {
+  const dbx = b2.x - b1.x;
+  const dby = b2.y - b1.y;
+  const denom = rayDir.x * dby - rayDir.y * dbx;
+  if (Math.abs(denom) < 1e-6) return null;
+  const rx = b1.x - rayOrigin.x;
+  const ry = b1.y - rayOrigin.y;
+  const s = (rx * dby - ry * dbx) / denom;
+  const t = (rx * rayDir.y - ry * rayDir.x) / denom;
+  if (s >= minS && t >= -1e-4 && t <= 1 + 1e-4) {
+    return {
+      x: rayOrigin.x + s * rayDir.x,
+      y: rayOrigin.y + s * rayDir.y,
+    };
+  }
+  return null;
+}
+
+export function nearestPointOnSegment(pt: Point2D, a: Point2D, b: Point2D): Point2D {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-8) return { x: a.x, y: a.y };
+  const t = Math.max(0, Math.min(1, ((pt.x - a.x) * dx + (pt.y - a.y) * dy) / lenSq));
+  return { x: a.x + t * dx, y: a.y + t * dy };
+}
+
+function worldToArcCircleLocal(pt: Point2D, g: ArcCircleSnapGeom): Point2D {
+  const dx = pt.x - g.center.x;
+  const dy = pt.y - g.center.y;
+  if (Math.abs(g.rotRad) < 1e-6) return { x: dx, y: dy };
+  const cos = Math.cos(-g.rotRad);
+  const sin = Math.sin(-g.rotRad);
+  return { x: dx * cos - dy * sin, y: dx * sin + dy * cos };
+}
+
+function arcCircleLocalToWorld(pt: Point2D, g: ArcCircleSnapGeom): Point2D {
+  if (Math.abs(g.rotRad) < 1e-6) {
+    return { x: g.center.x + pt.x, y: g.center.y + pt.y };
+  }
+  const cos = Math.cos(g.rotRad);
+  const sin = Math.sin(g.rotRad);
+  return {
+    x: g.center.x + pt.x * cos - pt.y * sin,
+    y: g.center.y + pt.x * sin + pt.y * cos,
+  };
+}
+
+function isLocalPointOnArcSweep(lx: number, ly: number, g: ArcCircleSnapGeom): boolean {
+  if (!g.isArc || g.startAngleDeg === undefined || g.endAngleDeg === undefined) return true;
+  const deg =
+    (Math.atan2(ly / Math.max(1e-6, g.ry), lx / Math.max(1e-6, g.rx)) * 180) / Math.PI + 90;
+  return isAngleInsideSweep(deg, g.startAngleDeg, g.endAngleDeg);
+}
+
+export function lineArcCircleIntersections(
+  p1: Point2D,
+  p2: Point2D,
+  g: ArcCircleSnapGeom,
+  mode: 'segment' | 'ray' | 'line',
+  minRayDist = 0.5
+): Point2D[] {
+  const l1 = worldToArcCircleLocal(p1, g);
+  const l2 = worldToArcCircleLocal(p2, g);
+  const dx = l2.x - l1.x;
+  const dy = l2.y - l1.y;
+  const segLen = Math.hypot(dx, dy);
+  if (segLen < 1e-6) return [];
+  const rx = Math.max(1e-4, g.rx);
+  const ry = Math.max(1e-4, g.ry);
+  const ux1 = l1.x / rx;
+  const uy1 = l1.y / ry;
+  const udx = dx / rx;
+  const udy = dy / ry;
+
+  const A = udx * udx + udy * udy;
+  const B = 2 * (ux1 * udx + uy1 * udy);
+  const C = ux1 * ux1 + uy1 * uy1 - 1;
+  if (A < 1e-12) return [];
+  const disc = B * B - 4 * A * C;
+  if (disc < -1e-5) return [];
+  const sqrtD = Math.sqrt(Math.max(0, disc));
+  const rawTs =
+    sqrtD < 1e-6 ? [-B / (2 * A)] : [(-B - sqrtD) / (2 * A), (-B + sqrtD) / (2 * A)];
+
+  const minRayT = minRayDist / segLen;
+  const out: Point2D[] = [];
+  for (const t of rawTs) {
+    if (!Number.isFinite(t)) continue;
+    if (mode === 'segment' && (t < -1e-4 || t > 1 + 1e-4)) continue;
+    if (mode === 'ray' && t < minRayT) continue;
+    const lx = l1.x + t * dx;
+    const ly = l1.y + t * dy;
+    if (!isLocalPointOnArcSweep(lx, ly, g)) continue;
+    out.push(arcCircleLocalToWorld({ x: lx, y: ly }, g));
+  }
+  return out;
+}
+
+export function arcCircleArcCircleIntersections(
+  g1: ArcCircleSnapGeom,
+  g2: ArcCircleSnapGeom
+): Point2D[] {
+  const isCirc1 = Math.abs(g1.rx - g1.ry) < 0.5;
+  const isCirc2 = Math.abs(g2.rx - g2.ry) < 0.5;
+  if (isCirc1 && isCirc2) {
+    const r1 = (g1.rx + g1.ry) / 2;
+    const r2 = (g2.rx + g2.ry) / 2;
+    const dx = g2.center.x - g1.center.x;
+    const dy = g2.center.y - g1.center.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 1e-4 || d > r1 + r2 + 1e-3 || d < Math.abs(r1 - r2) - 1e-3) return [];
+    const a = (r1 * r1 - r2 * r2 + d * d) / (2 * d);
+    const hSq = Math.max(0, r1 * r1 - a * a);
+    const h = Math.sqrt(hSq);
+    const px = g1.center.x + (a * dx) / d;
+    const py = g1.center.y + (a * dy) / d;
+    const ux = -dy / d;
+    const uy = dx / d;
+    const cands: Point2D[] =
+      h < 1e-3
+        ? [{ x: px, y: py }]
+        : [
+            { x: px + h * ux, y: py + h * uy },
+            { x: px - h * ux, y: py - h * uy },
+          ];
+    return cands.filter((pt) => {
+      const l1 = worldToArcCircleLocal(pt, g1);
+      const l2 = worldToArcCircleLocal(pt, g2);
+      return isLocalPointOnArcSweep(l1.x, l1.y, g1) && isLocalPointOnArcSweep(l2.x, l2.y, g2);
+    });
+  }
+
+  // Respaldo poligonal preciso para elipses o combinaciones elipse-arco
+  const startDeg = g1.isArc && g1.startAngleDeg !== undefined ? g1.startAngleDeg : 0;
+  const sweepDeg =
+    g1.isArc && g1.startAngleDeg !== undefined && g1.endAngleDeg !== undefined
+      ? (((g1.endAngleDeg - g1.startAngleDeg) % 360) + 360) % 360 || 360
+      : 360;
+  const steps = 96;
+  const out: Point2D[] = [];
+  let prevWorld: Point2D | null = null;
+  for (let i = 0; i <= steps; i++) {
+    const angDeg = startDeg + (sweepDeg * i) / steps;
+    const rad = ((angDeg - 90) * Math.PI) / 180;
+    const wp = arcCircleLocalToWorld(
+      { x: g1.rx * Math.cos(rad), y: g1.ry * Math.sin(rad) },
+      g1
+    );
+    if (prevWorld) {
+      for (const ix of lineArcCircleIntersections(prevWorld, wp, g2, 'segment')) {
+        if (!out.some((e) => Math.hypot(e.x - ix.x, e.y - ix.y) < 0.75)) {
+          out.push(ix);
+        }
+      }
+    }
+    prevWorld = wp;
+  }
+  return out;
+}
+
+export function nearestPointOnArcCircle(
+  pt: Point2D,
+  g: ArcCircleSnapGeom
+): Point2D | null {
+  const lp = worldToArcCircleLocal(pt, g);
+  const rx = Math.max(1e-4, g.rx);
+  const ry = Math.max(1e-4, g.ry);
+  let t: number;
+  if (Math.abs(rx - ry) < 0.5) {
+    const r = (rx + ry) / 2;
+    const len = Math.hypot(lp.x, lp.y);
+    t = len < 1e-6 ? 0 : Math.atan2(lp.y, lp.x);
+    let cand = { x: r * Math.cos(t), y: r * Math.sin(t) };
+    if (g.isArc && g.startAngleDeg !== undefined && g.endAngleDeg !== undefined) {
+      if (!isLocalPointOnArcSweep(cand.x, cand.y, g)) {
+        const sRad = ((g.startAngleDeg - 90) * Math.PI) / 180;
+        const eRad = ((g.endAngleDeg - 90) * Math.PI) / 180;
+        const pS = { x: rx * Math.cos(sRad), y: ry * Math.sin(sRad) };
+        const pE = { x: rx * Math.cos(eRad), y: ry * Math.sin(eRad) };
+        cand =
+          Math.hypot(pS.x - lp.x, pS.y - lp.y) <= Math.hypot(pE.x - lp.x, pE.y - lp.y)
+            ? pS
+            : pE;
+      }
+    }
+    return arcCircleLocalToWorld(cand, g);
+  }
+
+  t = Math.atan2(lp.y / ry, lp.x / rx);
+  for (let iter = 0; iter < 5; iter++) {
+    const cosT = Math.cos(t);
+    const sinT = Math.sin(t);
+    const ex = rx * cosT;
+    const ey = ry * sinT;
+    const dx = ex - lp.x;
+    const dy = ey - lp.y;
+    const dxdt = -rx * sinT;
+    const dydt = ry * cosT;
+    const d2xdt2 = -ex;
+    const d2ydt2 = -ey;
+    const f = dx * dxdt + dy * dydt;
+    const fp = dxdt * dxdt + dydt * dydt + dx * d2xdt2 + dy * d2ydt2;
+    if (Math.abs(fp) < 1e-8) break;
+    t -= f / fp;
+  }
+  let cand = { x: rx * Math.cos(t), y: ry * Math.sin(t) };
+  if (g.isArc && g.startAngleDeg !== undefined && g.endAngleDeg !== undefined) {
+    if (!isLocalPointOnArcSweep(cand.x, cand.y, g)) {
+      const sRad = ((g.startAngleDeg - 90) * Math.PI) / 180;
+      const eRad = ((g.endAngleDeg - 90) * Math.PI) / 180;
+      const pS = { x: rx * Math.cos(sRad), y: ry * Math.sin(sRad) };
+      const pE = { x: rx * Math.cos(eRad), y: ry * Math.sin(eRad) };
+      cand =
+        Math.hypot(pS.x - lp.x, pS.y - lp.y) <= Math.hypot(pE.x - lp.x, pE.y - lp.y)
+          ? pS
+          : pE;
+    }
+  }
+  return arcCircleLocalToWorld(cand, g);
+}
+
+export function perpendicularPointsOnArcCircle(
+  baseWorld: Point2D,
+  g: ArcCircleSnapGeom
+): Point2D[] {
+  if (Math.abs(g.rx - g.ry) < 0.5) {
+    if (Math.hypot(baseWorld.x - g.center.x, baseWorld.y - g.center.y) < 1e-3) return [];
+    return lineArcCircleIntersections(baseWorld, g.center, g, 'line');
+  }
+  const near = nearestPointOnArcCircle(baseWorld, g);
+  return near ? [near] : [];
+}
+
 const POLYGON_OR_POLYLINE_KINDS = new Set<ShapeObject['shapeKind']>([
   'rectangle',
   'square',
@@ -314,6 +577,7 @@ export function extractSnapGeometry(objects: CanvasObject[]): SnapGeometryPool {
     centers: [],
     quadrants: [],
     segments: [],
+    arcsCircles: [],
   };
 
   for (const obj of objects) {
@@ -377,6 +641,15 @@ export function extractSnapGeometry(objects: CanvasObject[]): SnapGeometryPool {
         const ry = Math.max(3, (obj.height - pad * 2) / 2);
         const cx = obj.width / 2;
         const cy = obj.height / 2;
+        const worldCenter = localToWorld({ x: cx, y: cy }, obj);
+        pool.arcsCircles.push({
+          objectId: obj.id,
+          center: worldCenter,
+          rx,
+          ry,
+          rotRad: ((obj.rotation || 0) * Math.PI) / 180,
+          isArc: false,
+        });
         const quads: Point2D[] = [
           { x: cx, y: cy - ry },
           { x: cx + rx, y: cy },
@@ -406,9 +679,25 @@ export function extractSnapGeometry(objects: CanvasObject[]): SnapGeometryPool {
         const pCenter = localToWorld({ x: cx, y: baseY }, obj);
         pool.centers.push({ point: pCenter, objectId: obj.id });
         pool.endpoints.push(
-          { point: pLeft, objectId: obj.id },
-          { point: pRight, objectId: obj.id }
+          { point: pLeft, objectId: obj.id, seg: [pLeft, pRight] },
+          { point: pRight, objectId: obj.id, seg: [pLeft, pRight] }
         );
+        pool.segments.push({ a: pLeft, b: pRight, objectId: obj.id });
+        pool.midpoints.push({
+          point: pCenter,
+          objectId: obj.id,
+          seg: [pLeft, pRight],
+        });
+        pool.arcsCircles.push({
+          objectId: obj.id,
+          center: pCenter,
+          rx,
+          ry,
+          rotRad: ((obj.rotation || 0) * Math.PI) / 180,
+          isArc: true,
+          startAngleDeg: 270,
+          endAngleDeg: 90,
+        });
         pool.quadrants.push(
           { point: pLeft, objectId: obj.id },
           { point: pTop, objectId: obj.id },
@@ -425,6 +714,17 @@ export function extractSnapGeometry(objects: CanvasObject[]): SnapGeometryPool {
         const sa = obj.arcStartAngle ?? 0;
         const ea = obj.arcEndAngle ?? 220;
         const sweep = (((ea - sa) % 360) + 360) % 360;
+        const worldCenter = localToWorld({ x: cx, y: cy }, obj);
+        pool.arcsCircles.push({
+          objectId: obj.id,
+          center: worldCenter,
+          rx,
+          ry,
+          rotRad: ((obj.rotation || 0) * Math.PI) / 180,
+          isArc: true,
+          startAngleDeg: sa,
+          endAngleDeg: ea,
+        });
         const pStart = localToWorld(polarArcLocalPoint(cx, cy, rx, ry, sa), obj);
         const pEnd = localToWorld(polarArcLocalPoint(cx, cy, rx, ry, ea), obj);
         const pMid = localToWorld(

@@ -23,6 +23,7 @@ import {
 } from '../lineCaps';
 // V1.11.10-2: Hitbox ajustado al contenido real de cuadros de texto transparentes
 import { getCachedTextTightLocalBox } from '../textTightBoundsCache';
+import { isClosedPolylinePoints } from '../fillUtils';
 
 export interface TightWorldBounds {
   minX: number;
@@ -619,11 +620,20 @@ function isPointOnShapeHitbox(
   const iw = Math.max(6, w - pad * 2);
   const ih = Math.max(6, h - pad * 2);
 
+  const polyCaps = obj.shapeKind === 'polyline' ? resolvePolylineCaps(obj) : null;
+  const isClosedPoly =
+    obj.shapeKind === 'polyline' &&
+    Boolean(polyCaps) &&
+    isClosedPolylinePoints(obj.customPoints, polyCaps!.startCap, polyCaps!.endCap);
   const isOpenShape =
-    obj.shapeKind === 'arc' || obj.shapeKind === 'curve' || obj.shapeKind === 'polyline';
-  const hasFill =
-    !isOpenShape &&
-    Boolean(obj.fillColor && obj.fillColor !== 'transparent' && obj.fillColor !== 'none');
+    obj.shapeKind === 'arc' ||
+    obj.shapeKind === 'curve' ||
+    (obj.shapeKind === 'polyline' && !isClosedPoly);
+  const hasLegacyFill = Boolean(
+    obj.fillColor && obj.fillColor !== 'transparent' && obj.fillColor !== 'none'
+  );
+  const hasAdvancedFill = Boolean(obj.fillConfig && obj.fillConfig.mode !== 'none');
+  const hasFill = !isOpenShape && (hasLegacyFill || hasAdvancedFill || Boolean(obj.isFillObject));
 
   const rawLocal = worldToLocal(worldPt, obj);
   const lp: Point2D = {
@@ -644,8 +654,20 @@ function isPointOnShapeHitbox(
     if (verts.length === 2) {
       return pointToSegmentDistance(lp, verts[0], verts[1]).dist <= tolWorld;
     }
-    if (hasFill && pointInPolygon(lp, verts)) return true;
-    return minDistanceToPolyline(lp, verts, true) <= tolWorld;
+    if (hasFill && pointInPolygon(lp, verts)) {
+      const inHole =
+        obj.customHoles && obj.customHoles.some((hole) => hole.length >= 3 && pointInPolygon(lp, hole));
+      if (!inHole) return true;
+    }
+    if (minDistanceToPolyline(lp, verts, true) <= tolWorld) return true;
+    if (obj.customHoles) {
+      for (const hole of obj.customHoles) {
+        if (hole.length >= 3 && minDistanceToPolyline(lp, hole, true) <= tolWorld) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   if (obj.shapeKind === 'circle' || obj.shapeKind === 'ellipse') {
@@ -710,6 +732,9 @@ function isPointOnShapeHitbox(
             { x: w * 0.65, y: h * 0.68 },
             { x: w - pad, y: pad + 4 },
           ];
+    if (hasFill && isClosedPoly && pointInPolygon(lp, pts.slice(0, -1))) {
+      return true;
+    }
     if (minDistanceToPolyline(lp, pts, false) <= tolWorld) return true;
     const { startCap, endCap } = resolvePolylineCaps(obj);
     if (pts.length >= 2) {

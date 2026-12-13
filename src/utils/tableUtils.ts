@@ -6,7 +6,15 @@ import type {
   TableBorderLineStyle,
   TableBorderPresetId,
   TableCellData,
+  TableCellRangeRef,
+  TableConditionalRule,
+  TableFilterRule,
+  TableFormulaErrorCode,
+  TableNumberFormat,
+  TableNumberFormatKind,
   TableObject,
+  TablePresetId,
+  TablePrintConfig,
   TableVerticalAlign,
   TextAlign,
   TextFontFamily,
@@ -35,10 +43,19 @@ import { isValidSpellcheckLanguage } from './spellcheck/personalDictionary';
 import { normalizeTextFontFamily } from './textFonts';
 // OPT: 1.6 — Caché WeakMap para evitar re-normalizar tablas inmutadas en cada cuadro
 import { getOrComputeNormalizedTable } from './textMeasureCache';
+import {
+  formatCellDisplayValue,
+  generateAutofillStep,
+  isFormulaString,
+  parseNumericFromText,
+  recalculateTableFormulas,
+  remapFormulaIndices,
+  shiftFormulaReferences,
+} from './tableFormulaEngine';
 
 // Límites y dimensiones base para tablas editables en coordenadas del mundo
-export const TABLE_MAX_ROWS = 30;
-export const TABLE_MAX_COLS = 15;
+export const TABLE_MAX_ROWS = 100;
+export const TABLE_MAX_COLS = 26;
 export const TABLE_MIN_COL_WIDTH = 56;
 export const TABLE_MIN_ROW_HEIGHT = 34;
 // V1.11.8-16: Mínimos compactos para compatibilidad retroactiva de tablas ya compactadas
@@ -48,8 +65,9 @@ export const TABLE_COMPACT_MIN_OUTER_SIZE = 40;
 // V1.11.10-9: Mínimos seguros al redimensionar tablas sin NaN ni colapso de texto
 export const TABLE_RESIZE_MIN_COL_WIDTH = 24;
 export const TABLE_RESIZE_MIN_ROW_HEIGHT = 18;
-// V1.11.10-5: Estilo tipográfico por defecto en tablas nuevas y celdas sin fuente explícita
+// V1.11.10-5: Estilo tipográfico por defecto (12 pt legado en tablas sin valor guardado; 10 pt en tablas nuevas)
 export const TABLE_DEFAULT_FONT_SIZE = 12;
+export const TABLE_NEW_DEFAULT_FONT_SIZE = 10;
 export const TABLE_DEFAULT_FONT_FAMILY: TextFontFamily = 'times';
 export const TABLE_DEFAULT_COL_WIDTH = 132;
 export const TABLE_DEFAULT_ROW_HEIGHT = 40;
@@ -103,6 +121,46 @@ function normalizeTableCellListStyle(
   return undefined;
 }
 
+function normalizeNumberFormat(raw: unknown): TableNumberFormat | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const f = raw as Partial<TableNumberFormat>;
+  const validKinds: TableNumberFormatKind[] = [
+    'general',
+    'number',
+    'decimal',
+    'percent',
+    'currency',
+    'date',
+    'text',
+  ];
+  const kind: TableNumberFormatKind =
+    f.kind && validKinds.includes(f.kind) ? f.kind : 'general';
+  const decimals =
+    typeof f.decimals === 'number' && Number.isFinite(f.decimals)
+      ? Math.max(0, Math.min(8, Math.round(f.decimals)))
+      : undefined;
+  const thousandsSeparator =
+    typeof f.thousandsSeparator === 'boolean' ? f.thousandsSeparator : undefined;
+  const currencySymbol =
+    typeof f.currencySymbol === 'string' && f.currencySymbol.trim()
+      ? f.currencySymbol.trim().slice(0, 6)
+      : undefined;
+  if (
+    kind === 'general' &&
+    decimals === undefined &&
+    thousandsSeparator === undefined &&
+    !currencySymbol
+  ) {
+    return undefined;
+  }
+  return {
+    kind,
+    ...(decimals !== undefined ? { decimals } : {}),
+    ...(thousandsSeparator !== undefined ? { thousandsSeparator } : {}),
+    ...(currencySymbol ? { currencySymbol } : {}),
+  };
+}
+
 // Normaliza una celda individual garantizando contenido enriquecido válido y seguro
 export function normalizeTableCell(
   rawCell: unknown,
@@ -131,6 +189,40 @@ export function normalizeTableCell(
     typeof rec.backgroundColor === 'string' && rec.backgroundColor.trim()
       ? rec.backgroundColor.trim()
       : undefined;
+  const formula =
+    typeof rec.formula === 'string' && isFormulaString(rec.formula)
+      ? rec.formula.trim()
+      : undefined;
+  const evalError =
+    rec.evalError === '#CICLO!' ||
+    rec.evalError === '#DIV/0!' ||
+    rec.evalError === '#REF!' ||
+    rec.evalError === '#VALOR!'
+      ? (rec.evalError as TableFormulaErrorCode)
+      : undefined;
+  const evalErrorTooltip =
+    evalError && typeof rec.evalErrorTooltip === 'string' && rec.evalErrorTooltip.trim()
+      ? rec.evalErrorTooltip.trim()
+      : undefined;
+  const numberFormat = normalizeNumberFormat(rec.numberFormat);
+  const wrapText = typeof rec.wrapText === 'boolean' ? rec.wrapText : undefined;
+  const rowSpan =
+    typeof rec.rowSpan === 'number' && Number.isFinite(rec.rowSpan) && rec.rowSpan > 1
+      ? Math.round(rec.rowSpan)
+      : undefined;
+  const colSpan =
+    typeof rec.colSpan === 'number' && Number.isFinite(rec.colSpan) && rec.colSpan > 1
+      ? Math.round(rec.colSpan)
+      : undefined;
+  const mergedInto =
+    rec.mergedInto &&
+    typeof rec.mergedInto === 'object' &&
+    typeof rec.mergedInto.r === 'number' &&
+    typeof rec.mergedInto.c === 'number' &&
+    rec.mergedInto.r >= 0 &&
+    rec.mergedInto.c >= 0
+      ? { r: Math.round(rec.mergedInto.r), c: Math.round(rec.mergedInto.c) }
+      : undefined;
 
   return {
     id: typeof rec.id === 'string' && rec.id.trim() ? rec.id : fallbackId || uid('cel'),
@@ -140,6 +232,14 @@ export function normalizeTableCell(
     ...(verticalAlign ? { verticalAlign } : {}),
     ...(listStyle ? { listStyle } : {}),
     ...(backgroundColor ? { backgroundColor } : {}),
+    ...(formula ? { formula } : {}),
+    ...(evalError ? { evalError } : {}),
+    ...(evalErrorTooltip ? { evalErrorTooltip } : {}),
+    ...(numberFormat ? { numberFormat } : {}),
+    ...(wrapText !== undefined ? { wrapText } : {}),
+    ...(rowSpan ? { rowSpan } : {}),
+    ...(colSpan ? { colSpan } : {}),
+    ...(mergedInto ? { mergedInto } : {}),
   };
 }
 
@@ -284,6 +384,142 @@ function normalizarTablaUncached(
   const hBorders = normalizeBorderMap(raw.hBorders, rows, cols - 1);
   const vBorders = normalizeBorderMap(raw.vBorders, rows - 1, cols);
 
+  const normalizeIndexList = (list: unknown, max: number): number[] | undefined => {
+    if (!Array.isArray(list)) return undefined;
+    const set = new Set<number>();
+    for (const v of list) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        const idx = Math.round(v);
+        if (idx >= 0 && idx < max) set.add(idx);
+      }
+    }
+    // Nunca ocultar todas las filas/columnas
+    if (set.size === 0 || set.size >= max) return undefined;
+    return Array.from(set).sort((a, b) => a - b);
+  };
+
+  const clampRange = (rng: unknown): TableCellRangeRef | undefined => {
+    if (!rng || typeof rng !== 'object') return undefined;
+    const r = rng as Partial<TableCellRangeRef>;
+    if (
+      typeof r.r1 !== 'number' ||
+      typeof r.c1 !== 'number' ||
+      typeof r.r2 !== 'number' ||
+      typeof r.c2 !== 'number'
+    ) {
+      return undefined;
+    }
+    const r1 = Math.max(0, Math.min(rows - 1, Math.round(Math.min(r.r1, r.r2))));
+    const r2 = Math.max(0, Math.min(rows - 1, Math.round(Math.max(r.r1, r.r2))));
+    const c1 = Math.max(0, Math.min(cols - 1, Math.round(Math.min(r.c1, r.c2))));
+    const c2 = Math.max(0, Math.min(cols - 1, Math.round(Math.max(r.c1, r.c2))));
+    return { r1, c1, r2, c2 };
+  };
+
+  const hiddenRows = normalizeIndexList(raw.hiddenRows, rows);
+  const hiddenCols = normalizeIndexList(raw.hiddenCols, cols);
+  const frozenRows =
+    typeof raw.frozenRows === 'number' && Number.isFinite(raw.frozenRows) && raw.frozenRows > 0
+      ? Math.min(rows - 1, Math.round(raw.frozenRows))
+      : undefined;
+  const frozenCols =
+    typeof raw.frozenCols === 'number' && Number.isFinite(raw.frozenCols) && raw.frozenCols > 0
+      ? Math.min(cols - 1, Math.round(raw.frozenCols))
+      : undefined;
+  const showGridlines =
+    typeof raw.showGridlines === 'boolean' ? raw.showGridlines : undefined;
+  const preset: TablePresetId | undefined =
+    raw.preset === 'default' ||
+    raw.preset === 'header-accent' ||
+    raw.preset === 'banded' ||
+    raw.preset === 'minimal-tech'
+      ? raw.preset
+      : undefined;
+
+  const conditionalRules: TableConditionalRule[] | undefined = Array.isArray(
+    raw.conditionalRules
+  )
+    ? raw.conditionalRules
+        .filter((rule): rule is TableConditionalRule => Boolean(rule && typeof rule === 'object'))
+        .map((rule) => {
+          const range = clampRange(rule.range);
+          if (!range) return null;
+          return {
+            id: typeof rule.id === 'string' && rule.id ? rule.id : uid('crule'),
+            range,
+            operator: rule.operator || 'gt',
+            value1: typeof rule.value1 === 'string' ? rule.value1 : String(rule.value1 ?? ''),
+            ...(rule.value2 !== undefined ? { value2: String(rule.value2) } : {}),
+            ...(rule.backgroundColor ? { backgroundColor: rule.backgroundColor } : {}),
+            ...(rule.textColor ? { textColor: rule.textColor } : {}),
+            ...(rule.bold ? { bold: true } : {}),
+          };
+        })
+        .filter((x): x is TableConditionalRule => Boolean(x))
+    : undefined;
+
+  const filters: TableFilterRule[] | undefined = Array.isArray(raw.filters)
+    ? raw.filters
+        .filter(
+          (f): f is TableFilterRule =>
+            Boolean(f && typeof f === 'object' && typeof f.col === 'number' && f.col >= 0 && f.col < cols)
+        )
+        .map((f) => ({
+          col: Math.round(f.col),
+          operator: f.operator || 'contains',
+          value: typeof f.value === 'string' ? f.value : String(f.value ?? ''),
+        }))
+    : undefined;
+
+  const printConfig: TablePrintConfig | undefined =
+    raw.printConfig && typeof raw.printConfig === 'object'
+      ? {
+          orientation:
+            raw.printConfig.orientation === 'landscape' ? 'landscape' : 'portrait',
+          marginMm:
+            typeof raw.printConfig.marginMm === 'number' &&
+            Number.isFinite(raw.printConfig.marginMm)
+              ? Math.max(0, Math.min(40, Math.round(raw.printConfig.marginMm)))
+              : 10,
+          printArea: raw.printConfig.printArea === 'range' ? 'range' : 'all',
+          ...(clampRange(raw.printConfig.printRange)
+            ? { printRange: clampRange(raw.printConfig.printRange) }
+            : {}),
+          scalingMode:
+            raw.printConfig.scalingMode === 'fit-width' ? 'fit-width' : '100',
+        }
+      : undefined;
+
+  // Validar límites de merges para que ninguna celda apunte fuera de la tabla
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const cell = cells[r][c];
+      if (cell.mergedInto) {
+        const mr = cell.mergedInto.r;
+        const mc = cell.mergedInto.c;
+        const anchor = cells[mr]?.[mc];
+        const inside =
+          anchor &&
+          r >= mr &&
+          r < mr + (anchor.rowSpan ?? 1) &&
+          c >= mc &&
+          c < mc + (anchor.colSpan ?? 1) &&
+          !(r === mr && c === mc);
+        if (!inside) {
+          delete cell.mergedInto;
+        }
+      }
+      if (cell.rowSpan || cell.colSpan) {
+        const rs = Math.max(1, Math.min(rows - r, cell.rowSpan ?? 1));
+        const cs = Math.max(1, Math.min(cols - c, cell.colSpan ?? 1));
+        if (rs <= 1) delete cell.rowSpan;
+        else cell.rowSpan = rs;
+        if (cs <= 1) delete cell.colSpan;
+        else cell.colSpan = cs;
+      }
+    }
+  }
+
   const totalWidth = colWidths.reduce((sum, w) => sum + w, 0);
   const totalHeight = rowHeights.reduce((sum, h) => sum + h, 0);
 
@@ -291,6 +527,7 @@ function normalizarTablaUncached(
     id:
       typeof raw.id === 'string' && raw.id.trim() ? raw.id : uid('tbl'),
     type: 'table',
+    ...(typeof raw.name === 'string' && raw.name.trim() ? { name: raw.name.trim() } : {}),
     layerId:
       typeof raw.layerId === 'string' && raw.layerId.trim()
         ? raw.layerId
@@ -343,6 +580,15 @@ function normalizarTablaUncached(
       : undefined,
     ...(hBorders ? { hBorders } : {}),
     ...(vBorders ? { vBorders } : {}),
+    ...(hiddenRows ? { hiddenRows } : {}),
+    ...(hiddenCols ? { hiddenCols } : {}),
+    ...(frozenRows ? { frozenRows } : {}),
+    ...(frozenCols ? { frozenCols } : {}),
+    ...(showGridlines !== undefined ? { showGridlines } : {}),
+    ...(preset ? { preset } : {}),
+    ...(conditionalRules && conditionalRules.length > 0 ? { conditionalRules } : {}),
+    ...(filters && filters.length > 0 ? { filters } : {}),
+    ...(printConfig ? { printConfig } : {}),
   };
 }
 
@@ -363,8 +609,8 @@ export function createTableObject(opts: {
   const safeRows = Math.max(1, Math.min(TABLE_MAX_ROWS, Math.round(opts.rows)));
   const safeCols = Math.max(1, Math.min(TABLE_MAX_COLS, Math.round(opts.cols)));
   const hasHeaderRow = opts.hasHeaderRow ?? true;
-  // V1.11.10-5: Tablas nuevas usan Times New Roman 12 por defecto salvo indicación explícita
-  const fontSize = clampTextFontSize(opts.fontSize ?? TABLE_DEFAULT_FONT_SIZE);
+  // Tablas nuevas usan Times New Roman 10 pt por defecto salvo indicación explícita
+  const fontSize = clampTextFontSize(opts.fontSize ?? TABLE_NEW_DEFAULT_FONT_SIZE);
   const fontFamily = opts.fontFamily
     ? normalizeTextFontFamily(opts.fontFamily)
     : TABLE_DEFAULT_FONT_FAMILY;
@@ -510,7 +756,7 @@ function remapBordersOnColDelete(
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
-// Inserta una fila vacía en la posición indicada (por defecto al final)
+// Inserta una fila vacía en la posición indicada (por defecto al final) actualizando fórmulas, merges y metadatos
 export function addTableRow(tableInput: TableObject, atIndex?: number): TableObject {
   const table = normalizarTabla(tableInput);
   if (table.rows >= TABLE_MAX_ROWS) return table;
@@ -528,11 +774,38 @@ export function addTableRow(tableInput: TableObject, atIndex?: number): TableObj
     paragraphs: createParagraphsFromPlainText('', defaults, 'left'),
     align: 'left',
   }));
+  const rowMapper = (r: number) => (r >= insertIdx ? r + 1 : r);
   const cells = [
     ...table.cells.slice(0, insertIdx),
     newRow,
     ...table.cells.slice(insertIdx),
-  ];
+  ].map((row) =>
+    row.map((cell) => {
+      const next: TableCellData = { ...cell };
+      if (next.formula) {
+        next.formula = remapFormulaIndices(next.formula, rowMapper, (c) => c);
+      }
+      if (next.mergedInto && next.mergedInto.r >= insertIdx) {
+        next.mergedInto = { r: next.mergedInto.r + 1, c: next.mergedInto.c };
+      }
+      return next;
+    })
+  );
+  // Si se insertó dentro de un bloque combinado verticalmente, expandir rowSpan del ancla
+  for (let r = 0; r < insertIdx; r++) {
+    for (let c = 0; c < table.cols; c++) {
+      const anchor = cells[r]?.[c];
+      if (anchor?.rowSpan && r + anchor.rowSpan > insertIdx) {
+        anchor.rowSpan += 1;
+        const spanC = anchor.colSpan ?? 1;
+        for (let cc = c; cc < c + spanC; cc++) {
+          if (cells[insertIdx]?.[cc]) {
+            cells[insertIdx][cc].mergedInto = { r, c };
+          }
+        }
+      }
+    }
+  }
   const rowHeights = [
     ...table.rowHeights.slice(0, insertIdx),
     TABLE_DEFAULT_ROW_HEIGHT,
@@ -540,36 +813,98 @@ export function addTableRow(tableInput: TableObject, atIndex?: number): TableObj
   ];
   const hBorders = remapBordersOnRowInsert(table.hBorders, insertIdx);
   const vBorders = remapBordersOnRowInsert(table.vBorders, insertIdx);
-  return recomputeTableOuterSize({
-    ...table,
-    rows: cells.length,
-    cells,
-    rowHeights,
-    hBorders,
-    vBorders,
-  });
+  const hiddenRows = table.hiddenRows?.map((r) => (r >= insertIdx ? r + 1 : r));
+  const conditionalRules = table.conditionalRules?.map((rule) => ({
+    ...rule,
+    range: {
+      ...rule.range,
+      r1: rule.range.r1 >= insertIdx ? rule.range.r1 + 1 : rule.range.r1,
+      r2: rule.range.r2 >= insertIdx ? rule.range.r2 + 1 : rule.range.r2,
+    },
+  }));
+  return recalculateAndNormalizeTable(
+    recomputeTableOuterSize({
+      ...table,
+      rows: cells.length,
+      cells,
+      rowHeights,
+      hBorders,
+      vBorders,
+      ...(hiddenRows && hiddenRows.length > 0 ? { hiddenRows } : {}),
+      ...(conditionalRules ? { conditionalRules } : {}),
+    })
+  );
 }
 
-// Elimina la fila indicada (siempre conserva al menos 1 fila)
+// Elimina la fila indicada (siempre conserva al menos 1 fila) actualizando fórmulas y merges
 export function removeTableRow(tableInput: TableObject, rowIndex: number): TableObject {
   const table = normalizarTabla(tableInput);
   if (table.rows <= 1) return table;
   const idx = Math.max(0, Math.min(table.rows - 1, Math.round(rowIndex)));
-  const cells = table.cells.filter((_, r) => r !== idx);
+  const rowMapper = (r: number) => (r === idx ? null : r > idx ? r - 1 : r);
+  // Deshacer merges que afecten únicamente a la fila eliminada o reducir rowSpan
+  const workingCells = table.cells.map((row) => row.map((cell) => ({ ...cell })));
+  for (let c = 0; c < table.cols; c++) {
+    const victim = workingCells[idx]?.[c];
+    if (victim?.rowSpan && victim.rowSpan > 1 && idx + 1 < workingCells.length) {
+      const nextAnchor = workingCells[idx + 1][c];
+      if (nextAnchor) {
+        nextAnchor.rowSpan = victim.rowSpan - 1;
+        if (victim.colSpan && victim.colSpan > 1) nextAnchor.colSpan = victim.colSpan;
+        delete nextAnchor.mergedInto;
+        for (let r = idx + 1; r < Math.min(workingCells.length, idx + victim.rowSpan); r++) {
+          for (let cc = c; cc < c + (victim.colSpan ?? 1); cc++) {
+            if (!(r === idx + 1 && cc === c) && workingCells[r]?.[cc]) {
+              workingCells[r][cc].mergedInto = { r: idx + 1, c };
+            }
+          }
+        }
+      }
+    } else if (victim?.mergedInto) {
+      const a = workingCells[victim.mergedInto.r]?.[victim.mergedInto.c];
+      if (a && a.rowSpan && a.rowSpan > 1 && victim.mergedInto.c === c) {
+        a.rowSpan = Math.max(1, a.rowSpan - 1);
+      }
+    }
+  }
+  const cells = workingCells
+    .filter((_, r) => r !== idx)
+    .map((row) =>
+      row.map((cell) => {
+        const next: TableCellData = { ...cell };
+        if (next.formula) {
+          next.formula = remapFormulaIndices(next.formula, rowMapper, (c) => c);
+        }
+        if (next.mergedInto && next.mergedInto.r > idx) {
+          next.mergedInto = { r: next.mergedInto.r - 1, c: next.mergedInto.c };
+        }
+        return next;
+      })
+    );
   const rowHeights = table.rowHeights.filter((_, r) => r !== idx);
   const hBorders = remapBordersOnRowDelete(table.hBorders, idx, true);
   const vBorders = remapBordersOnRowDelete(table.vBorders, idx, false);
-  return recomputeTableOuterSize({
-    ...table,
-    rows: cells.length,
-    cells,
-    rowHeights,
-    hBorders,
-    vBorders,
-  });
+  const hiddenRows = table.hiddenRows
+    ?.filter((r) => r !== idx)
+    .map((r) => (r > idx ? r - 1 : r));
+  return recalculateAndNormalizeTable(
+    recomputeTableOuterSize({
+      ...table,
+      rows: cells.length,
+      cells,
+      rowHeights,
+      hBorders,
+      vBorders,
+      hiddenRows: hiddenRows && hiddenRows.length > 0 ? hiddenRows : undefined,
+      frozenRows:
+        table.frozenRows && table.frozenRows >= cells.length
+          ? Math.max(0, cells.length - 1) || undefined
+          : table.frozenRows,
+    })
+  );
 }
 
-// Inserta una columna vacía en la posición indicada (por defecto al final)
+// Inserta una columna vacía en la posición indicada (por defecto al final) actualizando fórmulas
 export function addTableCol(tableInput: TableObject, atIndex?: number): TableObject {
   const table = normalizarTabla(tableInput);
   if (table.cols >= TABLE_MAX_COLS) return table;
@@ -577,6 +912,7 @@ export function addTableCol(tableInput: TableObject, atIndex?: number): TableObj
     typeof atIndex === 'number' && Number.isFinite(atIndex)
       ? Math.max(0, Math.min(table.cols, Math.round(atIndex)))
       : table.cols;
+  const colMapper = (c: number) => (c >= insertIdx ? c + 1 : c);
   const cells = table.cells.map((row, r) => {
     const defaults = getTableDefaultRunStyle(table, table.hasHeaderRow && r === 0);
     const newCell: TableCellData = {
@@ -585,8 +921,31 @@ export function addTableCol(tableInput: TableObject, atIndex?: number): TableObj
       paragraphs: createParagraphsFromPlainText('', defaults, 'left'),
       align: 'left',
     };
-    return [...row.slice(0, insertIdx), newCell, ...row.slice(insertIdx)];
+    return [...row.slice(0, insertIdx), newCell, ...row.slice(insertIdx)].map((cell) => {
+      const next: TableCellData = { ...cell };
+      if (next.formula) {
+        next.formula = remapFormulaIndices(next.formula, (rr) => rr, colMapper);
+      }
+      if (next.mergedInto && next.mergedInto.c >= insertIdx) {
+        next.mergedInto = { r: next.mergedInto.r, c: next.mergedInto.c + 1 };
+      }
+      return next;
+    });
   });
+  for (let r = 0; r < table.rows; r++) {
+    for (let c = 0; c < insertIdx; c++) {
+      const anchor = cells[r]?.[c];
+      if (anchor?.colSpan && c + anchor.colSpan > insertIdx) {
+        anchor.colSpan += 1;
+        const spanR = anchor.rowSpan ?? 1;
+        for (let rr = r; rr < r + spanR; rr++) {
+          if (cells[rr]?.[insertIdx]) {
+            cells[rr][insertIdx].mergedInto = { r, c };
+          }
+        }
+      }
+    }
+  }
   const colWidths = [
     ...table.colWidths.slice(0, insertIdx),
     TABLE_DEFAULT_COL_WIDTH,
@@ -594,33 +953,103 @@ export function addTableCol(tableInput: TableObject, atIndex?: number): TableObj
   ];
   const hBorders = remapBordersOnColInsert(table.hBorders, insertIdx);
   const vBorders = remapBordersOnColInsert(table.vBorders, insertIdx);
-  return recomputeTableOuterSize({
-    ...table,
-    cols: colWidths.length,
-    cells,
-    colWidths,
-    hBorders,
-    vBorders,
-  });
+  const hiddenCols = table.hiddenCols?.map((c) => (c >= insertIdx ? c + 1 : c));
+  const filters = table.filters?.map((f) => ({
+    ...f,
+    col: f.col >= insertIdx ? f.col + 1 : f.col,
+  }));
+  const conditionalRules = table.conditionalRules?.map((rule) => ({
+    ...rule,
+    range: {
+      ...rule.range,
+      c1: rule.range.c1 >= insertIdx ? rule.range.c1 + 1 : rule.range.c1,
+      c2: rule.range.c2 >= insertIdx ? rule.range.c2 + 1 : rule.range.c2,
+    },
+  }));
+  return recalculateAndNormalizeTable(
+    recomputeTableOuterSize({
+      ...table,
+      cols: colWidths.length,
+      cells,
+      colWidths,
+      hBorders,
+      vBorders,
+      ...(hiddenCols && hiddenCols.length > 0 ? { hiddenCols } : {}),
+      ...(filters ? { filters } : {}),
+      ...(conditionalRules ? { conditionalRules } : {}),
+    })
+  );
 }
 
-// Elimina la columna indicada (siempre conserva al menos 1 columna)
+// Elimina la columna indicada (siempre conserva al menos 1 columna) actualizando fórmulas
 export function removeTableCol(tableInput: TableObject, colIndex: number): TableObject {
   const table = normalizarTabla(tableInput);
   if (table.cols <= 1) return table;
   const idx = Math.max(0, Math.min(table.cols - 1, Math.round(colIndex)));
-  const cells = table.cells.map((row) => row.filter((_, c) => c !== idx));
+  const colMapper = (c: number) => (c === idx ? null : c > idx ? c - 1 : c);
+  const workingCells = table.cells.map((row) => row.map((cell) => ({ ...cell })));
+  for (let r = 0; r < table.rows; r++) {
+    const victim = workingCells[r]?.[idx];
+    if (victim?.colSpan && victim.colSpan > 1 && idx + 1 < table.cols) {
+      const nextAnchor = workingCells[r][idx + 1];
+      if (nextAnchor) {
+        nextAnchor.colSpan = victim.colSpan - 1;
+        if (victim.rowSpan && victim.rowSpan > 1) nextAnchor.rowSpan = victim.rowSpan;
+        delete nextAnchor.mergedInto;
+        for (let rr = r; rr < r + (victim.rowSpan ?? 1); rr++) {
+          for (let c = idx + 1; c < Math.min(table.cols, idx + victim.colSpan); c++) {
+            if (!(rr === r && c === idx + 1) && workingCells[rr]?.[c]) {
+              workingCells[rr][c].mergedInto = { r, c: idx + 1 };
+            }
+          }
+        }
+      }
+    } else if (victim?.mergedInto) {
+      const a = workingCells[victim.mergedInto.r]?.[victim.mergedInto.c];
+      if (a && a.colSpan && a.colSpan > 1 && victim.mergedInto.r === r) {
+        a.colSpan = Math.max(1, a.colSpan - 1);
+      }
+    }
+  }
+  const cells = workingCells.map((row) =>
+    row
+      .filter((_, c) => c !== idx)
+      .map((cell) => {
+        const next: TableCellData = { ...cell };
+        if (next.formula) {
+          next.formula = remapFormulaIndices(next.formula, (r) => r, colMapper);
+        }
+        if (next.mergedInto && next.mergedInto.c > idx) {
+          next.mergedInto = { r: next.mergedInto.r, c: next.mergedInto.c - 1 };
+        }
+        return next;
+      })
+  );
   const colWidths = table.colWidths.filter((_, c) => c !== idx);
   const hBorders = remapBordersOnColDelete(table.hBorders, idx, false);
   const vBorders = remapBordersOnColDelete(table.vBorders, idx, true);
-  return recomputeTableOuterSize({
-    ...table,
-    cols: colWidths.length,
-    cells,
-    colWidths,
-    hBorders,
-    vBorders,
-  });
+  const hiddenCols = table.hiddenCols
+    ?.filter((c) => c !== idx)
+    .map((c) => (c > idx ? c - 1 : c));
+  const filters = table.filters
+    ?.filter((f) => f.col !== idx)
+    .map((f) => ({ ...f, col: f.col > idx ? f.col - 1 : f.col }));
+  return recalculateAndNormalizeTable(
+    recomputeTableOuterSize({
+      ...table,
+      cols: colWidths.length,
+      cells,
+      colWidths,
+      hBorders,
+      vBorders,
+      hiddenCols: hiddenCols && hiddenCols.length > 0 ? hiddenCols : undefined,
+      filters: filters && filters.length > 0 ? filters : undefined,
+      frozenCols:
+        table.frozenCols && table.frozenCols >= colWidths.length
+          ? Math.max(0, colWidths.length - 1) || undefined
+          : table.frozenCols,
+    })
+  );
 }
 
 // V1.11.10-5 / V1.11.10-7: Actualiza párrafos y opcionalmente estilo de lista de una celda manteniendo sincronizado texto plano y alineación
@@ -630,7 +1059,8 @@ export function updateTableCellParagraphs(
   c: number,
   paragraphs: RichTextParagraph[],
   cellDefaults?: ResolvedTextRunStyle,
-  listStyle?: 'none' | 'bullet' | 'numbered'
+  listStyle?: 'none' | 'bullet' | 'numbered',
+  opts?: { deferFormulaEval?: boolean }
 ): TableObject {
   const table = normalizarTabla(tableInput);
   if (r < 0 || r >= table.rows || c < 0 || c >= table.cols) return table;
@@ -656,6 +1086,8 @@ export function updateTableCellParagraphs(
       ? aggregateList
       : undefined;
 
+  const hasFormulaText = isFormulaString(plain);
+
   const nextCells = table.cells.map((row, rIdx) =>
     rIdx !== r
       ? row
@@ -667,6 +1099,13 @@ export function updateTableCellParagraphs(
             paragraphs: normalized,
             align: nextAlign,
           };
+          if (hasFormulaText) {
+            updated.formula = plain.trim();
+          } else {
+            delete updated.formula;
+            delete updated.evalError;
+            delete updated.evalErrorTooltip;
+          }
           if (resolvedListStyle) {
             updated.listStyle = resolvedListStyle;
           } else {
@@ -675,13 +1114,18 @@ export function updateTableCellParagraphs(
           return updated;
         })
   );
-  return {
+
+  const nextTable: TableObject = {
     ...table,
     cells: nextCells,
   };
+  if (opts?.deferFormulaEval) {
+    return nextTable;
+  }
+  return recalculateAndNormalizeTable(nextTable);
 }
 
-// Vacía el contenido de las celdas especificadas en una sola operación atómica
+// Vacía el contenido (y fórmula) de las celdas especificadas preservando estilos y bordes
 export function clearTableCellsContent(
   tableInput: TableObject,
   coords: TableCellCoord[]
@@ -694,17 +1138,21 @@ export function clearTableCellsContent(
       if (!keySet.has(`${r}:${c}`)) return cell;
       const defaults = getTableDefaultRunStyle(table, table.hasHeaderRow && r === 0);
       const align = cell.align || 'left';
-      return {
+      const cleaned: TableCellData = {
         ...cell,
         content: '',
         paragraphs: createParagraphsFromPlainText('', defaults, align),
       };
+      delete cleaned.formula;
+      delete cleaned.evalError;
+      delete cleaned.evalErrorTooltip;
+      return cleaned;
     })
   );
-  return {
+  return recalculateAndNormalizeTable({
     ...table,
     cells: nextCells,
-  };
+  });
 }
 
 // V1.11.10-5 / V1.11.10-8: Resumen agregado de formato sobre 1 o varias celdas seleccionadas ('mixed' si difieren)
@@ -963,7 +1411,7 @@ export function applyTableBorderPreset(
   preset: TableBorderPresetId,
   opts?: {
     color?: string;
-    style?: 'solid' | 'dashed' | 'dotted';
+    style?: TableBorderLineStyle;
     width?: number;
   }
 ): TableObject {
@@ -977,7 +1425,7 @@ export function applyTableBorderPreset(
   const nextH: Record<string, TableBorderEdge> = { ...(table.hBorders || {}) };
   const nextV: Record<string, TableBorderEdge> = { ...(table.vBorders || {}) };
 
-  const baseStyle: 'solid' | 'dashed' | 'dotted' = opts?.style ?? 'solid';
+  const baseStyle: TableBorderLineStyle = opts?.style ?? 'solid';
   const baseWidth = Math.max(1, Math.min(6, Math.round(opts?.width ?? 1)));
   const thickWidth = Math.max(2, Math.min(6, baseWidth + 1));
   const baseColor =
@@ -1037,6 +1485,12 @@ export function applyTableBorderPreset(
         if (!botAdj) nextH[`${r + 1}:${c}`] = makeEdge(thickWidth);
         if (!leftAdj) nextV[`${r}:${c}`] = makeEdge(thickWidth);
         if (!rightAdj) nextV[`${r}:${c + 1}`] = makeEdge(thickWidth);
+        break;
+      case 'inner':
+        if (topAdj) nextH[`${r}:${c}`] = makeEdge();
+        if (botAdj) nextH[`${r + 1}:${c}`] = makeEdge();
+        if (leftAdj) nextV[`${r}:${c}`] = makeEdge();
+        if (rightAdj) nextV[`${r}:${c + 1}`] = makeEdge();
         break;
       case 'all':
         nextH[`${r}:${c}`] = makeEdge();
@@ -1555,7 +2009,7 @@ export function createTableObjectFromMatrix(
   const truncatedCols = Math.max(0, rawMaxCols - safeCols);
 
   const hasHeaderRow = opts.hasHeaderRow ?? safeRows > 1;
-  const fontSize = clampTextFontSize(opts.fontSize ?? TABLE_DEFAULT_FONT_SIZE);
+  const fontSize = clampTextFontSize(opts.fontSize ?? TABLE_NEW_DEFAULT_FONT_SIZE);
   const fontFamily = opts.fontFamily
     ? normalizeTextFontFamily(opts.fontFamily)
     : TABLE_DEFAULT_FONT_FAMILY;
@@ -1691,5 +2145,1414 @@ export function pasteTabularTextIntoTable(
     }
   }
 
-  return { table: nextTable, matrix };
+  return { table: recalculateAndNormalizeTable(nextTable), matrix };
 }
+
+// ---------- V1.11.16: Motor de operaciones completas de hoja de cálculo ----------
+
+// Sincroniza el texto mostrado dentro de los párrafos de una celda preservando el formato dominante de sus runs
+export function syncCellDisplayParagraphs(
+  cell: TableCellData,
+  displayText: string,
+  isHeader: boolean,
+  table: TableObject
+): TableCellData {
+  const defaults = getTableDefaultRunStyle(table, isHeader);
+  const firstRunStyle = cell.paragraphs?.[0]?.runs?.[0];
+  const mergedStyle: ResolvedTextRunStyle = {
+    bold: firstRunStyle?.bold ?? defaults.bold,
+    italic: firstRunStyle?.italic ?? defaults.italic,
+    underline: firstRunStyle?.underline ?? defaults.underline,
+    fontSize: sanitizeStoredFontSize(firstRunStyle?.fontSize ?? defaults.fontSize, defaults.fontSize),
+    color: firstRunStyle?.color || defaults.color,
+    fontFamily: firstRunStyle?.fontFamily
+      ? normalizeTextFontFamily(firstRunStyle.fontFamily)
+      : defaults.fontFamily,
+  };
+  const align = normalizeTextAlign(cell.align, 'left');
+  const nextParas = createParagraphsFromPlainText(displayText, mergedStyle, align);
+  return {
+    ...cell,
+    content: displayText,
+    paragraphs: nextParas,
+  };
+}
+
+export function recalculateAndNormalizeTable(tableInput: TableObject): TableObject {
+  const normalized = normalizarTabla(tableInput);
+  return recalculateTableFormulas(normalized, syncCellDisplayParagraphs);
+}
+
+// Establece el valor crudo de una celda (texto literal o fórmula con '=') y recalcula dependencias
+export function setTableCellRawValue(
+  tableInput: TableObject,
+  r: number,
+  c: number,
+  rawValue: string
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (r < 0 || r >= table.rows || c < 0 || c >= table.cols) return table;
+  const trimmed = rawValue.trimStart();
+  const nextCells = table.cells.map((row, rIdx) =>
+    rIdx !== r
+      ? row
+      : row.map((cell, cIdx) => {
+          if (cIdx !== c) return cell;
+          if (trimmed.startsWith('=')) {
+            return {
+              ...cell,
+              formula: trimmed.trim(),
+            };
+          }
+          const clean = syncCellDisplayParagraphs(
+            cell,
+            rawValue,
+            table.hasHeaderRow && rIdx === 0,
+            table
+          );
+          delete clean.formula;
+          delete clean.evalError;
+          delete clean.evalErrorTooltip;
+          return clean;
+        })
+  );
+  return recalculateAndNormalizeTable({
+    ...table,
+    cells: nextCells,
+  });
+}
+
+// Elimina múltiples filas seleccionadas manteniendo al menos 1 fila y ajustando referencias
+export function removeTableRows(tableInput: TableObject, rowIndices: number[]): TableObject {
+  let table = normalizarTabla(tableInput);
+  const uniqueDesc = Array.from(
+    new Set(rowIndices.filter((r) => r >= 0 && r < table.rows))
+  ).sort((a, b) => b - a);
+  for (const r of uniqueDesc) {
+    if (table.rows <= 1) break;
+    table = removeTableRow(table, r);
+  }
+  return table;
+}
+
+// Elimina múltiples columnas seleccionadas manteniendo al menos 1 columna y ajustando referencias
+export function removeTableCols(tableInput: TableObject, colIndices: number[]): TableObject {
+  let table = normalizarTabla(tableInput);
+  const uniqueDesc = Array.from(
+    new Set(colIndices.filter((c) => c >= 0 && c < table.cols))
+  ).sort((a, b) => b - a);
+  for (const c of uniqueDesc) {
+    if (table.cols <= 1) break;
+    table = removeTableCol(table, c);
+  }
+  return table;
+}
+
+// Reordena una fila de fromIdx a toIdx manteniendo intactas todas las referencias de fórmulas
+export function moveTableRow(
+  tableInput: TableObject,
+  fromIdx: number,
+  toIdx: number
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (
+    fromIdx === toIdx ||
+    fromIdx < 0 ||
+    fromIdx >= table.rows ||
+    toIdx < 0 ||
+    toIdx >= table.rows
+  ) {
+    return table;
+  }
+  const order = Array.from({ length: table.rows }, (_, i) => i);
+  const [moved] = order.splice(fromIdx, 1);
+  order.splice(toIdx, 0, moved);
+  const oldToNew = new Map<number, number>();
+  order.forEach((oldR, newR) => oldToNew.set(oldR, newR));
+
+  const nextCells = order.map((oldR) =>
+    table.cells[oldR].map((cell) => {
+      const copy: TableCellData = { ...cell };
+      if (copy.formula) {
+        copy.formula = remapFormulaIndices(
+          copy.formula,
+          (r) => oldToNew.get(r) ?? null,
+          (c) => c
+        );
+      }
+      if (copy.mergedInto) {
+        copy.mergedInto = {
+          r: oldToNew.get(copy.mergedInto.r) ?? copy.mergedInto.r,
+          c: copy.mergedInto.c,
+        };
+      }
+      return copy;
+    })
+  );
+  const nextRowHeights = order.map((oldR) => table.rowHeights[oldR]);
+  const nextHiddenRows = table.hiddenRows?.map((r) => oldToNew.get(r) ?? r).sort((a, b) => a - b);
+  return recalculateAndNormalizeTable(
+    recomputeTableOuterSize({
+      ...table,
+      cells: nextCells,
+      rowHeights: nextRowHeights,
+      ...(nextHiddenRows && nextHiddenRows.length > 0 ? { hiddenRows: nextHiddenRows } : {}),
+    })
+  );
+}
+
+// Reordena una columna de fromIdx a toIdx manteniendo intactas todas las referencias de fórmulas
+export function moveTableCol(
+  tableInput: TableObject,
+  fromIdx: number,
+  toIdx: number
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (
+    fromIdx === toIdx ||
+    fromIdx < 0 ||
+    fromIdx >= table.cols ||
+    toIdx < 0 ||
+    toIdx >= table.cols
+  ) {
+    return table;
+  }
+  const order = Array.from({ length: table.cols }, (_, i) => i);
+  const [moved] = order.splice(fromIdx, 1);
+  order.splice(toIdx, 0, moved);
+  const oldToNew = new Map<number, number>();
+  order.forEach((oldC, newC) => oldToNew.set(oldC, newC));
+
+  const nextCells = table.cells.map((row) =>
+    order.map((oldC) => {
+      const copy: TableCellData = { ...row[oldC] };
+      if (copy.formula) {
+        copy.formula = remapFormulaIndices(
+          copy.formula,
+          (r) => r,
+          (c) => oldToNew.get(c) ?? null
+        );
+      }
+      if (copy.mergedInto) {
+        copy.mergedInto = {
+          r: copy.mergedInto.r,
+          c: oldToNew.get(copy.mergedInto.c) ?? copy.mergedInto.c,
+        };
+      }
+      return copy;
+    })
+  );
+  const nextColWidths = order.map((oldC) => table.colWidths[oldC]);
+  const nextHiddenCols = table.hiddenCols?.map((c) => oldToNew.get(c) ?? c).sort((a, b) => a - b);
+  const nextFilters = table.filters?.map((f) => ({ ...f, col: oldToNew.get(f.col) ?? f.col }));
+  return recalculateAndNormalizeTable(
+    recomputeTableOuterSize({
+      ...table,
+      cells: nextCells,
+      colWidths: nextColWidths,
+      ...(nextHiddenCols && nextHiddenCols.length > 0 ? { hiddenCols: nextHiddenCols } : {}),
+      ...(nextFilters ? { filters: nextFilters } : {}),
+    })
+  );
+}
+
+// Ocultar o mostrar filas/columnas manteniendo al menos una pista visible
+export function hideTableRows(tableInput: TableObject, rowIndices: number[]): TableObject {
+  const table = normalizarTabla(tableInput);
+  const nextSet = new Set(table.hiddenRows || []);
+  for (const r of rowIndices) {
+    if (r >= 0 && r < table.rows && nextSet.size + 1 < table.rows) {
+      nextSet.add(r);
+    }
+  }
+  const hiddenRows = Array.from(nextSet).sort((a, b) => a - b);
+  return { ...table, hiddenRows: hiddenRows.length > 0 ? hiddenRows : undefined };
+}
+
+export function showTableRows(tableInput: TableObject, rowIndices?: number[]): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (!table.hiddenRows || table.hiddenRows.length === 0) return table;
+  if (!rowIndices || rowIndices.length === 0) {
+    const next = { ...table };
+    delete next.hiddenRows;
+    return next;
+  }
+  const removeSet = new Set(rowIndices);
+  const remaining = table.hiddenRows.filter((r) => !removeSet.has(r));
+  const next = { ...table };
+  if (remaining.length > 0) next.hiddenRows = remaining;
+  else delete next.hiddenRows;
+  return next;
+}
+
+export function hideTableCols(tableInput: TableObject, colIndices: number[]): TableObject {
+  const table = normalizarTabla(tableInput);
+  const nextSet = new Set(table.hiddenCols || []);
+  for (const c of colIndices) {
+    if (c >= 0 && c < table.cols && nextSet.size + 1 < table.cols) {
+      nextSet.add(c);
+    }
+  }
+  const hiddenCols = Array.from(nextSet).sort((a, b) => a - b);
+  return { ...table, hiddenCols: hiddenCols.length > 0 ? hiddenCols : undefined };
+}
+
+export function showTableCols(tableInput: TableObject, colIndices?: number[]): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (!table.hiddenCols || table.hiddenCols.length === 0) return table;
+  if (!colIndices || colIndices.length === 0) {
+    const next = { ...table };
+    delete next.hiddenCols;
+    return next;
+  }
+  const removeSet = new Set(colIndices);
+  const remaining = table.hiddenCols.filter((c) => !removeSet.has(c));
+  const next = { ...table };
+  if (remaining.length > 0) next.hiddenCols = remaining;
+  else delete next.hiddenCols;
+  return next;
+}
+
+// Dimensionamiento numérico explícito y autoajuste al contenido
+export function setTableColWidth(
+  tableInput: TableObject,
+  colIdx: number,
+  widthPx: number
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (colIdx < 0 || colIdx >= table.cols) return table;
+  const colWidths = [...table.colWidths];
+  colWidths[colIdx] = Math.max(TABLE_RESIZE_MIN_COL_WIDTH, Math.min(800, Math.round(widthPx)));
+  return recomputeTableOuterSize({ ...table, colWidths });
+}
+
+export function setTableRowHeight(
+  tableInput: TableObject,
+  rowIdx: number,
+  heightPx: number
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (rowIdx < 0 || rowIdx >= table.rows) return table;
+  const rowHeights = [...table.rowHeights];
+  rowHeights[rowIdx] = Math.max(TABLE_RESIZE_MIN_ROW_HEIGHT, Math.min(600, Math.round(heightPx)));
+  return recomputeTableOuterSize({ ...table, rowHeights });
+}
+
+function measureTextLinePx(text: string, fontSize: number, bold: boolean): number {
+  if (typeof document !== 'undefined') {
+    try {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.font = `${bold ? 'bold ' : ''}${fontSize}px sans-serif`;
+        return ctx.measureText(text).width;
+      }
+    } catch {
+      // fallback
+    }
+  }
+  return text.length * fontSize * 0.62;
+}
+
+export function autoFitTableColWidth(tableInput: TableObject, colIdx: number): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (colIdx < 0 || colIdx >= table.cols) return table;
+  let maxW = TABLE_MIN_COL_WIDTH;
+  for (let r = 0; r < table.rows; r++) {
+    const cell = table.cells[r]?.[colIdx];
+    if (!cell || cell.mergedInto || (cell.colSpan && cell.colSpan > 1)) continue;
+    const text = cell.content || '';
+    if (!text) continue;
+    const fs = cell.paragraphs?.[0]?.runs?.[0]?.fontSize ?? table.fontSize;
+    const bold = Boolean(cell.paragraphs?.[0]?.runs?.[0]?.bold ?? (table.hasHeaderRow && r === 0));
+    for (const line of text.split(/\r?\n/)) {
+      const w = Math.ceil(measureTextLinePx(line, fs, bold)) + 20;
+      if (w > maxW) maxW = w;
+    }
+  }
+  return setTableColWidth(table, colIdx, Math.min(480, maxW));
+}
+
+export function autoFitTableRowHeight(tableInput: TableObject, rowIdx: number): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (rowIdx < 0 || rowIdx >= table.rows) return table;
+  let maxH = TABLE_DEFAULT_ROW_HEIGHT;
+  for (let c = 0; c < table.cols; c++) {
+    const cell = table.cells[rowIdx]?.[c];
+    if (!cell || cell.mergedInto) continue;
+    const text = cell.content || '';
+    const fs = cell.paragraphs?.[0]?.runs?.[0]?.fontSize ?? table.fontSize;
+    const bold = Boolean(cell.paragraphs?.[0]?.runs?.[0]?.bold ?? (table.hasHeaderRow && rowIdx === 0));
+    const colW = Math.max(24, (table.colWidths[c] ?? 120) - 12);
+    const wrap = cell.wrapText !== false;
+    const lines = text.split(/\r?\n/);
+    let visualLines = 0;
+    for (const ln of lines) {
+      if (!wrap) {
+        visualLines += 1;
+      } else {
+        const lineW = Math.max(1, measureTextLinePx(ln, fs, bold));
+        visualLines += Math.max(1, Math.ceil(lineW / colW));
+      }
+    }
+    const needed = Math.ceil(Math.max(1, visualLines) * fs * 1.42 + 12);
+    if (needed > maxH) maxH = needed;
+  }
+  return setTableRowHeight(table, rowIdx, Math.min(420, maxH));
+}
+
+// Fusión y separación de celdas conservando valor superior izquierdo
+export function mergeTableCells(
+  tableInput: TableObject,
+  coords: TableCellCoord[]
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (coords.length < 2) return table;
+  let minR = Infinity;
+  let maxR = -Infinity;
+  let minC = Infinity;
+  let maxC = -Infinity;
+  for (const pt of coords) {
+    if (pt.r < minR) minR = pt.r;
+    if (pt.r > maxR) maxR = pt.r;
+    if (pt.c < minC) minC = pt.c;
+    if (pt.c > maxC) maxC = pt.c;
+  }
+  minR = Math.max(0, minR);
+  maxR = Math.min(table.rows - 1, maxR);
+  minC = Math.max(0, minC);
+  maxC = Math.min(table.cols - 1, maxC);
+  const rowSpan = maxR - minR + 1;
+  const colSpan = maxC - minC + 1;
+  if (rowSpan <= 1 && colSpan <= 1) return table;
+
+  // Primero deshace cualquier merge previo que intersecte el área
+  let working = unmergeTableCells(table, coords);
+  const nextCells = working.cells.map((row) => row.map((cell) => ({ ...cell })));
+  const anchor = nextCells[minR][minC];
+
+  // Si la celda superior izquierda está vacía, rescatar el primer contenido no vacío del rango
+  if (!anchor.content.trim() && !anchor.formula) {
+    outer: for (let r = minR; r <= maxR; r++) {
+      for (let c = minC; c <= maxC; c++) {
+        const candidate = nextCells[r][c];
+        if (candidate.formula || candidate.content.trim()) {
+          anchor.content = candidate.content;
+          anchor.paragraphs = candidate.paragraphs;
+          if (candidate.formula) anchor.formula = candidate.formula;
+          break outer;
+        }
+      }
+    }
+  }
+  anchor.rowSpan = rowSpan > 1 ? rowSpan : undefined;
+  anchor.colSpan = colSpan > 1 ? colSpan : undefined;
+  delete anchor.mergedInto;
+
+  for (let r = minR; r <= maxR; r++) {
+    for (let c = minC; c <= maxC; c++) {
+      if (r === minR && c === minC) continue;
+      const defaults = getTableDefaultRunStyle(working, working.hasHeaderRow && r === 0);
+      const cell = nextCells[r][c];
+      cell.content = '';
+      cell.paragraphs = createParagraphsFromPlainText('', defaults, cell.align || 'left');
+      delete cell.formula;
+      delete cell.evalError;
+      delete cell.evalErrorTooltip;
+      delete cell.rowSpan;
+      delete cell.colSpan;
+      cell.mergedInto = { r: minR, c: minC };
+    }
+  }
+
+  return recalculateAndNormalizeTable({
+    ...working,
+    cells: nextCells,
+  });
+}
+
+export function unmergeTableCells(
+  tableInput: TableObject,
+  coords: TableCellCoord[]
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (coords.length === 0) return table;
+  const nextCells = table.cells.map((row) => row.map((cell) => ({ ...cell })));
+  const clearAnchor = (ar: number, ac: number) => {
+    const a = nextCells[ar]?.[ac];
+    if (!a) return;
+    const rs = a.rowSpan ?? 1;
+    const cs = a.colSpan ?? 1;
+    delete a.rowSpan;
+    delete a.colSpan;
+    for (let r = ar; r < Math.min(table.rows, ar + rs); r++) {
+      for (let c = ac; c < Math.min(table.cols, ac + cs); c++) {
+        if (nextCells[r]?.[c]) {
+          delete nextCells[r][c].mergedInto;
+        }
+      }
+    }
+  };
+  for (const pt of coords) {
+    const cell = nextCells[pt.r]?.[pt.c];
+    if (!cell) continue;
+    if (cell.mergedInto) {
+      clearAnchor(cell.mergedInto.r, cell.mergedInto.c);
+    } else if ((cell.rowSpan ?? 1) > 1 || (cell.colSpan ?? 1) > 1) {
+      clearAnchor(pt.r, pt.c);
+    }
+  }
+  return recalculateAndNormalizeTable({
+    ...table,
+    cells: nextCells,
+  });
+}
+
+// Ajuste de texto (wrapText) y formato numérico
+export function setTableCellsWrapText(
+  tableInput: TableObject,
+  coords: TableCellCoord[],
+  wrapText: boolean
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  const set = new Set(coords.map((pt) => `${pt.r}:${pt.c}`));
+  if (set.size === 0) return table;
+  return {
+    ...table,
+    cells: table.cells.map((row, r) =>
+      row.map((cell, c) =>
+        set.has(`${r}:${c}`) ? { ...cell, wrapText } : cell
+      )
+    ),
+  };
+}
+
+export function setTableCellsNumberFormat(
+  tableInput: TableObject,
+  coords: TableCellCoord[],
+  fmt: TableNumberFormat
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  const set = new Set(coords.map((pt) => `${pt.r}:${pt.c}`));
+  if (set.size === 0) return table;
+  const nextCells = table.cells.map((row, r) =>
+    row.map((cell, c) => {
+      if (!set.has(`${r}:${c}`)) return cell;
+      const next: TableCellData = { ...cell, numberFormat: { ...fmt } };
+      if (!cell.formula) {
+        const n = parseNumericFromText(cell.content);
+        if (n !== null && fmt.kind !== 'text') {
+          const formatted = formatCellDisplayValue(n, fmt);
+          return syncCellDisplayParagraphs(next, formatted, table.hasHeaderRow && r === 0, table);
+        }
+      }
+      return next;
+    })
+  );
+  return recalculateAndNormalizeTable({
+    ...table,
+    cells: nextCells,
+  });
+}
+
+export function stepTableCellsDecimals(
+  tableInput: TableObject,
+  coords: TableCellCoord[],
+  delta: 1 | -1
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  const set = new Set(coords.map((pt) => `${pt.r}:${pt.c}`));
+  if (set.size === 0) return table;
+  const nextCells = table.cells.map((row, r) =>
+    row.map((cell, c) => {
+      if (!set.has(`${r}:${c}`)) return cell;
+      const curKind: TableNumberFormatKind =
+        cell.numberFormat?.kind && cell.numberFormat.kind !== 'general'
+          ? cell.numberFormat.kind
+          : 'decimal';
+      const curDec =
+        cell.numberFormat?.decimals ??
+        (curKind === 'number' ? 0 : curKind === 'percent' ? 1 : 2);
+      const nextDec = Math.max(0, Math.min(8, curDec + delta));
+      const fmt: TableNumberFormat = {
+        ...(cell.numberFormat || {}),
+        kind: curKind,
+        decimals: nextDec,
+      };
+      const next = { ...cell, numberFormat: fmt };
+      if (!cell.formula) {
+        const n = parseNumericFromText(cell.content);
+        if (n !== null) {
+          return syncCellDisplayParagraphs(
+            next,
+            formatCellDisplayValue(n, fmt),
+            table.hasHeaderRow && r === 0,
+            table
+          );
+        }
+      }
+      return next;
+    })
+  );
+  return recalculateAndNormalizeTable({ ...table, cells: nextCells });
+}
+
+export function toggleTableCellsThousands(
+  tableInput: TableObject,
+  coords: TableCellCoord[]
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  const set = new Set(coords.map((pt) => `${pt.r}:${pt.c}`));
+  if (set.size === 0) return table;
+  const first = coords[0];
+  const refCell = table.cells[first.r]?.[first.c];
+  const nextSep = !(refCell?.numberFormat?.thousandsSeparator ?? false);
+  const nextCells = table.cells.map((row, r) =>
+    row.map((cell, c) => {
+      if (!set.has(`${r}:${c}`)) return cell;
+      const curKind: TableNumberFormatKind =
+        cell.numberFormat?.kind && cell.numberFormat.kind !== 'general'
+          ? cell.numberFormat.kind
+          : 'number';
+      const fmt: TableNumberFormat = {
+        ...(cell.numberFormat || {}),
+        kind: curKind,
+        thousandsSeparator: nextSep,
+      };
+      const next = { ...cell, numberFormat: fmt };
+      if (!cell.formula) {
+        const n = parseNumericFromText(cell.content);
+        if (n !== null) {
+          return syncCellDisplayParagraphs(
+            next,
+            formatCellDisplayValue(n, fmt),
+            table.hasHeaderRow && r === 0,
+            table
+          );
+        }
+      }
+      return next;
+    })
+  );
+  return recalculateAndNormalizeTable({ ...table, cells: nextCells });
+}
+
+// Brocha de formato (Format Painter)
+export interface TableCellFormatSnapshot {
+  stylePatch: Partial<TextRunStyle>;
+  align: TextAlign;
+  verticalAlign?: TableVerticalAlign;
+  listStyle?: 'none' | 'bullet' | 'numbered';
+  backgroundColor?: string;
+  wrapText?: boolean;
+  numberFormat?: TableNumberFormat;
+  borders: {
+    top?: TableBorderEdge;
+    bottom?: TableBorderEdge;
+    left?: TableBorderEdge;
+    right?: TableBorderEdge;
+  };
+}
+
+export function captureCellFormatSnapshot(
+  tableInput: TableObject,
+  coord: TableCellCoord
+): TableCellFormatSnapshot | null {
+  const table = normalizarTabla(tableInput);
+  const cell = table.cells[coord.r]?.[coord.c];
+  if (!cell) return null;
+  const defaults = getTableDefaultRunStyle(table, table.hasHeaderRow && coord.r === 0);
+  const firstRun = cell.paragraphs?.[0]?.runs?.[0];
+  return {
+    stylePatch: {
+      fontFamily: firstRun?.fontFamily
+        ? normalizeTextFontFamily(firstRun.fontFamily)
+        : defaults.fontFamily,
+      fontSize: sanitizeStoredFontSize(firstRun?.fontSize ?? defaults.fontSize, defaults.fontSize),
+      bold: firstRun?.bold ?? defaults.bold,
+      italic: firstRun?.italic ?? defaults.italic,
+      underline: firstRun?.underline ?? defaults.underline,
+      color: firstRun?.color || defaults.color,
+    },
+    align: cell.align || 'left',
+    verticalAlign: cell.verticalAlign,
+    listStyle: cell.listStyle,
+    backgroundColor: cell.backgroundColor,
+    wrapText: cell.wrapText,
+    numberFormat: cell.numberFormat ? { ...cell.numberFormat } : undefined,
+    borders: {
+      top: table.hBorders?.[`${coord.r}:${coord.c}`],
+      bottom: table.hBorders?.[`${coord.r + 1}:${coord.c}`],
+      left: table.vBorders?.[`${coord.r}:${coord.c}`],
+      right: table.vBorders?.[`${coord.r}:${coord.c + 1}`],
+    },
+  };
+}
+
+export function applyCellFormatSnapshot(
+  tableInput: TableObject,
+  coords: TableCellCoord[],
+  snapshot: TableCellFormatSnapshot
+): TableObject {
+  let table = applyFormattingToTableCells(tableInput, coords, {
+    stylePatch: snapshot.stylePatch,
+    align: snapshot.align,
+    verticalAlign: snapshot.verticalAlign ?? 'top',
+    listStyle: snapshot.listStyle ?? 'none',
+    backgroundColor: snapshot.backgroundColor ?? null,
+  });
+  if (snapshot.wrapText !== undefined) {
+    table = setTableCellsWrapText(table, coords, snapshot.wrapText);
+  }
+  if (snapshot.numberFormat) {
+    table = setTableCellsNumberFormat(table, coords, snapshot.numberFormat);
+  }
+  const nextH = { ...(table.hBorders || {}) };
+  const nextV = { ...(table.vBorders || {}) };
+  for (const { r, c } of coords) {
+    if (snapshot.borders.top) nextH[`${r}:${c}`] = { ...snapshot.borders.top };
+    if (snapshot.borders.bottom) nextH[`${r + 1}:${c}`] = { ...snapshot.borders.bottom };
+    if (snapshot.borders.left) nextV[`${r}:${c}`] = { ...snapshot.borders.left };
+    if (snapshot.borders.right) nextV[`${r}:${c + 1}`] = { ...snapshot.borders.right };
+  }
+  return recalculateAndNormalizeTable({
+    ...table,
+    ...(Object.keys(nextH).length > 0 ? { hBorders: nextH } : {}),
+    ...(Object.keys(nextV).length > 0 ? { vBorders: nextV } : {}),
+  });
+}
+
+// Portapapeles interno de rango de celdas (conserva fórmulas y las desplaza relativamente al pegar)
+export interface TableRangeClipboardCell {
+  content: string;
+  formula?: string;
+  paragraphs: RichTextParagraph[];
+  align?: TextAlign;
+  verticalAlign?: TableVerticalAlign;
+  listStyle?: 'none' | 'bullet' | 'numbered';
+  backgroundColor?: string;
+  numberFormat?: TableNumberFormat;
+  wrapText?: boolean;
+}
+
+export interface TableRangeClipboardData {
+  sourceRow: number;
+  sourceCol: number;
+  rows: number;
+  cols: number;
+  cells: (TableRangeClipboardCell | null)[][];
+  tsv: string;
+}
+
+export function copyTableCellsRange(
+  tableInput: TableObject,
+  coords: TableCellCoord[]
+): TableRangeClipboardData | null {
+  const table = normalizarTabla(tableInput);
+  if (coords.length === 0) return null;
+  let minR = Infinity;
+  let maxR = -Infinity;
+  let minC = Infinity;
+  let maxC = -Infinity;
+  const set = new Set<string>();
+  for (const pt of coords) {
+    if (pt.r < 0 || pt.r >= table.rows || pt.c < 0 || pt.c >= table.cols) continue;
+    set.add(`${pt.r}:${pt.c}`);
+    if (pt.r < minR) minR = pt.r;
+    if (pt.r > maxR) maxR = pt.r;
+    if (pt.c < minC) minC = pt.c;
+    if (pt.c > maxC) maxC = pt.c;
+  }
+  if (!Number.isFinite(minR)) return null;
+  const cells: (TableRangeClipboardCell | null)[][] = [];
+  const tsvRows: string[] = [];
+  for (let r = minR; r <= maxR; r++) {
+    const rowArr: (TableRangeClipboardCell | null)[] = [];
+    const tsvCols: string[] = [];
+    for (let c = minC; c <= maxC; c++) {
+      if (!set.has(`${r}:${c}`)) {
+        rowArr.push(null);
+        tsvCols.push('');
+        continue;
+      }
+      const cell = table.cells[r][c];
+      rowArr.push({
+        content: cell.content,
+        formula: cell.formula,
+        paragraphs: JSON.parse(JSON.stringify(cell.paragraphs)),
+        align: cell.align,
+        verticalAlign: cell.verticalAlign,
+        listStyle: cell.listStyle,
+        backgroundColor: cell.backgroundColor,
+        numberFormat: cell.numberFormat ? { ...cell.numberFormat } : undefined,
+        wrapText: cell.wrapText,
+      });
+      tsvCols.push(cell.formula || cell.content);
+    }
+    cells.push(rowArr);
+    tsvRows.push(tsvCols.join('\t'));
+  }
+  return {
+    sourceRow: minR,
+    sourceCol: minC,
+    rows: maxR - minR + 1,
+    cols: maxC - minC + 1,
+    cells,
+    tsv: tsvRows.join('\n'),
+  };
+}
+
+export function pasteTableRangeClipboard(
+  tableInput: TableObject,
+  targetR: number,
+  targetC: number,
+  clip: TableRangeClipboardData
+): { table: TableObject; pastedCoords: TableCellCoord[] } {
+  let table = normalizarTabla(tableInput);
+  const safeR = Math.max(0, Math.min(TABLE_MAX_ROWS - 1, targetR));
+  const safeC = Math.max(0, Math.min(TABLE_MAX_COLS - 1, targetC));
+  const neededRows = Math.min(TABLE_MAX_ROWS, safeR + clip.rows);
+  const neededCols = Math.min(TABLE_MAX_COLS, safeC + clip.cols);
+  while (table.rows < neededRows) table = addTableRow(table);
+  while (table.cols < neededCols) table = addTableCol(table);
+
+  const dRow = safeR - clip.sourceRow;
+  const dCol = safeC - clip.sourceCol;
+  const nextCells = table.cells.map((row) => row.map((cell) => ({ ...cell })));
+  const pastedCoords: TableCellCoord[] = [];
+
+  for (let mr = 0; mr < clip.rows; mr++) {
+    const tr = safeR + mr;
+    if (tr >= table.rows) break;
+    for (let mc = 0; mc < clip.cols; mc++) {
+      const tc = safeC + mc;
+      if (tc >= table.cols) break;
+      const src = clip.cells[mr]?.[mc];
+      if (!src) continue;
+      const targetCell = nextCells[tr][tc];
+      const nextFormula = src.formula
+        ? shiftFormulaReferences(src.formula, dRow, dCol)
+        : undefined;
+      nextCells[tr][tc] = {
+        ...targetCell,
+        content: src.content,
+        paragraphs: JSON.parse(JSON.stringify(src.paragraphs)),
+        align: src.align || targetCell.align,
+        ...(src.verticalAlign ? { verticalAlign: src.verticalAlign } : {}),
+        ...(src.listStyle ? { listStyle: src.listStyle } : {}),
+        ...(src.backgroundColor ? { backgroundColor: src.backgroundColor } : {}),
+        ...(src.numberFormat ? { numberFormat: { ...src.numberFormat } } : {}),
+        ...(src.wrapText !== undefined ? { wrapText: src.wrapText } : {}),
+        ...(nextFormula ? { formula: nextFormula } : {}),
+      };
+      if (!nextFormula) {
+        delete nextCells[tr][tc].formula;
+        delete nextCells[tr][tc].evalError;
+        delete nextCells[tr][tc].evalErrorTooltip;
+      }
+      pastedCoords.push({ r: tr, c: tc });
+    }
+  }
+
+  return {
+    table: recalculateAndNormalizeTable({ ...table, cells: nextCells }),
+    pastedCoords,
+  };
+}
+
+// Duplica un rango seleccionado justo debajo (o a la derecha si está al borde) desplazando fórmulas
+export function duplicateTableRange(
+  tableInput: TableObject,
+  coords: TableCellCoord[]
+): { table: TableObject; newCoords: TableCellCoord[] } {
+  const clip = copyTableCellsRange(tableInput, coords);
+  if (!clip) return { table: normalizarTabla(tableInput), newCoords: coords };
+  const targetR = Math.min(TABLE_MAX_ROWS - clip.rows, clip.sourceRow + clip.rows);
+  const res = pasteTableRangeClipboard(tableInput, targetR, clip.sourceCol, clip);
+  return { table: res.table, newCoords: res.pastedCoords };
+}
+
+// Controlador de relleno inteligente (series numéricas, días/meses, prefijos y fórmulas)
+export function applyTableAutofill(
+  tableInput: TableObject,
+  sourceRange: TableCellRangeRef,
+  targetRange: TableCellRangeRef
+): { table: TableObject; filledCoords: TableCellCoord[] } {
+  const table = normalizarTabla(tableInput);
+  const nextCells = table.cells.map((row) => row.map((cell) => ({ ...cell })));
+  const filledCoords: TableCellCoord[] = [];
+
+  const fillDown = targetRange.r2 > sourceRange.r2;
+  const fillUp = targetRange.r1 < sourceRange.r1;
+  const fillRight = !fillDown && !fillUp && targetRange.c2 > sourceRange.c2;
+  const fillLeft = !fillDown && !fillUp && !fillRight && targetRange.c1 < sourceRange.c1;
+
+  const copyCellStyleTo = (src: TableCellData, dst: TableCellData, r: number, raw: string, isF: boolean): TableCellData => {
+    const out: TableCellData = syncCellDisplayParagraphs(
+      {
+        ...dst,
+        align: src.align,
+        verticalAlign: src.verticalAlign,
+        listStyle: src.listStyle,
+        backgroundColor: src.backgroundColor,
+        numberFormat: src.numberFormat ? { ...src.numberFormat } : undefined,
+        wrapText: src.wrapText,
+      },
+      raw,
+      table.hasHeaderRow && r === 0,
+      table
+    );
+    if (isF) {
+      out.formula = raw;
+    } else {
+      delete out.formula;
+      delete out.evalError;
+      delete out.evalErrorTooltip;
+    }
+    return out;
+  };
+
+  if (fillDown || fillUp) {
+    for (let c = sourceRange.c1; c <= sourceRange.c2; c++) {
+      const entries: { raw: string; isFormula: boolean; row: number; col: number; src: TableCellData }[] = [];
+      for (let r = sourceRange.r1; r <= sourceRange.r2; r++) {
+        const cell = table.cells[r][c];
+        entries.push({
+          raw: cell.formula || cell.content,
+          isFormula: Boolean(cell.formula),
+          row: r,
+          col: c,
+          src: cell,
+        });
+      }
+      if (fillDown) {
+        let step = 1;
+        for (let r = sourceRange.r2 + 1; r <= targetRange.r2; r++, step++) {
+          const gen = generateAutofillStep(entries, step, r, c);
+          const srcRef = entries[(step - 1) % entries.length].src;
+          nextCells[r][c] = copyCellStyleTo(srcRef, nextCells[r][c], r, gen.value, gen.isFormula);
+          filledCoords.push({ r, c });
+        }
+      } else {
+        const revEntries = [...entries].reverse();
+        let step = 1;
+        for (let r = sourceRange.r1 - 1; r >= targetRange.r1; r--, step++) {
+          const gen = generateAutofillStep(revEntries, step, r, c);
+          const srcRef = revEntries[(step - 1) % revEntries.length].src;
+          nextCells[r][c] = copyCellStyleTo(srcRef, nextCells[r][c], r, gen.value, gen.isFormula);
+          filledCoords.push({ r, c });
+        }
+      }
+    }
+  } else if (fillRight || fillLeft) {
+    for (let r = sourceRange.r1; r <= sourceRange.r2; r++) {
+      const entries: { raw: string; isFormula: boolean; row: number; col: number; src: TableCellData }[] = [];
+      for (let c = sourceRange.c1; c <= sourceRange.c2; c++) {
+        const cell = table.cells[r][c];
+        entries.push({
+          raw: cell.formula || cell.content,
+          isFormula: Boolean(cell.formula),
+          row: r,
+          col: c,
+          src: cell,
+        });
+      }
+      if (fillRight) {
+        let step = 1;
+        for (let c = sourceRange.c2 + 1; c <= targetRange.c2; c++, step++) {
+          const gen = generateAutofillStep(entries, step, r, c);
+          const srcRef = entries[(step - 1) % entries.length].src;
+          nextCells[r][c] = copyCellStyleTo(srcRef, nextCells[r][c], r, gen.value, gen.isFormula);
+          filledCoords.push({ r, c });
+        }
+      } else {
+        const revEntries = [...entries].reverse();
+        let step = 1;
+        for (let c = sourceRange.c1 - 1; c >= targetRange.c1; c--, step++) {
+          const gen = generateAutofillStep(revEntries, step, r, c);
+          const srcRef = revEntries[(step - 1) % revEntries.length].src;
+          nextCells[r][c] = copyCellStyleTo(srcRef, nextCells[r][c], r, gen.value, gen.isFormula);
+          filledCoords.push({ r, c });
+        }
+      }
+    }
+  }
+
+  for (let r = targetRange.r1; r <= targetRange.r2; r++) {
+    for (let c = targetRange.c1; c <= targetRange.c2; c++) {
+      if (
+        r >= sourceRange.r1 &&
+        r <= sourceRange.r2 &&
+        c >= sourceRange.c1 &&
+        c <= sourceRange.c2
+      ) {
+        filledCoords.push({ r, c });
+      }
+    }
+  }
+
+  return {
+    table: recalculateAndNormalizeTable({ ...table, cells: nextCells }),
+    filledCoords,
+  };
+}
+
+// Buscar y reemplazar dentro de la tabla activa
+export function findInTable(
+  tableInput: TableObject,
+  query: string,
+  matchCase = false
+): TableCellCoord[] {
+  const table = normalizarTabla(tableInput);
+  if (!query) return [];
+  const needle = matchCase ? query : query.toLowerCase();
+  const matches: TableCellCoord[] = [];
+  for (let r = 0; r < table.rows; r++) {
+    for (let c = 0; c < table.cols; c++) {
+      const cell = table.cells[r][c];
+      if (cell.mergedInto) continue;
+      const hay = cell.formula || cell.content || '';
+      const normHay = matchCase ? hay : hay.toLowerCase();
+      if (normHay.includes(needle)) {
+        matches.push({ r, c });
+      }
+    }
+  }
+  return matches;
+}
+
+export function replaceInTable(
+  tableInput: TableObject,
+  query: string,
+  replacement: string,
+  opts?: { matchCase?: boolean; targetCoord?: TableCellCoord }
+): { table: TableObject; count: number } {
+  const table = normalizarTabla(tableInput);
+  if (!query) return { table, count: 0 };
+  const matchCase = Boolean(opts?.matchCase);
+  const escapeReg = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(escapeReg(query), matchCase ? 'g' : 'gi');
+  let count = 0;
+
+  const nextCells = table.cells.map((row, r) =>
+    row.map((cell, c) => {
+      if (opts?.targetCoord && (opts.targetCoord.r !== r || opts.targetCoord.c !== c)) {
+        return cell;
+      }
+      if (cell.mergedInto) return cell;
+      const hay = cell.formula || cell.content || '';
+      if (!re.test(hay)) return cell;
+      re.lastIndex = 0;
+      const replaced = hay.replace(re, () => {
+        count++;
+        return replacement;
+      });
+      if (isFormulaString(replaced)) {
+        return { ...cell, formula: replaced.trim() };
+      }
+      const clean = syncCellDisplayParagraphs(cell, replaced, table.hasHeaderRow && r === 0, table);
+      delete clean.formula;
+      delete clean.evalError;
+      delete clean.evalErrorTooltip;
+      return clean;
+    })
+  );
+
+  return {
+    table: count > 0 ? recalculateAndNormalizeTable({ ...table, cells: nextCells }) : table,
+    count,
+  };
+}
+
+// Ordenación por columna (numérica inteligente o alfabética) respetando fila de encabezado y actualizando fórmulas
+export function sortTableByColumn(
+  tableInput: TableObject,
+  colIdx: number,
+  direction: 'asc' | 'desc'
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  if (colIdx < 0 || colIdx >= table.cols || table.rows <= 1) return table;
+  const startRow = table.hasHeaderRow && table.rows > 1 ? 1 : 0;
+  const dataIndices = Array.from(
+    { length: table.rows - startRow },
+    (_, i) => startRow + i
+  );
+  dataIndices.sort((ra, rb) => {
+    const va = table.cells[ra][colIdx]?.content?.trim() ?? '';
+    const vb = table.cells[rb][colIdx]?.content?.trim() ?? '';
+    if (!va && !vb) return 0;
+    if (!va) return 1;
+    if (!vb) return -1;
+    const na = parseNumericFromText(va);
+    const nb = parseNumericFromText(vb);
+    let cmp = 0;
+    if (na !== null && nb !== null) {
+      cmp = na - nb;
+    } else {
+      cmp = va.localeCompare(vb, 'es', { numeric: true, sensitivity: 'base' });
+    }
+    return direction === 'asc' ? cmp : -cmp;
+  });
+
+  const order = [
+    ...Array.from({ length: startRow }, (_, i) => i),
+    ...dataIndices,
+  ];
+  const oldToNew = new Map<number, number>();
+  order.forEach((oldR, newR) => oldToNew.set(oldR, newR));
+
+  const nextCells = order.map((oldR) =>
+    table.cells[oldR].map((cell) => {
+      const copy: TableCellData = { ...cell };
+      if (copy.formula) {
+        copy.formula = remapFormulaIndices(
+          copy.formula,
+          (r) => oldToNew.get(r) ?? null,
+          (c) => c
+        );
+      }
+      return copy;
+    })
+  );
+  const nextRowHeights = order.map((oldR) => table.rowHeights[oldR]);
+  return recalculateAndNormalizeTable(
+    recomputeTableOuterSize({
+      ...table,
+      cells: nextCells,
+      rowHeights: nextRowHeights,
+    })
+  );
+}
+
+// Evaluación de filtros activos por fila (no destructivo)
+export function doesRowMatchTableFilters(table: TableObject, rIdx: number): boolean {
+  if (table.hasHeaderRow && rIdx === 0) return true;
+  if (!table.filters || table.filters.length === 0) return true;
+  for (const rule of table.filters) {
+    const cellText = (table.cells[rIdx]?.[rule.col]?.content ?? '').trim();
+    const ruleVal = rule.value.trim();
+    const cellNum = parseNumericFromText(cellText);
+    const ruleNum = parseNumericFromText(ruleVal);
+
+    switch (rule.operator) {
+      case 'non_empty':
+        if (!cellText) return false;
+        break;
+      case 'empty':
+        if (cellText !== '') return false;
+        break;
+      case 'contains':
+        if (!cellText.toLowerCase().includes(ruleVal.toLowerCase())) return false;
+        break;
+      case 'equals':
+        if (cellNum !== null && ruleNum !== null) {
+          if (Math.abs(cellNum - ruleNum) > 1e-9) return false;
+        } else if (cellText.toLowerCase() !== ruleVal.toLowerCase()) {
+          return false;
+        }
+        break;
+      case 'not_equals':
+        if (cellNum !== null && ruleNum !== null) {
+          if (Math.abs(cellNum - ruleNum) <= 1e-9) return false;
+        } else if (cellText.toLowerCase() === ruleVal.toLowerCase()) {
+          return false;
+        }
+        break;
+      case 'gt':
+        if (cellNum === null || ruleNum === null || !(cellNum > ruleNum)) return false;
+        break;
+      case 'gte':
+        if (cellNum === null || ruleNum === null || !(cellNum >= ruleNum)) return false;
+        break;
+      case 'lt':
+        if (cellNum === null || ruleNum === null || !(cellNum < ruleNum)) return false;
+        break;
+      case 'lte':
+        if (cellNum === null || ruleNum === null || !(cellNum <= ruleNum)) return false;
+        break;
+    }
+  }
+  return true;
+}
+
+// Evaluación de reglas de formato condicional sobre una celda concreta
+export function evaluateCellConditionalStyle(
+  table: TableObject,
+  r: number,
+  c: number
+): { backgroundColor?: string; textColor?: string; bold?: boolean } | null {
+  if (!table.conditionalRules || table.conditionalRules.length === 0) return null;
+  const cell = table.cells[r]?.[c];
+  if (!cell || cell.evalError) return null;
+  const text = (cell.content ?? '').trim();
+  const num = parseNumericFromText(text);
+  let matched: { backgroundColor?: string; textColor?: string; bold?: boolean } | null = null;
+
+  for (const rule of table.conditionalRules) {
+    if (
+      r < rule.range.r1 ||
+      r > rule.range.r2 ||
+      c < rule.range.c1 ||
+      c > rule.range.c2
+    ) {
+      continue;
+    }
+    const v1 = rule.value1.trim();
+    const v2 = (rule.value2 ?? '').trim();
+    const n1 = parseNumericFromText(v1);
+    const n2 = parseNumericFromText(v2);
+    let ok = false;
+
+    switch (rule.operator) {
+      case 'gt':
+        ok = num !== null && n1 !== null && num > n1;
+        break;
+      case 'gte':
+        ok = num !== null && n1 !== null && num >= n1;
+        break;
+      case 'lt':
+        ok = num !== null && n1 !== null && num < n1;
+        break;
+      case 'lte':
+        ok = num !== null && n1 !== null && num <= n1;
+        break;
+      case 'between':
+        if (num !== null && n1 !== null && n2 !== null) {
+          const lo = Math.min(n1, n2);
+          const hi = Math.max(n1, n2);
+          ok = num >= lo && num <= hi;
+        }
+        break;
+      case 'eq':
+        ok =
+          num !== null && n1 !== null
+            ? Math.abs(num - n1) <= 1e-9
+            : text.toLowerCase() === v1.toLowerCase();
+        break;
+      case 'neq':
+        ok =
+          num !== null && n1 !== null
+            ? Math.abs(num - n1) > 1e-9
+            : text.toLowerCase() !== v1.toLowerCase();
+        break;
+      case 'contains':
+        ok = v1 !== '' && text.toLowerCase().includes(v1.toLowerCase());
+        break;
+    }
+    if (ok) {
+      matched = {
+        ...(rule.backgroundColor ? { backgroundColor: rule.backgroundColor } : {}),
+        ...(rule.textColor ? { textColor: rule.textColor } : {}),
+        ...(rule.bold ? { bold: true } : {}),
+      };
+    }
+  }
+  return matched;
+}
+
+// Preajustes visuales profesionales de tabla
+export function applyTablePreset(
+  tableInput: TableObject,
+  preset: TablePresetId
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  const allCoords: TableCellCoord[] = [];
+  for (let r = 0; r < table.rows; r++) {
+    for (let c = 0; c < table.cols; c++) {
+      allCoords.push({ r, c });
+    }
+  }
+
+  if (preset === 'default') {
+    const clean = {
+      ...table,
+      preset,
+      hasHeaderRow: true,
+      showGridlines: true,
+      headerFillColor: undefined,
+      borderColor: undefined,
+      cells: table.cells.map((row) =>
+        row.map((cell) => {
+          const c = { ...cell };
+          delete c.backgroundColor;
+          return c;
+        })
+      ),
+    };
+    delete clean.hBorders;
+    delete clean.vBorders;
+    return recalculateAndNormalizeTable(clean);
+  }
+
+  if (preset === 'header-accent') {
+    const nextH: Record<string, TableBorderEdge> = {};
+    const nextV: Record<string, TableBorderEdge> = {};
+    for (let c = 0; c < table.cols; c++) {
+      nextH[`0:${c}`] = { style: 'solid', width: 2, color: '#1d4ed8' };
+      nextH[`1:${c}`] = { style: 'solid', width: 2, color: '#1d4ed8' };
+      nextH[`${table.rows}:${c}`] = { style: 'solid', width: 2, color: '#1d4ed8' };
+    }
+    for (let r = 0; r < table.rows; r++) {
+      nextV[`${r}:0`] = { style: 'solid', width: 2, color: '#1d4ed8' };
+      nextV[`${r}:${table.cols}`] = { style: 'solid', width: 2, color: '#1d4ed8' };
+    }
+    return recalculateAndNormalizeTable({
+      ...table,
+      preset,
+      hasHeaderRow: true,
+      showGridlines: true,
+      headerFillColor: 'rgba(37, 99, 235, 0.18)',
+      hBorders: nextH,
+      vBorders: nextV,
+    });
+  }
+
+  if (preset === 'banded') {
+    const nextH: Record<string, TableBorderEdge> = {};
+    const nextV: Record<string, TableBorderEdge> = {};
+    for (let r = 0; r <= table.rows; r++) {
+      for (let c = 0; c < table.cols; c++) {
+        nextH[`${r}:${c}`] = {
+          style: 'solid',
+          width: r === 0 || r === 1 || r === table.rows ? 2 : 1,
+          color: '#64748b',
+        };
+      }
+    }
+    for (let r = 0; r < table.rows; r++) {
+      for (let c = 0; c <= table.cols; c++) {
+        nextV[`${r}:${c}`] =
+          c === 0 || c === table.cols
+            ? { style: 'solid', width: 1, color: '#64748b' }
+            : { style: 'none' };
+      }
+    }
+    const nextCells = table.cells.map((row, r) =>
+      row.map((cell) => {
+        const copy = { ...cell };
+        if (r === 0) {
+          delete copy.backgroundColor;
+        } else if (r % 2 === 0) {
+          copy.backgroundColor = 'rgba(148, 163, 184, 0.14)';
+        } else {
+          delete copy.backgroundColor;
+        }
+        return copy;
+      })
+    );
+    return recalculateAndNormalizeTable({
+      ...table,
+      preset,
+      hasHeaderRow: true,
+      showGridlines: true,
+      headerFillColor: 'rgba(15, 23, 42, 0.14)',
+      hBorders: nextH,
+      vBorders: nextV,
+      cells: nextCells,
+    });
+  }
+
+  // 'minimal-tech'
+  const nextH: Record<string, TableBorderEdge> = {};
+  const nextV: Record<string, TableBorderEdge> = {};
+  for (let r = 0; r <= table.rows; r++) {
+    for (let c = 0; c < table.cols; c++) {
+      nextH[`${r}:${c}`] =
+        r === 0 || r === 1 || r === table.rows
+          ? { style: 'solid', width: 1, color: '#475569' }
+          : { style: 'dashed', width: 1, color: '#94a3b8' };
+    }
+  }
+  for (let r = 0; r < table.rows; r++) {
+    for (let c = 0; c <= table.cols; c++) {
+      nextV[`${r}:${c}`] = { style: 'none' };
+    }
+  }
+  return recalculateAndNormalizeTable({
+    ...table,
+    preset,
+    hasHeaderRow: true,
+    showGridlines: false,
+    headerFillColor: 'transparent',
+    hBorders: nextH,
+    vBorders: nextV,
+  });
+}
+
+// Helpers de metadatos, inmovilización de paneles, configuración de impresión PDF y duplicación de tabla completa
+export function renameTable(tableInput: TableObject, name: string): TableObject {
+  const clean = name.trim();
+  const next = { ...normalizarTabla(tableInput) };
+  if (clean) next.name = clean.slice(0, 64);
+  else delete next.name;
+  return next;
+}
+
+export function setTableShowGridlines(tableInput: TableObject, show: boolean): TableObject {
+  return {
+    ...normalizarTabla(tableInput),
+    showGridlines: show,
+  };
+}
+
+export function setTableFrozenPanes(
+  tableInput: TableObject,
+  frozenRows: number,
+  frozenCols: number
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  const safeR = Math.max(0, Math.min(table.rows - 1, Math.round(frozenRows)));
+  const safeC = Math.max(0, Math.min(table.cols - 1, Math.round(frozenCols)));
+  const next: TableObject = { ...table };
+  if (safeR > 0) next.frozenRows = safeR;
+  else delete next.frozenRows;
+  if (safeC > 0) next.frozenCols = safeC;
+  else delete next.frozenCols;
+  return next;
+}
+
+export function updateTablePrintConfig(
+  tableInput: TableObject,
+  patch: Partial<TablePrintConfig>
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  const prev: TablePrintConfig = table.printConfig || {
+    orientation: 'portrait',
+    marginMm: 12,
+    printArea: 'all',
+    scalingMode: 'fit-width',
+  };
+  return {
+    ...table,
+    printConfig: {
+      ...prev,
+      ...patch,
+      marginMm: Math.max(0, Math.min(40, Math.round(patch.marginMm ?? prev.marginMm))),
+    },
+  };
+}
+
+export function duplicateWholeTable(
+  tableInput: TableObject,
+  zIndex: number,
+  offsetX = 36,
+  offsetY = 36
+): TableObject {
+  const src = JSON.parse(JSON.stringify(normalizarTabla(tableInput))) as TableObject;
+  return normalizarTabla({
+    ...src,
+    id: uid('tbl'),
+    x: Math.round(src.x + offsetX),
+    y: Math.round(src.y + offsetY),
+    zIndex,
+    name: src.name ? `${src.name} (copia)` : undefined,
+    cells: src.cells.map((row) =>
+      row.map((cell) => ({
+        ...cell,
+        id: uid('cel'),
+      }))
+    ),
+  });
+}
+
+
