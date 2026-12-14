@@ -45,6 +45,7 @@ const HATCH_PATTERN_OPTIONS: { id: HatchPatternKind; label: string }[] = [
   { id: 'horizontal', label: 'Horiz.' },
   { id: 'vertical', label: 'Vert.' },
   { id: 'dots', label: 'Puntos' },
+  { id: 'structural', label: 'Estruct.' },
 ];
 
 const HATCH_ANGLE_PRESETS = [0, 30, 45, 60, 90, -45];
@@ -416,7 +417,16 @@ export const FillStylePanel: React.FC<FillStylePanelProps> = ({
                         key={hp.id}
                         type="button"
                         disabled={disabled}
-                        onClick={() => patchConfig({ hatchPattern: hp.id })}
+                        onClick={() =>
+                          patchConfig({
+                            hatchPattern: hp.id,
+                            ...(hp.id === 'structural'
+                              ? { hatchAngle: 0 }
+                              : hp.id === 'lines' && safe.hatchPattern === 'structural'
+                              ? { hatchAngle: 45 }
+                              : {}),
+                          })
+                        }
                         style={
                           active
                             ? {
@@ -439,7 +449,9 @@ export const FillStylePanel: React.FC<FillStylePanelProps> = ({
                 </div>
               </div>
 
-              {(safe.hatchPattern === 'lines' || safe.hatchPattern === 'crosshatch') && (
+              {(safe.hatchPattern === 'lines' ||
+                safe.hatchPattern === 'crosshatch' ||
+                safe.hatchPattern === 'structural') && (
                 <div className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <span style={{ color: 'var(--ui-text-muted)' }}>Ángulo (°)</span>
@@ -503,7 +515,7 @@ export const FillStylePanel: React.FC<FillStylePanelProps> = ({
                 <input
                   type="range"
                   min={4}
-                  max={48}
+                  max={80}
                   step={1}
                   disabled={disabled}
                   value={safe.hatchSpacing}

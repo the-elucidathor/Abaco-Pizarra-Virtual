@@ -6,6 +6,7 @@ import { RightInspector } from './components/RightInspector';
 import { BottomBar } from './components/BottomBar';
 import { CanvasStage } from './components/CanvasStage';
 import { EquationRibbonBar } from './components/EquationRibbonBar';
+import { FillRibbonBar } from './components/FillRibbonBar';
 import { TableStatusBar, TableToolbar } from './components/TableToolbar';
 import { TextRibbonBar } from './components/TextRibbonBar';
 import type { ExportCropRect } from './components/modals/ExportModal';
@@ -54,6 +55,11 @@ const NewBoardModal = lazy(() =>
 const SaveBlockModal = lazy(() =>
   import('./components/blocks/SaveBlockModal').then((m) => ({
     default: m.SaveBlockModal,
+  }))
+);
+const LayerManagerModal = lazy(() =>
+  import('./components/modals/LayerManagerModal').then((m) => ({
+    default: m.LayerManagerModal,
   }))
 );
 import {
@@ -105,11 +111,16 @@ import type {
   CustomBlockRecord,
   DocumentObject,
   EquationObject,
+  FillConfig,
   GraphObject,
   GroupRecord,
   Layer,
+  LayerGroup,
   LineKind,
+  LineObject,
+  MatrixGroupKind,
   Point2D,
+  ShapeObject,
   TableObject,
   TextObject,
   ToolId,
@@ -158,6 +169,7 @@ import {
   applyFormattingToTableCells,
   applyTableBorderPreset,
   applyTablePreset,
+  autoFitAllTableColsAndRows,
   autoFitTableColWidth,
   autoFitTableRowHeight,
   captureCellFormatSnapshot,
@@ -180,12 +192,15 @@ import {
   removeTableCols,
   removeTableRows,
   renameTable,
+  setTableAutoFitContent,
   setTableCellRawValue,
   setTableCellsNumberFormat,
   setTableCellsWrapText,
   setTableColWidth,
+  setTableColsWidth,
   setTableFrozenPanes,
   setTableRowHeight,
+  setTableRowsHeight,
   setTableShowGridlines,
   showTableCols,
   showTableRows,
@@ -247,10 +262,11 @@ import {
   rotateCanvasObjectAroundPivot,
 } from './utils/cad/cadTransform';
 import {
+  type ParametricArrayParamsInput,
+  createParametricMatrix,
   extractWorldPathPoints,
-  generatePathArray,
-  generatePolarArray,
-  generateRectangularArray,
+  findTopLevelMatrixGroupForSelection,
+  updateParametricMatrixGroup,
 } from './utils/cad/cadArrays';
 import {
   type CadCommandEffect,
@@ -263,7 +279,12 @@ import type { CadCatalogItem } from './utils/cad/cadCommandCatalog';
 import type { CanvasContextActions } from './components/CanvasContextMenu';
 import { computeSweptEraserResult } from './utils/partialEraser';
 import { computeCadTrimSweepStep } from './utils/cad/cadCutExtend';
-import { DEFAULT_FILL_CONFIG, normalizeFillConfig } from './utils/fillUtils';
+import {
+  DEFAULT_FILL_CONFIG,
+  normalizeFillConfig,
+  resolveEffectiveShapeFillConfig,
+  resolveShapeLayerColor,
+} from './utils/fillUtils';
 import {
   buildFillShapeFromFace,
   detectClosedRegionsFromSelection,
@@ -287,6 +308,24 @@ import {
   markSystemClipboardPreferred,
   setInternalClipboard,
 } from './utils/internalClipboard';
+import {
+  SYSTEM_DEFAULT_LAYER_OPACITY,
+  SYSTEM_DEFAULT_LAYER_STROKE_STYLE,
+  SYSTEM_DEFAULT_LAYER_STROKE_WIDTH,
+  buildEffectiveLayerMap,
+  clearObjectByLayerFlag,
+  duplicateLayerInBoard,
+  getEffectiveToolByLayer,
+  getNextUniqueGroupName,
+  getNextUniqueLayerName,
+  isDuplicateLayerGroupName,
+  isDuplicateLayerName,
+  isObjectEffectivelyLocked,
+  isObjectLayerVisible,
+  normalizeLayerName,
+  resolveLayerDisplayColor,
+  resolveLayerOpacity,
+} from './utils/layerUtils';
 
 // OPT: 1.1 — Carga diferida del lanzador rápido de comandos
 const QuickCommandHud = lazy(() =>
@@ -446,6 +485,14 @@ export default function App() {
   const textRibbonColorSnapRef = useRef<TextObject['paragraphs'] | null>(null);
   const topRibbonOverlayRef = useRef<HTMLDivElement | null>(null);
   const lastRibbonPanKeyRef = useRef<string | null>(null);
+  // V1.11.17 — Bloque 4: Barra contextual de Relleno / Sombreado (F)
+  const [fillOpenContourNotice, setFillOpenContourNotice] = useState(false);
+  const fillRibbonPreviewSnapRef = useRef<CanvasObject[] | null>(null);
+  const fillEditSessionSnapRef = useRef<{
+    idsKey: string;
+    objects: CanvasObject[];
+    undoLen: number;
+  } | null>(null);
   // V1.11.9-5: Temporizador para agrupar ráfagas de movimiento con flechas (<600 ms) en 1 paso de historial
   const arrowBurstTimerRef = useRef<number | null>(null);
   const arrowBurstActiveRef = useRef(false);
@@ -454,9 +501,15 @@ export default function App() {
   const [arrayModal, setArrayModal] = useState<{
     open: boolean;
     kind: ArrayModalKind;
-  }>({ open: false, kind: 'rect' });
+    editingGroupId?: string | null;
+  }>({ open: false, kind: 'rect', editingGroupId: null });
   const [arrayPickMode, setArrayPickMode] = useState<
-    'polar-center' | 'path-object' | 'path-base-point' | null
+    | 'polar-center'
+    | 'path-object'
+    | 'path-base-point'
+    | 'path-draw-line'
+    | 'select-objects'
+    | null
   >(null);
   const [pickedPolarCenterWorld, setPickedPolarCenterWorld] = useState<Point2D | null>(null);
   const [pickedPathId, setPickedPathId] = useState<string | null>(null);
@@ -464,6 +517,8 @@ export default function App() {
   const [livePathArrayDraft, setLivePathArrayDraft] = useState<PathArraySessionOptions | null>(
     null
   );
+  const matrixModalEditSnapSavedRef = useRef(false);
+  const matrixInspectorPickGroupIdRef = useRef<string | null>(null);
 
   // Multi-sheet state (v1.11.2)
   const [activeSheetIndex, setActiveSheetIndex] = useState(0);
@@ -476,6 +531,8 @@ export default function App() {
   // History per board (objects + nested groups + sheets atomically)
   const [undoStack, setUndoStack] = useState<BoardHistorySnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<BoardHistorySnapshot[]>([]);
+  const undoStackRef = useRef<BoardHistorySnapshot[]>(undoStack);
+  undoStackRef.current = undoStack;
 
   // Modals
   const [equationModal, setEquationModal] = useState<{
@@ -493,6 +550,7 @@ export default function App() {
   const [showProjectManager, setShowProjectManager] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showLayerManagerModal, setShowLayerManagerModal] = useState(false);
   const [newBoardModal, setNewBoardModal] = useState<{
     open: boolean;
     mode: 'board' | 'project';
@@ -814,6 +872,55 @@ export default function App() {
     return activeBoard.objects.filter((o) => selectedSet.has(o.id));
   }, [activeBoard.objects, selectedIds]);
 
+  const selectedFillObjects = useMemo(() => {
+    if (activeTool === 'fill' || selectedObjects.length === 0) return [];
+    if (!selectedObjects.every((o): o is ShapeObject => o.type === 'shape' && Boolean(o.isFillObject))) {
+      return [];
+    }
+    return selectedObjects;
+  }, [activeTool, selectedObjects]);
+
+  const selectedFillIdsKey = useMemo(
+    () =>
+      selectedFillObjects.length > 0
+        ? selectedFillObjects
+            .map((o) => o.id)
+            .slice()
+            .sort()
+            .join('|')
+        : '',
+    [selectedFillObjects]
+  );
+
+  useEffect(() => {
+    if (!selectedFillIdsKey) {
+      fillEditSessionSnapRef.current = null;
+      fillRibbonPreviewSnapRef.current = null;
+      return;
+    }
+    if (
+      !fillEditSessionSnapRef.current ||
+      fillEditSessionSnapRef.current.idsKey !== selectedFillIdsKey
+    ) {
+      fillEditSessionSnapRef.current = {
+        idsKey: selectedFillIdsKey,
+        objects: activeBoard.objects,
+        undoLen: undoStackRef.current.length,
+      };
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedFillIdsKey, activeBoard.id]);
+
+  const selectedMatrixGroup = useMemo(
+    () =>
+      findTopLevelMatrixGroupForSelection(
+        selectedIds,
+        activeBoard.objects,
+        ensureGroupsArray(activeBoard.groups)
+      ),
+    [selectedIds, activeBoard.objects, activeBoard.groups]
+  );
+
   const canvasEditingTableCell = useMemo(
     () =>
       editingTableCell
@@ -931,12 +1038,32 @@ export default function App() {
     };
   }, [activeInlineEquation, editingEquation, activeBoard.activeLayerId]);
 
+  const activeBoardDefaultInk = useMemo(
+    () =>
+      getEffectiveBoardColors(
+        settings.theme,
+        settings.canvasBgMode,
+        settings.canvasBgCustomColor,
+        settings.customThemeColors
+      ).defaultInk,
+    [
+      settings.theme,
+      settings.canvasBgMode,
+      settings.canvasBgCustomColor,
+      settings.customThemeColors,
+    ]
+  );
+
+  const activeBoardLayer = useMemo(
+    () =>
+      activeBoard.layers.find((l) => l.id === activeBoard.activeLayerId) ||
+      activeBoard.layers[0],
+    [activeBoard.layers, activeBoard.activeLayerId]
+  );
+
   const activeLayerName = useMemo(() => {
-    return (
-      activeBoard.layers.find((l) => l.id === activeBoard.activeLayerId)?.name ||
-      'Capa Principal'
-    );
-  }, [activeBoard.layers, activeBoard.activeLayerId]);
+    return activeBoardLayer?.name || 'Predeterminada';
+  }, [activeBoardLayer]);
 
   // OPT: 1.2 — Autoguardado con debounce solo cuando dirtyRef=true y fuera de interacciones continuas
   const clearScheduledAutosave = useCallback(() => {
@@ -1451,16 +1578,16 @@ export default function App() {
     (ids: string[]) => {
       if (ids.length === 0) return;
       const idSet = new Set(ids);
-      const lockedMap = new Map(activeBoard.layers.map((l) => [l.id, l.locked]));
+      const { layerMap } = buildEffectiveLayerMap(activeBoard);
       const removable = activeBoard.objects.filter(
-        (o) => idSet.has(o.id) && !o.locked && !lockedMap.get(o.layerId)
+        (o) => idSet.has(o.id) && !isObjectEffectivelyLocked(o, layerMap)
       );
       if (removable.length === 0) return;
       const removeSet = new Set(removable.map((r) => r.id));
       // V1.11.9-7: Elimina automáticamente cotas desbloqueadas asociadas a los objetos borrados en la misma acción
       for (const o of activeBoard.objects) {
         if (o.type !== 'dimension' || removeSet.has(o.id)) continue;
-        if (o.locked || lockedMap.get(o.layerId)) continue;
+        if (isObjectEffectivelyLocked(o, layerMap)) continue;
         if (
           (o.anchor1 && removeSet.has(o.anchor1.objectId)) ||
           (o.anchor2 && removeSet.has(o.anchor2.objectId)) ||
@@ -1496,7 +1623,12 @@ export default function App() {
       setEditingDimensionId((prev) => (prev && removeSet.has(prev) ? null : prev));
       setEditingTableCell((prev) => (prev && removeSet.has(prev.objectId) ? null : prev));
     },
-    [activeBoard.layers, activeBoard.objects, activeBoard.groups, cadConfig, mutateActiveBoard, pushHistory]
+    [
+      activeBoard,
+      cadConfig,
+      mutateActiveBoard,
+      pushHistory,
+    ]
   );
 
   // Callback estable para actualizar el resumen de selección sin provocar bucles de renderizado
@@ -1725,13 +1857,12 @@ export default function App() {
       setProject((prev) => {
         const board = prev.boards.find((b) => b.id === prev.activeBoardId);
         if (!board) return prev;
-        const layerMap = new Map(board.layers.map((l) => [l.id, l]));
-        const unlockedVisible = board.objects.filter((obj) => {
-          const l = layerMap.get(obj.layerId);
-          const visible = l ? l.visible : true;
-          const locked = obj.locked || Boolean(l?.locked);
-          return visible && !locked;
-        });
+        const { layerMap } = buildEffectiveLayerMap(board);
+        const unlockedVisible = board.objects.filter(
+          (obj) =>
+            isObjectLayerVisible(obj, layerMap) &&
+            !isObjectEffectivelyLocked(obj, layerMap)
+        );
         const nextZ = board.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
         const res = computeCadTrimSweepStep(
           prevWorld,
@@ -1795,7 +1926,7 @@ export default function App() {
       setProject((prev) => {
         const board = prev.boards.find((b) => b.id === prev.activeBoardId);
         if (!board) return prev;
-        const layerMap = new Map(board.layers.map((l) => [l.id, l]));
+        const { layerMap } = buildEffectiveLayerMap(board);
         const nextZ = board.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
         const res = computeSweptEraserResult(
           prevWorld,
@@ -1803,12 +1934,9 @@ export default function App() {
           radiusWorld,
           board.objects,
           nextZ,
-          (obj) => {
-            const l = layerMap.get(obj.layerId);
-            const visible = l ? l.visible : true;
-            const locked = obj.locked || Boolean(l?.locked);
-            return visible && !locked;
-          }
+          (obj) =>
+            isObjectLayerVisible(obj, layerMap) &&
+            !isObjectEffectivelyLocked(obj, layerMap)
         );
         if (!res.changed) return prev;
         eraserModifiedRef.current = true;
@@ -2353,15 +2481,17 @@ export default function App() {
   }, [selectedObjects, activeBoard.groups, handlePaste]);
 
   const handleSelectAll = useCallback(() => {
-    const visibleLayerSet = new Set(
-      activeBoard.layers.filter((l) => l.visible && !l.locked).map((l) => l.id)
-    );
+    const { layerMap } = buildEffectiveLayerMap(activeBoard);
     setSelectedIds(
       activeBoard.objects
-        .filter((o) => !o.locked && visibleLayerSet.has(o.layerId))
+        .filter(
+          (o) =>
+            isObjectLayerVisible(o, layerMap) &&
+            !isObjectEffectivelyLocked(o, layerMap)
+        )
         .map((o) => o.id)
     );
-  }, [activeBoard.layers, activeBoard.objects]);
+  }, [activeBoard]);
 
   const handleGroup = useCallback(() => {
     if (selectedIds.length < 2) return;
@@ -2529,15 +2659,14 @@ export default function App() {
       setPendingMarkerKind(null);
       setAreaExportMode(false);
       if (cmd === 'line') {
-        // V1.11.16: Conserva la variante y puntas elegidas durante la sesión activa al reactivar LIN
-        setToolOptions((p) => {
-          const defCaps = getDefaultCapsForLineKind(p.lineKind);
-          return {
-            ...p,
-            lineStartCap: p.lineStartCap ?? defCaps.startCap,
-            lineEndCap: p.lineEndCap ?? defCaps.endCap,
-          };
-        });
+        // V1.11.17: El comando LIN siempre invoca Línea simple sin puntas ni variante previa de la barra lateral
+        setToolOptions((p) => ({
+          ...p,
+          lineKind: 'line',
+          shapeStrokeStyle: p.lineKind === 'dashed-line' ? 'solid' : p.shapeStrokeStyle,
+          lineStartCap: 'none',
+          lineEndCap: 'none',
+        }));
         setActiveTool('line');
       } else if (cmd === 'pline') {
         // V1.11.16: Mantiene intactas lineStartCap/lineEndCap elegidas para la herramienta de líneas durante la sesión
@@ -2612,27 +2741,139 @@ export default function App() {
       layerId: activeBoard.activeLayerId,
       zIndex: activeBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1,
       toolOptions,
+      activeLayer: activeBoardLayer,
+      defaultInk: activeBoardDefaultInk,
     }),
-    [activeBoard.activeLayerId, activeBoard.objects, toolOptions]
+    [
+      activeBoard.activeLayerId,
+      activeBoard.objects,
+      activeBoardDefaultInk,
+      activeBoardLayer,
+      toolOptions,
+    ]
   );
 
-  const openArrayModalForKind = useCallback(
-    (kind: ArrayModalKind) => {
-      if (selectedIds.length === 0) {
-        setCadSession((prev) => ({
-          ...prev,
-          statusMessage: 'Selecciona al menos un objeto antes de generar una matriz.',
-        }));
-        return;
+  const payloadToParametricParams = useCallback(
+    (payload: ArrayModalSubmitPayload): ParametricArrayParamsInput => {
+      if (payload.kind === 'rect') {
+        return {
+          kind: 'rect',
+          rect: {
+            rows: payload.rows,
+            cols: payload.cols,
+            dxWorld: payload.dxWorld,
+            dyWorld: payload.dyWorld,
+          },
+        };
       }
+      if (payload.kind === 'polar') {
+        return {
+          kind: 'polar',
+          polar: {
+            centerWorld: payload.centerWorld,
+            count: payload.polarCount,
+            totalAngleDeg: payload.totalAngleDeg,
+            rotateItems: payload.rotateItems,
+          },
+        };
+      }
+      return {
+        kind: 'path',
+        path: {
+          pathObjectId: payload.pathId,
+          mode: payload.pathMode,
+          count: payload.pathCount,
+          spacingWorld: payload.pathSpacingWorld,
+          alignToPath: payload.alignToPath,
+          basePointMode: payload.pathBasePointMode,
+          customBasePointWorld: payload.pathBasePointWorld,
+          includeOriginalAtStart: payload.includeOriginalAtStart,
+        },
+      };
+    },
+    []
+  );
+
+  const handleUpdateMatrixGroup = useCallback(
+    (groupId: string, params: ParametricArrayParamsInput, recordHistory = true) => {
+      const curBoard = activeBoardRef.current;
+      const res = updateParametricMatrixGroup(
+        groupId,
+        curBoard.objects,
+        ensureGroupsArray(curBoard.groups),
+        params,
+        cadConfig,
+        curBoard.activeLayerId
+      );
+      if (res.error) {
+        setErrorToast(res.error);
+        return false;
+      }
+      if (recordHistory) {
+        pushHistory(curBoard.objects, curBoard.groups);
+      }
+      mutateActiveBoard((b) => ({
+        ...b,
+        objects: recomputeAssociativeDimensions(res.objects, cadConfig),
+        groups: res.groups,
+      }));
+      if (res.selectIds.length > 0) {
+        setSelectedIds(res.selectIds);
+      }
+      return true;
+    },
+    [cadConfig, mutateActiveBoard, pushHistory]
+  );
+
+  const handleUngroupMatrixGroup = useCallback(
+    (groupId: string) => {
+      handleDissolveGroup(groupId);
+      setArrayPickMode(null);
+      setLivePathArrayDraft(null);
+      matrixInspectorPickGroupIdRef.current = null;
+      matrixModalEditSnapSavedRef.current = false;
+      setArrayModal((prev) =>
+        prev.editingGroupId === groupId ? { open: false, kind: 'rect', editingGroupId: null } : prev
+      );
+      setCadSession((prev) => ({
+        ...prev,
+        statusMessage: 'Matriz desagrupada en objetos independientes',
+      }));
+    },
+    [handleDissolveGroup]
+  );
+
+  const openMatrixModalForGroup = useCallback(
+    (groupId: string, kind: MatrixGroupKind) => {
       setPickedPolarCenterWorld(null);
       setPickedPathId(null);
       setPickedPathBasePointWorld(null);
       setLivePathArrayDraft(null);
       setArrayPickMode(null);
-      setArrayModal({ open: true, kind });
+      matrixInspectorPickGroupIdRef.current = null;
+      matrixModalEditSnapSavedRef.current = false;
+      setArrayModal({ open: true, kind, editingGroupId: groupId });
     },
-    [selectedIds.length]
+    []
+  );
+
+  const openArrayModalForKind = useCallback(
+    (kind: ArrayModalKind) => {
+      if (selectedMatrixGroup?.matrix) {
+        openMatrixModalForGroup(selectedMatrixGroup.id, kind);
+        return;
+      }
+      setActiveTool('select');
+      setPickedPolarCenterWorld(null);
+      setPickedPathId(null);
+      setPickedPathBasePointWorld(null);
+      setLivePathArrayDraft(null);
+      setArrayPickMode(null);
+      matrixInspectorPickGroupIdRef.current = null;
+      matrixModalEditSnapSavedRef.current = false;
+      setArrayModal({ open: true, kind, editingGroupId: null });
+    },
+    [openMatrixModalForGroup, selectedMatrixGroup]
   );
 
   const applyCadEffect = useCallback(
@@ -2755,15 +2996,7 @@ export default function App() {
         return;
       }
       if (cmd === 'array-path') {
-        if (selectedIds.length === 0) {
-          setCadSession((prev) => ({
-            ...prev,
-            statusMessage: 'Selecciona al menos un objeto antes de generar una matriz.',
-          }));
-          return;
-        }
-        syncToolbarToCadCommand(cmd);
-        setCadSession(startCadCommandSession(cmd, toolOptions.polygonSides));
+        openArrayModalForKind('path');
         return;
       }
       if (cmd === 'group') {
@@ -2845,6 +3078,27 @@ export default function App() {
 
   const handleCadSubmitCommand = useCallback(
     (raw: string) => {
+      const trimmed = raw.trim();
+      const upper = trimmed.toUpperCase();
+      if (!trimmed && !cadSession.activeCommand && activeTool === 'fill') {
+        setCadInputValue('');
+        setActiveTool('select');
+        return;
+      }
+      if (
+        !cadSession.activeCommand &&
+        (upper === 'F' ||
+          upper === 'HATCH' ||
+          upper === 'RELLENO' ||
+          upper === 'SOMBREAR' ||
+          upper === 'ACHURADO')
+      ) {
+        setCadInputValue('');
+        setPendingMarkerKind(null);
+        setSelectedIds([]);
+        setActiveTool('fill');
+        return;
+      }
       const activeGuide =
         lastResolvedCursorRef.current?.tracking?.activeGuides[0] ?? null;
       const effect = executeCadCommandText(
@@ -2864,6 +3118,7 @@ export default function App() {
     [
       activeBoard.objects,
       activeBoard.groups,
+      activeTool,
       applyCadEffect,
       buildCadCtx,
       cadConfig,
@@ -3435,23 +3690,31 @@ export default function App() {
 
   const startLiveEquation = useCallback(() => {
     const c = getViewportCenterWorld();
+    const byLayer = getEffectiveToolByLayer(toolOptions);
+    const effColor =
+      byLayer.color && activeBoardLayer
+        ? resolveLayerDisplayColor(activeBoardLayer, activeBoardDefaultInk)
+        : toolOptions.textColor || activeBoardDefaultInk;
+    const effOpacity =
+      byLayer.opacity && activeBoardLayer ? resolveLayerOpacity(activeBoardLayer) : 1;
     // V1.11.8-7c: Ecuaciones nuevas con tamaño 12 por defecto sin afectar las existentes
     const newEq: EquationObject = {
       id: uid('eq'),
       type: 'equation',
       layerId: activeBoard.activeLayerId,
-      x: c.x - 70,
-      y: c.y - 24,
-      width: 140,
-      height: 48,
+      x: c.x - 14,
+      y: c.y - 12,
+      width: 28,
+      height: 24,
       rotation: 0,
-      opacity: 1,
+      opacity: effOpacity,
       locked: false,
       zIndex: activeBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1,
       latex: '\\square',
       fontSize: 12,
-      color: toolOptions.textColor || '#0f172a',
+      color: effColor,
       backgroundColor: 'transparent',
+      byLayer: { color: byLayer.color, opacity: byLayer.opacity },
     };
     handleSetEditingTextId(null);
     handleSetEditingTableCell(null, null);
@@ -3466,16 +3729,25 @@ export default function App() {
   }, [
     activeBoard.activeLayerId,
     activeBoard.objects,
+    activeBoardDefaultInk,
+    activeBoardLayer,
     getViewportCenterWorld,
     handleAddObject,
     handleSetEditingEquationId,
     handleSetEditingTableCell,
     handleSetEditingTextId,
-    toolOptions.textColor,
+    toolOptions,
   ]);
 
   const handleInsertTextObject = useCallback(() => {
     const c = getViewportCenterWorld();
+    const byLayer = getEffectiveToolByLayer(toolOptions);
+    const effColor =
+      byLayer.color && activeBoardLayer
+        ? resolveLayerDisplayColor(activeBoardLayer, activeBoardDefaultInk)
+        : toolOptions.textColor;
+    const effOpacity =
+      byLayer.opacity && activeBoardLayer ? resolveLayerOpacity(activeBoardLayer) : 1;
     const obj: TextObject = {
       id: uid('txt'),
       type: 'text',
@@ -3485,7 +3757,7 @@ export default function App() {
       width: 240,
       height: 64,
       rotation: 0,
-      opacity: 1,
+      opacity: effOpacity,
       locked: false,
       zIndex: activeBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1,
       content: 'Cuadro de texto',
@@ -3496,20 +3768,22 @@ export default function App() {
       italic: false,
       underline: false,
       align: 'left',
-      color: toolOptions.textColor,
+      color: effColor,
       backgroundColor: 'transparent',
       listStyle: 'none',
       widthMode: 'fixed',
       autoWidth: false,
       lang: getRememberedTextLang(settings.spellcheckDefaultLang),
+      byLayer: { color: byLayer.color, opacity: byLayer.opacity },
       paragraphs: createParagraphsFromPlainText(
         'Cuadro de texto',
         {
           bold: false,
           italic: false,
           underline: false,
+          strikethrough: false,
           fontSize: toolOptions.textFontSize,
-          color: toolOptions.textColor,
+          color: effColor,
           fontFamily: 'times',
         },
         'left'
@@ -3525,14 +3799,15 @@ export default function App() {
   }, [
     activeBoard.activeLayerId,
     activeBoard.objects,
+    activeBoardDefaultInk,
+    activeBoardLayer,
     getViewportCenterWorld,
     handleAddObject,
     handleSetEditingEquationId,
     handleSetEditingTableCell,
     handleSetEditingTextId,
     settings.spellcheckDefaultLang,
-    toolOptions.textColor,
-    toolOptions.textFontSize,
+    toolOptions,
   ]);
 
   const handleInsertStickyObject = useCallback(() => {
@@ -3587,6 +3862,13 @@ export default function App() {
       }
       const center = worldPos ?? getViewportCenterWorld();
       const maxZ = activeBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
+      const byLayer = getEffectiveToolByLayer(toolOptions);
+      const effColor =
+        byLayer.color && activeBoardLayer
+          ? resolveLayerDisplayColor(activeBoardLayer, activeBoardDefaultInk)
+          : toolOptions.textColor;
+      const effOpacity =
+        byLayer.opacity && activeBoardLayer ? resolveLayerOpacity(activeBoardLayer) : 1;
       const tbl = createTableObject({
         rows: safeR,
         cols: safeC,
@@ -3597,16 +3879,23 @@ export default function App() {
         // V1.11.16: Tablas nuevas inician por defecto en Times New Roman 10 pt
         fontFamily: 'times',
         fontSize: 10,
-        color: toolOptions.textColor,
+        color: effColor,
         lang: getRememberedTextLang(settings.spellcheckDefaultLang),
       });
+      const existingTablesCount = activeBoard.objects.filter((o) => o.type === 'table').length;
+      const withLayerTbl: TableObject = {
+        ...tbl,
+        name: tbl.name || `Tabla ${existingTablesCount + 1}`,
+        opacity: effOpacity,
+        byLayer: { color: byLayer.color, opacity: byLayer.opacity },
+      };
       // Si se inserta en el centro de pantalla, centra horizontal y verticalmente respecto a getViewportCenterWorld()
       const finalTbl = worldPos
-        ? tbl
+        ? withLayerTbl
         : {
-            ...tbl,
-            x: Math.round(center.x - tbl.width / 2),
-            y: Math.round(center.y - tbl.height / 2),
+            ...withLayerTbl,
+            x: Math.round(center.x - withLayerTbl.width / 2),
+            y: Math.round(center.y - withLayerTbl.height / 2),
           };
       handleSetEditingTextId(null);
       handleSetEditingEquationId(null);
@@ -3620,14 +3909,15 @@ export default function App() {
     [
       activeBoard.activeLayerId,
       activeBoard.objects,
+      activeBoardDefaultInk,
+      activeBoardLayer,
       getViewportCenterWorld,
       handleAddObject,
       handleSetEditingEquationId,
       handleSetEditingTableCell,
       handleSetEditingTextId,
       settings.spellcheckDefaultLang,
-      toolOptions.textColor,
-      toolOptions.textFontSize,
+      toolOptions,
     ]
   );
 
@@ -3745,65 +4035,360 @@ export default function App() {
     ]
   );
 
-  const handleFillClosedSelection = useCallback(() => {
-    if (selectedObjects.length === 0) return;
-    const layerMap = new Map(activeBoard.layers.map((l) => [l.id, l]));
-    const unlockedTargets = selectedObjects.filter((o) => {
-      const layer = layerMap.get(o.layerId);
-      const visible = layer ? layer.visible : true;
-      return visible && !o.locked && !layer?.locked;
-    });
-    const faces = detectClosedRegionsFromSelection(unlockedTargets, activeBoard.layers);
-    if (faces.length === 0) {
-      setNoticeToast('Contorno abierto: no se detectó un área cerrada en la selección.');
+  const handleFillClosedSelection = useCallback(
+    (exitToolAfter?: unknown) => {
+      if (selectedObjects.length === 0) return;
+      const { layerMap } = buildEffectiveLayerMap(activeBoard);
+      const unlockedTargets = selectedObjects.filter(
+        (o) =>
+          isObjectLayerVisible(o, layerMap) &&
+          !isObjectEffectivelyLocked(o, layerMap)
+      );
+      const faces = detectClosedRegionsFromSelection(
+        unlockedTargets,
+        activeBoard.layers,
+        activeBoard.layerGroups
+      );
+      if (faces.length === 0) {
+        setNoticeToast('Contorno abierto: no se detectó un área cerrada en la selección.');
+        return;
+      }
+      const cfg = normalizeFillConfig(toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG);
+      const inheritOpacity = getEffectiveToolByLayer(toolOptions).opacity;
+      const sendBehind = toolOptions.fillSendBehindContours !== false;
+      const activeInfo = layerMap.get(activeBoard.activeLayerId);
+      const created = faces.map((face) => {
+        const candidateInfo = face.contributorLayerIds[0]
+          ? layerMap.get(face.contributorLayerIds[0])
+          : undefined;
+        const targetLayerId =
+          candidateInfo && candidateInfo.effectiveVisible && !candidateInfo.effectiveLocked
+            ? candidateInfo.layer.id
+            : activeInfo && activeInfo.effectiveVisible && !activeInfo.effectiveLocked
+            ? activeInfo.layer.id
+            : activeBoard.activeLayerId;
+        return buildFillShapeFromFace(
+          face,
+          cfg,
+          targetLayerId,
+          activeBoard.layers,
+          activeBoardDefaultInk,
+          undefined,
+          inheritOpacity,
+          sendBehind
+        );
+      });
+      pushHistory(activeBoard.objects, activeBoard.groups);
+      mutateActiveBoard((b) => ({
+        ...b,
+        objects: recomputeAssociativeDimensions([...b.objects, ...created], cadConfig),
+      }));
+      if (exitToolAfter === true) {
+        setSelectedIds([]);
+        setActiveTool('select');
+      } else {
+        setSelectedIds(created.map((c) => c.id));
+      }
+      setNoticeToast(
+        created.length === 1
+          ? 'Relleno aplicado al contorno cerrado.'
+          : `Se rellenaron ${created.length} áreas cerradas.`
+      );
+    },
+    [
+      activeBoard,
+      activeBoardDefaultInk,
+      cadConfig,
+      mutateActiveBoard,
+      pushHistory,
+      selectedObjects,
+      toolOptions,
+    ]
+  );
+
+  const applyFillConfigToShapeObj = useCallback(
+    (shape: ShapeObject, nextCfg: FillConfig): ShapeObject => {
+      const normalized = normalizeFillConfig(nextCfg);
+      const effectiveColor =
+        normalized.mode === 'none'
+          ? 'transparent'
+          : normalized.useLayerColor
+          ? resolveShapeLayerColor(shape.layerId, activeBoard.layers, activeBoardDefaultInk)
+          : normalized.color;
+      return {
+        ...shape,
+        fillConfig: normalized,
+        fillColor: effectiveColor,
+      };
+    },
+    [activeBoard.layers, activeBoardDefaultInk]
+  );
+
+  const fillRibbonState = useMemo(() => {
+    if (activeTool === 'fill') {
+      const cfg = normalizeFillConfig(toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG);
+      const applyMode = toolOptions.fillApplyMode ?? 'point';
+      let hasSelectionToFill = false;
+      if (applyMode === 'selection' && selectedObjects.length > 0) {
+        const { layerMap } = buildEffectiveLayerMap(activeBoard);
+        const unlocked = selectedObjects.filter(
+          (o) =>
+            isObjectLayerVisible(o, layerMap) &&
+            !isObjectEffectivelyLocked(o, layerMap)
+        );
+        hasSelectionToFill =
+          unlocked.length > 0 &&
+          detectClosedRegionsFromSelection(
+            unlocked,
+            activeBoard.layers,
+            activeBoard.layerGroups
+          ).length > 0;
+      }
+      return {
+        contextKind: 'tool' as const,
+        applyMode,
+        config: cfg,
+        isMixed: false,
+        sendBehindContours: toolOptions.fillSendBehindContours !== false,
+        hasSelectionToFill,
+        selectionCount: selectedObjects.length,
+      };
+    }
+
+    if (selectedFillObjects.length > 0) {
+      const configs = selectedFillObjects.map((f) => resolveEffectiveShapeFillConfig(f));
+      const first = configs[0];
+      const isMixed = configs.some(
+        (c) =>
+          c.mode !== first.mode ||
+          c.color !== first.color ||
+          c.useLayerColor !== first.useLayerColor ||
+          Math.abs(c.opacity - first.opacity) > 0.02 ||
+          c.hatchPattern !== first.hatchPattern
+      );
+      const nonFills = activeBoard.objects.filter(
+        (o) => !(o.type === 'shape' && Boolean(o.isFillObject))
+      );
+      const sendBehindContours = selectedFillObjects.every((f) => {
+        const overlapping = nonFills.filter(
+          (c) =>
+            c.x <= f.x + f.width &&
+            c.x + c.width >= f.x &&
+            c.y <= f.y + f.height &&
+            c.y + c.height >= f.y
+        );
+        const refList = overlapping.length > 0 ? overlapping : nonFills;
+        if (refList.length === 0) return toolOptions.fillSendBehindContours !== false;
+        const minZ = refList.reduce((m, c) => Math.min(m, c.zIndex), Infinity);
+        return f.zIndex <= minZ;
+      });
+      return {
+        contextKind: 'edit-object' as const,
+        applyMode: (toolOptions.fillApplyMode ?? 'point') as 'point' | 'selection',
+        config: first,
+        isMixed,
+        sendBehindContours,
+        hasSelectionToFill: false,
+        selectionCount: selectedFillObjects.length,
+      };
+    }
+
+    return null;
+  }, [
+    activeTool,
+    toolOptions.fillOptions,
+    toolOptions.fillApplyMode,
+    toolOptions.fillSendBehindContours,
+    selectedObjects,
+    selectedFillObjects,
+    activeBoard,
+  ]);
+
+  const handleFillRibbonStartPreview = useCallback(() => {
+    if (activeTool === 'fill' || selectedFillObjects.length === 0) return;
+    fillRibbonPreviewSnapRef.current = activeBoard.objects;
+  }, [activeBoard.objects, activeTool, selectedFillObjects.length]);
+
+  const handleFillRibbonCancelPreview = useCallback(() => {
+    const snap = fillRibbonPreviewSnapRef.current;
+    fillRibbonPreviewSnapRef.current = null;
+    if (!snap) return;
+    const snapMap = new Map(snap.map((o) => [o.id, o]));
+    handleUpdateObjects(
+      snap.map((o) => o.id),
+      (o) => snapMap.get(o.id) ?? o,
+      false
+    );
+  }, [handleUpdateObjects]);
+
+  const handleFillRibbonChangeConfig = useCallback(
+    (nextCfg: FillConfig, recordHistory = true) => {
+      if (activeTool === 'fill') {
+        setToolOptions((prev) => ({ ...prev, fillOptions: nextCfg }));
+        return;
+      }
+      if (selectedFillObjects.length === 0) return;
+      const { layerMap } = buildEffectiveLayerMap(activeBoard);
+      const editableIds = selectedFillObjects
+        .filter((f) => !isObjectEffectivelyLocked(f, layerMap))
+        .map((f) => f.id);
+      if (editableIds.length === 0) return;
+      handleUpdateObjects(
+        editableIds,
+        (o) => applyFillConfigToShapeObj(o as ShapeObject, nextCfg),
+        recordHistory
+      );
+    },
+    [
+      activeBoard,
+      activeTool,
+      applyFillConfigToShapeObj,
+      handleUpdateObjects,
+      selectedFillObjects,
+    ]
+  );
+
+  const handleFillRibbonPreviewConfig = useCallback(
+    (nextCfg: FillConfig) => {
+      handleFillRibbonChangeConfig(nextCfg, false);
+    },
+    [handleFillRibbonChangeConfig]
+  );
+
+  const handleFillRibbonCommitConfig = useCallback(
+    (nextCfg: FillConfig) => {
+      if (activeTool === 'fill') {
+        setToolOptions((prev) => ({ ...prev, fillOptions: nextCfg }));
+        return;
+      }
+      if (selectedFillObjects.length === 0) return;
+      const { layerMap } = buildEffectiveLayerMap(activeBoard);
+      const editableIds = selectedFillObjects
+        .filter((f) => !isObjectEffectivelyLocked(f, layerMap))
+        .map((f) => f.id);
+      if (editableIds.length === 0) {
+        fillRibbonPreviewSnapRef.current = null;
+        return;
+      }
+      const snap = fillRibbonPreviewSnapRef.current;
+      fillRibbonPreviewSnapRef.current = null;
+      if (snap) {
+        pushHistory(snap, activeBoard.groups);
+        handleUpdateObjects(
+          editableIds,
+          (o) => applyFillConfigToShapeObj(o as ShapeObject, nextCfg),
+          false
+        );
+      } else {
+        handleUpdateObjects(
+          editableIds,
+          (o) => applyFillConfigToShapeObj(o as ShapeObject, nextCfg),
+          true
+        );
+      }
+    },
+    [
+      activeBoard,
+      activeTool,
+      applyFillConfigToShapeObj,
+      handleUpdateObjects,
+      pushHistory,
+      selectedFillObjects,
+    ]
+  );
+
+  const handleFillRibbonToggleSendBehind = useCallback(() => {
+    if (activeTool === 'fill') {
+      setToolOptions((prev) => ({
+        ...prev,
+        fillSendBehindContours: !(prev.fillSendBehindContours !== false),
+      }));
       return;
     }
-    const defaultInk = getEffectiveBoardColors(
-      settings.theme,
-      settings.canvasBgMode,
-      settings.canvasBgCustomColor,
-      settings.customThemeColors
-    ).defaultInk;
-    const cfg = normalizeFillConfig(toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG);
-    const activeLayer = layerMap.get(activeBoard.activeLayerId);
-    const created = faces.map((face) => {
-      const candidateLayer = face.contributorLayerIds[0]
-        ? layerMap.get(face.contributorLayerIds[0])
-        : undefined;
-      const targetLayerId =
-        candidateLayer && candidateLayer.visible && !candidateLayer.locked
-          ? candidateLayer.id
-          : activeLayer && activeLayer.visible && !activeLayer.locked
-          ? activeLayer.id
-          : activeBoard.activeLayerId;
-      return buildFillShapeFromFace(face, cfg, targetLayerId, activeBoard.layers, defaultInk);
-    });
-    pushHistory(activeBoard.objects, activeBoard.groups);
-    mutateActiveBoard((b) => ({
-      ...b,
-      objects: recomputeAssociativeDimensions([...b.objects, ...created], cadConfig),
-    }));
-    setSelectedIds(created.map((c) => c.id));
-    setNoticeToast(
-      created.length === 1
-        ? 'Relleno aplicado al contorno cerrado.'
-        : `Se rellenaron ${created.length} áreas cerradas.`
+    if (selectedFillObjects.length === 0 || !fillRibbonState) return;
+    const { layerMap } = buildEffectiveLayerMap(activeBoard);
+    const editable = selectedFillObjects.filter(
+      (f) => !isObjectEffectivelyLocked(f, layerMap)
+    );
+    if (editable.length === 0) return;
+    const nextBehind = !fillRibbonState.sendBehindContours;
+    const nonFills = activeBoard.objects.filter(
+      (o) => !(o.type === 'shape' && Boolean(o.isFillObject))
+    );
+    const editableIds = editable.map((f) => f.id);
+    handleUpdateObjects(
+      editableIds,
+      (o) => {
+        const overlapping = nonFills.filter(
+          (c) =>
+            c.x <= o.x + o.width &&
+            c.x + c.width >= o.x &&
+            c.y <= o.y + o.height &&
+            c.y + c.height >= o.y
+        );
+        const refList = overlapping.length > 0 ? overlapping : nonFills;
+        if (refList.length === 0) return o;
+        const targetZ = nextBehind
+          ? Math.round(
+              (refList.reduce((m, c) => Math.min(m, c.zIndex), Infinity) - 0.01) * 1000
+            ) / 1000
+          : Math.round(
+              (refList.reduce((m, c) => Math.max(m, c.zIndex), -Infinity) + 0.01) * 1000
+            ) / 1000;
+        return { ...o, zIndex: targetZ };
+      },
+      true
     );
   }, [
-    activeBoard.activeLayerId,
-    activeBoard.groups,
-    activeBoard.layers,
-    activeBoard.objects,
-    cadConfig,
-    mutateActiveBoard,
-    pushHistory,
-    selectedObjects,
-    settings.canvasBgCustomColor,
-    settings.canvasBgMode,
-    settings.customThemeColors,
-    settings.theme,
-    toolOptions.fillOptions,
+    activeBoard,
+    activeTool,
+    fillRibbonState,
+    handleUpdateObjects,
+    selectedFillObjects,
   ]);
+
+  const handleFillRibbonApplyOrFinish = useCallback(() => {
+    if (activeTool === 'fill') {
+      if ((toolOptions.fillApplyMode ?? 'point') === 'selection' && selectedObjects.length > 0) {
+        handleFillClosedSelection(true);
+        return;
+      }
+      setFillOpenContourNotice(false);
+      setSelectedIds([]);
+      setActiveTool('select');
+      return;
+    }
+    fillEditSessionSnapRef.current = null;
+    fillRibbonPreviewSnapRef.current = null;
+    setSelectedIds([]);
+  }, [activeTool, handleFillClosedSelection, selectedObjects.length, toolOptions.fillApplyMode]);
+
+  const handleFillRibbonCancel = useCallback(() => {
+    if (activeTool === 'fill') {
+      setFillOpenContourNotice(false);
+      setSelectedIds([]);
+      setActiveTool('select');
+      return;
+    }
+    const sessionSnap = fillEditSessionSnapRef.current;
+    fillEditSessionSnapRef.current = null;
+    fillRibbonPreviewSnapRef.current = null;
+    if (sessionSnap) {
+      const snapMap = new Map(sessionSnap.objects.map((o) => [o.id, o]));
+      mutateActiveBoard(
+        (b) => ({
+          ...b,
+          objects: recomputeAssociativeDimensions(
+            b.objects.map((o) => snapMap.get(o.id) ?? o),
+            cadConfig
+          ),
+        }),
+        true
+      );
+      setUndoStack((prev) => prev.slice(0, sessionSnap.undoLen));
+    }
+    setSelectedIds([]);
+  }, [activeTool, cadConfig, mutateActiveBoard]);
 
   const handleExecuteQuickCatalogItem = useCallback(
     (item: CadCatalogItem) => {
@@ -4415,7 +5000,17 @@ export default function App() {
 
       if (e.key === 'Escape' && arrayPickMode) {
         e.preventDefault();
+        matrixInspectorPickGroupIdRef.current = null;
         setArrayPickMode(null);
+        return;
+      }
+
+      if (e.key === 'Escape' && arrayModal.open && !arrayPickMode) {
+        e.preventDefault();
+        setArrayPickMode(null);
+        setLivePathArrayDraft(null);
+        matrixModalEditSnapSavedRef.current = false;
+        setArrayModal({ open: false, kind: 'rect', editingGroupId: null });
         return;
       }
 
@@ -4556,6 +5151,7 @@ export default function App() {
         showSettingsModal ||
         showExportModal ||
         showProjectManager ||
+        showLayerManagerModal ||
         newBoardModal.open ||
         saveBlockModal.open ||
         equationModal.open ||
@@ -4564,6 +5160,29 @@ export default function App() {
         arrayModal.open ||
         Boolean(deleteSheetConfirm) ||
         Boolean(editingTextId || editingEquationId || editingDimensionId || editingTableCell);
+
+      // V1.11.17 — Bloque 4: Confirmar (Enter) o Cancelar (Esc) edición contextual de relleno seleccionado
+      if (
+        !ctrl &&
+        !e.altKey &&
+        !anyBlockingModal &&
+        !cadSession.activeCommand &&
+        !cadSession.pickingOrigin &&
+        activeTool !== 'fill' &&
+        selectedFillObjects.length > 0
+      ) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleFillRibbonApplyOrFinish();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          handleFillRibbonCancel();
+          return;
+        }
+      }
+
       const typingCoordinate =
         (cadSession.activeCommand || cadSession.pickingOrigin) &&
         cadInputValue.trim().length > 0 &&
@@ -4805,9 +5424,9 @@ export default function App() {
           e.key === 'ArrowDown') &&
         selectedIds.length > 0
       ) {
-        const lockedLayerMap = new Map(activeBoard.layers.map((l) => [l.id, l.locked]));
+        const { layerMap } = buildEffectiveLayerMap(activeBoard);
         const movableIds = selectedObjects
-          .filter((o) => !o.locked && !lockedLayerMap.get(o.layerId))
+          .filter((o) => !isObjectEffectivelyLocked(o, layerMap))
           .map((o) => o.id);
         if (movableIds.length > 0) {
           e.preventDefault();
@@ -4923,9 +5542,7 @@ export default function App() {
     zoomReset,
     selectedIds,
     selectedObjects,
-    activeBoard.layers,
-    activeBoard.objects,
-    activeBoard.groups,
+    activeBoard,
     pushHistory,
     handleUpdateObjects,
     handleDeleteObjects,
@@ -4938,6 +5555,7 @@ export default function App() {
     showSettingsModal,
     showExportModal,
     showProjectManager,
+    showLayerManagerModal,
     newBoardModal.open,
     saveBlockModal.open,
     equationModal.open,
@@ -4953,6 +5571,10 @@ export default function App() {
     handleTableCutCells,
     deleteSheetConfirm,
     cadInputValue,
+    activeTool,
+    selectedFillObjects.length,
+    handleFillRibbonApplyOrFinish,
+    handleFillRibbonCancel,
   ]);
 
   const handleOpenPizarraFile = async () => {
@@ -5003,9 +5625,526 @@ export default function App() {
     return { x: bbox.x + bbox.width / 2, y: bbox.y + bbox.height / 2 };
   }, [selectedObjects, getViewportCenterWorld]);
 
-  const candidateArrayPaths = useMemo(
-    () => activeBoard.objects.filter((o) => extractWorldPathPoints(o) !== null),
-    [activeBoard.objects]
+  const candidateArrayPaths = useMemo(() => {
+    const excludedMemberIds = arrayModal.editingGroupId
+      ? new Set(
+          getGroupMemberObjects(
+            arrayModal.editingGroupId,
+            activeBoard.objects,
+            ensureGroupsArray(activeBoard.groups)
+          ).map((o) => o.id)
+        )
+      : null;
+    return activeBoard.objects.filter(
+      (o) => (!excludedMemberIds || !excludedMemberIds.has(o.id)) && extractWorldPathPoints(o) !== null
+    );
+  }, [activeBoard.objects, activeBoard.groups, arrayModal.editingGroupId]);
+
+  // V1.11.17: Administración completa de capas, grupos organizativos, apilamiento visual y aislamiento
+  const handleLayerSelect = useCallback(
+    (layerId: string) => {
+      mutateActiveBoard(
+        (b) => (b.layers.some((l) => l.id === layerId) ? { ...b, activeLayerId: layerId } : b),
+        false
+      );
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleLayerAdd = useCallback(
+    (groupId?: string) => {
+      mutateActiveBoard((b) => {
+        const validGroupId =
+          groupId && b.layerGroups?.some((g) => g.id === groupId) ? groupId : undefined;
+        const newLayer: Layer = {
+          id: uid('layer'),
+          name: getNextUniqueLayerName(b.layers, 'Capa'),
+          visible: true,
+          locked: false,
+          strokeStyle: SYSTEM_DEFAULT_LAYER_STROKE_STYLE,
+          strokeWidth: SYSTEM_DEFAULT_LAYER_STROKE_WIDTH,
+          opacity: SYSTEM_DEFAULT_LAYER_OPACITY,
+          isDefault: false,
+          ...(validGroupId ? { groupId: validGroupId } : {}),
+        };
+        return {
+          ...b,
+          layers: [...b.layers, newLayer],
+          activeLayerId: newLayer.id,
+        };
+      });
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleLayerUpdate = useCallback(
+    (layerId: string, patch: Partial<Layer>) => {
+      let duplicateBlocked = false;
+      mutateActiveBoard((b) => {
+        const target = b.layers.find((l) => l.id === layerId);
+        if (!target) return b;
+        const nextPatch: Partial<Layer> = { ...patch };
+        delete nextPatch.isDefault;
+        if (nextPatch.name !== undefined) {
+          const clean = normalizeLayerName(nextPatch.name);
+          if (!clean || isDuplicateLayerName(b.layers, clean, layerId)) {
+            duplicateBlocked = true;
+            return b;
+          }
+          nextPatch.name = clean;
+        }
+        return {
+          ...b,
+          layers: b.layers.map((l) => (l.id === layerId ? { ...l, ...nextPatch } : l)),
+        };
+      });
+      if (duplicateBlocked) {
+        setNoticeToast('Ya existe una capa con ese nombre.');
+        return;
+      }
+      if (patch.visible === false || patch.locked === true) {
+        const layerObjIds = new Set(
+          activeBoardRef.current.objects.filter((o) => o.layerId === layerId).map((o) => o.id)
+        );
+        if (layerObjIds.size > 0) {
+          setSelectedIds((prev) => prev.filter((id) => !layerObjIds.has(id)));
+        }
+      }
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleLayerDelete = useCallback(
+    (layerId: string) => {
+      const curBoard = activeBoardRef.current;
+      const target = curBoard.layers.find((l) => l.id === layerId);
+      if (!target || target.isDefault || curBoard.layers.length <= 1) {
+        setNoticeToast('La capa predeterminada está protegida y no puede eliminarse.');
+        return;
+      }
+      const remaining = curBoard.layers.filter((l) => l.id !== layerId);
+      const fallbackLayer = remaining.find((l) => l.isDefault) || remaining[0];
+      pushHistory(curBoard.objects, curBoard.groups);
+      mutateActiveBoard((b) => {
+        const bRemaining = b.layers.filter((l) => l.id !== layerId);
+        const bFallback = bRemaining.find((l) => l.isDefault) || bRemaining[0];
+        let nextIsolated = b.isolatedLayerState;
+        if (nextIsolated) {
+          if (nextIsolated.targetLayerId === layerId) {
+            nextIsolated = undefined;
+          } else {
+            const nextPrevVis = { ...nextIsolated.previousVisibility };
+            delete nextPrevVis[layerId];
+            nextIsolated = { ...nextIsolated, previousVisibility: nextPrevVis };
+          }
+        }
+        return {
+          ...b,
+          layers: bRemaining,
+          activeLayerId: b.activeLayerId === layerId ? bFallback.id : b.activeLayerId,
+          isolatedLayerState: nextIsolated,
+          objects: b.objects.map((o) =>
+            o.layerId === layerId ? { ...o, layerId: bFallback.id } : o
+          ),
+        };
+      });
+      setNoticeToast(`Capa "${target.name}" eliminada; sus elementos pasaron a "${fallbackLayer.name}".`);
+    },
+    [mutateActiveBoard, pushHistory]
+  );
+
+  const handleDuplicateLayer = useCallback(
+    (layerId: string, includeObjects: boolean) => {
+      const curBoard = activeBoardRef.current;
+      const res = duplicateLayerInBoard(curBoard, layerId, { includeObjects });
+      if (!res.newLayer) return;
+      if (includeObjects && res.duplicatedObjectCount > 0) {
+        pushHistory(curBoard.objects, curBoard.groups);
+        mutateActiveBoard(() => ({
+          ...res.nextBoard,
+          objects: recomputeAssociativeDimensions(res.nextBoard.objects, cadConfig),
+        }));
+      } else {
+        mutateActiveBoard(() => res.nextBoard);
+      }
+      setNoticeToast(
+        includeObjects
+          ? `Capa "${res.newLayer.name}" duplicada con ${res.duplicatedObjectCount} elemento(s).`
+          : `Capa "${res.newLayer.name}" duplicada.`
+      );
+    },
+    [cadConfig, mutateActiveBoard, pushHistory]
+  );
+
+  const handleReorderLayer = useCallback(
+    (layerId: string, direction: 'up' | 'down' | 'top' | 'bottom') => {
+      mutateActiveBoard((b) => {
+        const idx = b.layers.findIndex((l) => l.id === layerId);
+        if (idx < 0) return b;
+        let targetIdx = idx;
+        if (direction === 'up') targetIdx = Math.min(b.layers.length - 1, idx + 1);
+        else if (direction === 'down') targetIdx = Math.max(0, idx - 1);
+        else if (direction === 'top') targetIdx = b.layers.length - 1;
+        else if (direction === 'bottom') targetIdx = 0;
+        if (targetIdx === idx) return b;
+        const copy = [...b.layers];
+        const [item] = copy.splice(idx, 1);
+        copy.splice(targetIdx, 0, item);
+        return { ...b, layers: copy };
+      });
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleMoveLayerToIndex = useCallback(
+    (layerId: string, targetIndex: number) => {
+      mutateActiveBoard((b) => {
+        const idx = b.layers.findIndex((l) => l.id === layerId);
+        if (idx < 0) return b;
+        const clamped = Math.max(0, Math.min(b.layers.length - 1, targetIndex));
+        if (clamped === idx) return b;
+        const copy = [...b.layers];
+        const [item] = copy.splice(idx, 1);
+        copy.splice(clamped, 0, item);
+        return { ...b, layers: copy };
+      });
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleBatchLayerUpdate = useCallback(
+    (layerIds: string[], patch: Partial<Layer>) => {
+      if (layerIds.length === 0) return;
+      const idSet = new Set(layerIds);
+      const safePatch: Partial<Layer> = { ...patch };
+      delete safePatch.name;
+      delete safePatch.isDefault;
+      mutateActiveBoard((b) => ({
+        ...b,
+        layers: b.layers.map((l) => (idSet.has(l.id) ? { ...l, ...safePatch } : l)),
+      }));
+      if (safePatch.visible === false || safePatch.locked === true) {
+        const affectedObjIds = new Set(
+          activeBoardRef.current.objects.filter((o) => idSet.has(o.layerId)).map((o) => o.id)
+        );
+        if (affectedObjIds.size > 0) {
+          setSelectedIds((prev) => prev.filter((id) => !affectedObjIds.has(id)));
+        }
+      }
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleBatchLayerDelete = useCallback(
+    (layerIds: string[]) => {
+      const curBoard = activeBoardRef.current;
+      const reqSet = new Set(layerIds);
+      const removable = curBoard.layers.filter((l) => reqSet.has(l.id) && !l.isDefault);
+      if (removable.length === 0 || curBoard.layers.length - removable.length < 1) {
+        setNoticeToast('La capa predeterminada está protegida y no puede eliminarse.');
+        return;
+      }
+      const removeSet = new Set(removable.map((l) => l.id));
+      const remaining = curBoard.layers.filter((l) => !removeSet.has(l.id));
+      const fallbackLayer = remaining.find((l) => l.isDefault) || remaining[0];
+      pushHistory(curBoard.objects, curBoard.groups);
+      mutateActiveBoard((b) => {
+        const bRemaining = b.layers.filter((l) => !removeSet.has(l.id));
+        const bFallback = bRemaining.find((l) => l.isDefault) || bRemaining[0];
+        let nextIsolated = b.isolatedLayerState;
+        if (nextIsolated) {
+          if (removeSet.has(nextIsolated.targetLayerId)) {
+            nextIsolated = undefined;
+          } else {
+            const nextPrevVis = { ...nextIsolated.previousVisibility };
+            for (const rid of removeSet) delete nextPrevVis[rid];
+            nextIsolated = { ...nextIsolated, previousVisibility: nextPrevVis };
+          }
+        }
+        return {
+          ...b,
+          layers: bRemaining,
+          activeLayerId: removeSet.has(b.activeLayerId) ? bFallback.id : b.activeLayerId,
+          isolatedLayerState: nextIsolated,
+          objects: b.objects.map((o) =>
+            removeSet.has(o.layerId) ? { ...o, layerId: bFallback.id } : o
+          ),
+        };
+      });
+      setNoticeToast(
+        `Se eliminaron ${removable.length} capa(s); sus elementos pasaron a "${fallbackLayer.name}".`
+      );
+    },
+    [mutateActiveBoard, pushHistory]
+  );
+
+  const handleBatchDuplicateLayers = useCallback(
+    (layerIds: string[], includeObjects: boolean) => {
+      if (layerIds.length === 0) return;
+      const curBoard = activeBoardRef.current;
+      let workingBoard = curBoard;
+      let totalObjs = 0;
+      let dupCount = 0;
+      for (const lid of layerIds) {
+        const res = duplicateLayerInBoard(workingBoard, lid, { includeObjects });
+        if (res.newLayer) {
+          workingBoard = res.nextBoard;
+          totalObjs += res.duplicatedObjectCount;
+          dupCount += 1;
+        }
+      }
+      if (dupCount === 0) return;
+      if (includeObjects && totalObjs > 0) {
+        pushHistory(curBoard.objects, curBoard.groups);
+        mutateActiveBoard(() => ({
+          ...workingBoard,
+          objects: recomputeAssociativeDimensions(workingBoard.objects, cadConfig),
+        }));
+      } else {
+        mutateActiveBoard(() => workingBoard);
+      }
+      setNoticeToast(
+        includeObjects
+          ? `${dupCount} capa(s) duplicada(s) con ${totalObjs} elemento(s).`
+          : `${dupCount} capa(s) duplicada(s).`
+      );
+    },
+    [cadConfig, mutateActiveBoard, pushHistory]
+  );
+
+  const handleRestoreIsolation = useCallback(() => {
+    mutateActiveBoard((b) => {
+      if (!b.isolatedLayerState) return b;
+      const { previousVisibility, previousGroupVisibility } = b.isolatedLayerState;
+      return {
+        ...b,
+        isolatedLayerState: undefined,
+        layers: b.layers.map((l) => ({
+          ...l,
+          visible: previousVisibility[l.id] ?? true,
+        })),
+        ...(b.layerGroups
+          ? {
+              layerGroups: b.layerGroups.map((g) => ({
+                ...g,
+                visible: previousGroupVisibility?.[g.id] ?? g.visible,
+              })),
+            }
+          : {}),
+      };
+    });
+  }, [mutateActiveBoard]);
+
+  const handleIsolateLayer = useCallback(
+    (layerId: string) => {
+      const curBoard = activeBoardRef.current;
+      if (curBoard.isolatedLayerState?.targetLayerId === layerId) {
+        handleRestoreIsolation();
+        return;
+      }
+      const target = curBoard.layers.find((l) => l.id === layerId);
+      if (!target) return;
+      mutateActiveBoard((b) => {
+        const existingIso = b.isolatedLayerState;
+        const previousVisibility: Record<string, boolean> = existingIso
+          ? existingIso.previousVisibility
+          : Object.fromEntries(b.layers.map((l) => [l.id, l.visible]));
+        const previousGroupVisibility: Record<string, boolean> | undefined = existingIso
+          ? existingIso.previousGroupVisibility
+          : b.layerGroups
+          ? Object.fromEntries(b.layerGroups.map((g) => [g.id, g.visible]))
+          : undefined;
+        const tLayer = b.layers.find((l) => l.id === layerId);
+        return {
+          ...b,
+          activeLayerId: layerId,
+          isolatedLayerState: {
+            targetLayerId: layerId,
+            previousVisibility,
+            ...(previousGroupVisibility ? { previousGroupVisibility } : {}),
+          },
+          layers: b.layers.map((l) => ({
+            ...l,
+            visible: l.id === layerId,
+          })),
+          ...(b.layerGroups && tLayer?.groupId
+            ? {
+                layerGroups: b.layerGroups.map((g) =>
+                  g.id === tLayer.groupId ? { ...g, visible: true } : g
+                ),
+              }
+            : {}),
+        };
+      });
+      const keepIds = new Set(
+        curBoard.objects.filter((o) => o.layerId === layerId).map((o) => o.id)
+      );
+      setSelectedIds((prev) => prev.filter((id) => keepIds.has(id)));
+      setNoticeToast(`Capa "${target.name}" aislada.`);
+    },
+    [handleRestoreIsolation, mutateActiveBoard]
+  );
+
+  const handleShowAllLayers = useCallback(() => {
+    mutateActiveBoard((b) => ({
+      ...b,
+      isolatedLayerState: undefined,
+      layers: b.layers.map((l) => ({ ...l, visible: true })),
+      ...(b.layerGroups
+        ? { layerGroups: b.layerGroups.map((g) => ({ ...g, visible: true })) }
+        : {}),
+    }));
+  }, [mutateActiveBoard]);
+
+  const handleSetAllLayersLocked = useCallback(
+    (locked: boolean) => {
+      mutateActiveBoard((b) => ({
+        ...b,
+        layers: b.layers.map((l) => ({ ...l, locked })),
+      }));
+      if (locked) {
+        setSelectedIds([]);
+      }
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleSelectLayerObjects = useCallback((layerId: string) => {
+    const curBoard = activeBoardRef.current;
+    const { layerMap } = buildEffectiveLayerMap(curBoard);
+    const info = layerMap.get(layerId);
+    if (!info || !info.effectiveVisible || info.effectiveLocked) {
+      setNoticeToast('La capa está oculta o bloqueada; no es posible seleccionar sus elementos.');
+      return;
+    }
+    const ids = curBoard.objects
+      .filter((o) => o.layerId === layerId && !o.locked)
+      .map((o) => o.id);
+    setSelectedIds(ids);
+    if (ids.length === 0) {
+      setNoticeToast(`La capa "${info.layer.name}" no tiene elementos desbloqueados.`);
+    }
+  }, []);
+
+  const handleAssignObjectsToLayer = useCallback(
+    (layerId: string) => {
+      if (selectedIds.length === 0) return;
+      const curBoard = activeBoardRef.current;
+      const { layerMap } = buildEffectiveLayerMap(curBoard);
+      const movableIds = selectedObjects
+        .filter((o) => !isObjectEffectivelyLocked(o, layerMap))
+        .map((o) => o.id);
+      if (movableIds.length === 0) return;
+      handleUpdateObjects(movableIds, (o) => ({ ...o, layerId }), true);
+      const targetInfo = layerMap.get(layerId);
+      if (targetInfo && (!targetInfo.effectiveVisible || targetInfo.effectiveLocked)) {
+        const movedSet = new Set(movableIds);
+        setSelectedIds((prev) => prev.filter((id) => !movedSet.has(id)));
+      }
+    },
+    [handleUpdateObjects, selectedIds.length, selectedObjects]
+  );
+
+  const handleGroupCreate = useCallback(
+    (name?: string, layerIds?: string[]) => {
+      mutateActiveBoard((b) => {
+        const existingGroups = b.layerGroups || [];
+        const newGroup: LayerGroup = {
+          id: uid('lgrp'),
+          name: getNextUniqueGroupName(existingGroups, name || 'Grupo'),
+          visible: true,
+          locked: false,
+          collapsed: false,
+        };
+        const moveSet = new Set(layerIds || []);
+        return {
+          ...b,
+          layerGroups: [...existingGroups, newGroup],
+          layers:
+            moveSet.size > 0
+              ? b.layers.map((l) => (moveSet.has(l.id) ? { ...l, groupId: newGroup.id } : l))
+              : b.layers,
+        };
+      });
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleGroupUpdate = useCallback(
+    (groupId: string, patch: Partial<LayerGroup>) => {
+      let duplicateBlocked = false;
+      mutateActiveBoard((b) => {
+        const existing = b.layerGroups || [];
+        const target = existing.find((g) => g.id === groupId);
+        if (!target) return b;
+        const nextPatch: Partial<LayerGroup> = { ...patch };
+        if (nextPatch.name !== undefined) {
+          const clean = normalizeLayerName(nextPatch.name);
+          if (!clean || isDuplicateLayerGroupName(existing, clean, groupId)) {
+            duplicateBlocked = true;
+            return b;
+          }
+          nextPatch.name = clean;
+        }
+        return {
+          ...b,
+          layerGroups: existing.map((g) => (g.id === groupId ? { ...g, ...nextPatch } : g)),
+        };
+      });
+      if (duplicateBlocked) {
+        setNoticeToast('Ya existe un grupo de capas con ese nombre.');
+        return;
+      }
+      if (patch.visible === false || patch.locked === true) {
+        const curBoard = activeBoardRef.current;
+        const memberLayerIds = new Set(
+          curBoard.layers.filter((l) => l.groupId === groupId).map((l) => l.id)
+        );
+        if (memberLayerIds.size > 0) {
+          const objIds = new Set(
+            curBoard.objects.filter((o) => memberLayerIds.has(o.layerId)).map((o) => o.id)
+          );
+          if (objIds.size > 0) {
+            setSelectedIds((prev) => prev.filter((id) => !objIds.has(id)));
+          }
+        }
+      }
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleGroupDelete = useCallback(
+    (groupId: string) => {
+      mutateActiveBoard((b) => {
+        const remaining = (b.layerGroups || []).filter((g) => g.id !== groupId);
+        return {
+          ...b,
+          layerGroups: remaining.length > 0 ? remaining : undefined,
+          layers: b.layers.map((l) =>
+            l.groupId === groupId ? { ...l, groupId: undefined } : l
+          ),
+        };
+      });
+    },
+    [mutateActiveBoard]
+  );
+
+  const handleMoveLayersToGroup = useCallback(
+    (layerIds: string[], groupId: string | undefined) => {
+      if (layerIds.length === 0) return;
+      const idSet = new Set(layerIds);
+      mutateActiveBoard((b) => {
+        const validGroupId =
+          groupId && b.layerGroups?.some((g) => g.id === groupId) ? groupId : undefined;
+        return {
+          ...b,
+          layers: b.layers.map((l) =>
+            idSet.has(l.id) ? { ...l, groupId: validGroupId } : l
+          ),
+        };
+      });
+    },
+    [mutateActiveBoard]
   );
 
   const contextActions: CanvasContextActions = useMemo(
@@ -5044,54 +6183,62 @@ export default function App() {
       },
       onSetCommonColor: (color: string) => {
         if (selectedIds.length === 0) return;
+        const { layerMap } = buildEffectiveLayerMap(activeBoardRef.current);
         handleUpdateObjects(
           selectedIds,
           (o) => {
-            if (o.locked) return o;
-            if (o.type === 'text') {
+            if (isObjectEffectivelyLocked(o, layerMap)) return o;
+            const nextObj = clearObjectByLayerFlag(o, 'color');
+            if (nextObj.type === 'text') {
               return syncTextObjectFromParagraphs(
-                o,
+                nextObj,
                 applyStyleToAllParagraphs(
-                  ensureTextParagraphs(o),
+                  ensureTextParagraphs(nextObj),
                   { color },
-                  getDefaultRunStyle(o)
+                  getDefaultRunStyle(nextObj)
                 )
               );
             }
-            if (o.type === 'stroke' || o.type === 'equation') {
-              return { ...o, color };
+            if (nextObj.type === 'stroke' || nextObj.type === 'equation') {
+              return { ...nextObj, color };
             }
             // V1.11.8-17: DimensionObject usa strokeColor y textColor
-            if (o.type === 'dimension') {
-              return { ...o, strokeColor: color, textColor: color };
+            if (nextObj.type === 'dimension') {
+              return { ...nextObj, strokeColor: color, textColor: color };
             }
-            if (o.type === 'shape' || o.type === 'line') {
-              return { ...o, strokeColor: color };
+            if (nextObj.type === 'shape' || nextObj.type === 'line') {
+              return { ...nextObj, strokeColor: color };
             }
-            if (o.type === 'sticky') {
-              return { ...o, textColor: color };
+            if (nextObj.type === 'sticky') {
+              return { ...nextObj, textColor: color };
             }
-            return o;
+            return nextObj;
           },
           true
         );
       },
       onSetCommonStrokeWidth: (width: number) => {
         if (selectedIds.length === 0) return;
+        const { layerMap } = buildEffectiveLayerMap(activeBoardRef.current);
         handleUpdateObjects(
           selectedIds,
           (o) => {
-            if (o.locked) return o;
-            if (o.type === 'stroke' || o.type === 'shape' || o.type === 'line') {
-              return { ...o, strokeWidth: width };
+            if (isObjectEffectivelyLocked(o, layerMap)) return o;
+            const nextObj = clearObjectByLayerFlag(o, 'strokeWidth');
+            if (nextObj.type === 'stroke' || nextObj.type === 'shape' || nextObj.type === 'line') {
+              return { ...nextObj, strokeWidth: width };
             }
-            return o;
+            return nextObj;
           },
           true
         );
       },
       onGroup: handleGroup,
       onUngroup: handleUngroup,
+      hasMatrixSelection: Boolean(selectedMatrixGroup?.matrix),
+      onEditMatrix: selectedMatrixGroup?.matrix
+        ? () => openMatrixModalForGroup(selectedMatrixGroup.id, selectedMatrixGroup.matrix!.kind)
+        : undefined,
       onSaveAsBlock: handleOpenSaveBlockModal,
       onAlign: handleAlign,
       onDistribute: handleDistribute,
@@ -5141,12 +6288,16 @@ export default function App() {
       onToggleBottomBars: () => setBottomBarsCollapsed((v) => !v),
       onToggleAutoTransparentPanels: () => setAutoTransparentPanels((v) => !v),
       onToggleCleanWorkMode: () => setCleanWorkMode((v) => !v),
+      onAssignToLayer: handleAssignObjectsToLayer,
+      onIsolateLayer: handleIsolateLayer,
+      onRestoreLayerIsolation: handleRestoreIsolation,
     }),
     [
       activeBoard.snapToGrid,
       cadConfig,
       handleAlign,
       handleAlignEndpoints,
+      handleAssignObjectsToLayer,
       handleCadStartCommand,
       handleCopy,
       handleCreatePolylineFromSelection,
@@ -5159,12 +6310,16 @@ export default function App() {
       handleInsertStickyObject,
       handleInsertTable,
       handleInsertTextObject,
+      handleIsolateLayer,
       handleJoinSegments,
       handleOpenSaveBlockModal,
+      handleRestoreIsolation,
       handleUngroup,
       handleUpdateObjects,
       mutateActiveBoard,
+      openMatrixModalForGroup,
       selectedIds,
+      selectedMatrixGroup,
       selectedObjects,
       startLiveEquation,
       toggleGridVisible,
@@ -5292,6 +6447,17 @@ export default function App() {
           onSelectLineVariant={handleSelectLineVariant}
           pendingMarkerKind={pendingMarkerKind}
           onSelectPendingMarker={handleSelectPendingMarker}
+          layers={activeBoard.layers}
+          layerGroups={activeBoard.layerGroups}
+          activeLayerId={activeBoard.activeLayerId}
+          isolatedLayerState={activeBoard.isolatedLayerState}
+          defaultInk={activeBoardDefaultInk}
+          onSelectLayer={handleLayerSelect}
+          onUpdateLayer={handleLayerUpdate}
+          onAddLayer={() => handleLayerAdd()}
+          onIsolateLayer={handleIsolateLayer}
+          onRestoreLayerIsolation={handleRestoreIsolation}
+          onOpenLayerManager={() => setShowLayerManagerModal(true)}
         />
       )}
 
@@ -5551,6 +6717,7 @@ export default function App() {
                     bold: false,
                     italic: false,
                     underline: false,
+                    strikethrough: false,
                     align: 'left' as const,
                     listStyle: 'none' as const,
                     verticalAlign: 'top' as const,
@@ -5574,7 +6741,8 @@ export default function App() {
               editingEquation ||
                 (inlineRibbonEquation && activeInlineEquation) ||
                 editingText ||
-                activeTableMeta
+                activeTableMeta ||
+                fillRibbonState
             );
             if (!showTopRibbon) return null;
 
@@ -5861,6 +7029,7 @@ export default function App() {
                                   bold: richTextSummary.bold,
                                   italic: richTextSummary.italic,
                                   underline: richTextSummary.underline,
+                                  strikethrough: richTextSummary.strikethrough,
                                   align: richTextSummary.align,
                                   listStyle: richTextSummary.listStyle,
                                   color: richTextSummary.color,
@@ -5892,6 +7061,13 @@ export default function App() {
                             )
                           }
                           onSelectMatches={(matches) => pushTableSelectionSync(safeTbl.id, matches)}
+                          onSelectCellRange={(coords) => pushTableSelectionSync(safeTbl.id, coords)}
+                          onSetZoomPercent={(pct) => {
+                            const targetZoom = Math.max(0.12, Math.min(6, pct / 100));
+                            const curZoom = Math.max(0.12, activeBoard.viewport.zoom);
+                            zoomBy(targetZoom / curZoom);
+                          }}
+                          onZoomReset={zoomReset}
                           onCommitCellFormulaOrValue={(r, c, rawValue) => {
                             handleUpdateObjects(
                               [safeTbl.id],
@@ -5909,17 +7085,19 @@ export default function App() {
                           }}
                           onInsertRow={(where) => {
                             const idx = where === 'above' ? minRow : maxRow + 1;
+                            const refIdx = where === 'above' ? minRow : maxRow;
                             handleUpdateObjects(
                               [safeTbl.id],
-                              (o) => addTableRow(o as TableObject, idx),
+                              (o) => addTableRow(o as TableObject, idx, { refIndex: refIdx }),
                               true
                             );
                           }}
                           onInsertCol={(where) => {
                             const idx = where === 'left' ? minCol : maxCol + 1;
+                            const refIdx = where === 'left' ? minCol : maxCol;
                             handleUpdateObjects(
                               [safeTbl.id],
-                              (o) => addTableCol(o as TableObject, idx),
+                              (o) => addTableCol(o as TableObject, idx, { refIndex: refIdx }),
                               true
                             );
                           }}
@@ -5959,6 +7137,20 @@ export default function App() {
                               true
                             )
                           }
+                          onSetColsWidth={(colIndices, widthPx) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => setTableColsWidth(o as TableObject, colIndices, widthPx),
+                              true
+                            )
+                          }
+                          onSetRowsHeight={(rowIndices, heightPx) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => setTableRowsHeight(o as TableObject, rowIndices, heightPx),
+                              true
+                            )
+                          }
                           onAutoFitCol={(colIdx) =>
                             handleUpdateObjects(
                               [safeTbl.id],
@@ -5970,6 +7162,20 @@ export default function App() {
                             handleUpdateObjects(
                               [safeTbl.id],
                               (o) => autoFitTableRowHeight(o as TableObject, rowIdx),
+                              true
+                            )
+                          }
+                          onAutoFitAll={() =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => autoFitAllTableColsAndRows(o as TableObject),
+                              true
+                            )
+                          }
+                          onSetAutoFitContent={(enabled) =>
+                            handleUpdateObjects(
+                              [safeTbl.id],
+                              (o) => setTableAutoFitContent(o as TableObject, enabled),
                               true
                             )
                           }
@@ -6290,6 +7496,45 @@ export default function App() {
                         />
                       );
                     })()
+                  ) : fillRibbonState ? (
+                    <FillRibbonBar
+                      contextKind={fillRibbonState.contextKind}
+                      applyMode={fillRibbonState.applyMode}
+                      onChangeApplyMode={(mode) => {
+                        setFillOpenContourNotice(false);
+                        setToolOptions((prev) => ({ ...prev, fillApplyMode: mode }));
+                        if (activeTool !== 'fill') {
+                          fillEditSessionSnapRef.current = null;
+                          setSelectedIds([]);
+                          setActiveTool('fill');
+                        }
+                      }}
+                      config={fillRibbonState.config}
+                      isMixed={fillRibbonState.isMixed}
+                      sendBehindContours={fillRibbonState.sendBehindContours}
+                      onToggleSendBehindContours={handleFillRibbonToggleSendBehind}
+                      hasSelectionToFill={fillRibbonState.hasSelectionToFill}
+                      selectionCount={fillRibbonState.selectionCount}
+                      openContourNotice={
+                        activeTool === 'fill' ? fillOpenContourNotice : false
+                      }
+                      layers={activeBoard.layers}
+                      activeLayerId={
+                        selectedFillObjects[0]?.layerId ?? activeBoard.activeLayerId
+                      }
+                      defaultInk={activeBoardDefaultInk}
+                      customSwatches={settings.customColorSwatches}
+                      onUpdateCustomSwatches={(next) =>
+                        setSettings((s) => ({ ...s, customColorSwatches: next }))
+                      }
+                      onChangeConfig={handleFillRibbonChangeConfig}
+                      onStartPreview={handleFillRibbonStartPreview}
+                      onPreviewConfig={handleFillRibbonPreviewConfig}
+                      onCommitConfig={handleFillRibbonCommitConfig}
+                      onCancelPreview={handleFillRibbonCancelPreview}
+                      onApplyOrFinish={handleFillRibbonApplyOrFinish}
+                      onCancel={handleFillRibbonCancel}
+                    />
                   ) : null}
                 </div>
               </div>
@@ -6321,7 +7566,11 @@ export default function App() {
             equationSelection={equationSelection}
             areaExportMode={areaExportMode}
             arrayPickMode={arrayPickMode}
-            livePathArrayDraft={livePathArrayDraft}
+            livePathArrayDraft={
+              arrayModal.editingGroupId && arrayPickMode !== 'path-draw-line' && arrayPickMode !== 'path-object'
+                ? null
+                : livePathArrayDraft
+            }
             pressureSensitivity={settings.pressureSensitivity}
             stageRef={stageRef}
             onSelectIds={setSelectedIds}
@@ -6362,6 +7611,8 @@ export default function App() {
             onCutSweepStep={handleCutSweepStep}
             onEndCutPass={handleEndCutPass}
             onUpdateToolOptions={(patch) => setToolOptions((prev) => ({ ...prev, ...patch }))}
+            onApplySelectionFill={() => handleFillClosedSelection(true)}
+            onFillOpenNoticeChange={setFillOpenContourNotice}
             onCursorMove={handleCanvasCursorMove}
             onInteractionActiveChange={handleCanvasInteractionActiveChange}
             onCanvasPointerActivity={setPointerOverCanvas}
@@ -6375,18 +7626,59 @@ export default function App() {
             cadSession={cadSession}
             onCadPickPoint={handleCadPickPoint}
             onArrayPickCanvas={(worldPt, pickedObjId) => {
+              const inspGroupId = matrixInspectorPickGroupIdRef.current;
+              const inspGroup = inspGroupId
+                ? ensureGroupsArray(activeBoard.groups).find((g) => g.id === inspGroupId) ?? null
+                : null;
               if (arrayPickMode === 'polar-center') {
-                setPickedPolarCenterWorld(worldPt);
+                if (inspGroup?.matrix?.polar) {
+                  matrixInspectorPickGroupIdRef.current = null;
+                  handleUpdateMatrixGroup(
+                    inspGroup.id,
+                    { kind: 'polar', polar: { ...inspGroup.matrix.polar, centerWorld: worldPt } },
+                    true
+                  );
+                } else {
+                  setPickedPolarCenterWorld(worldPt);
+                }
                 setArrayPickMode(null);
               } else if (arrayPickMode === 'path-base-point') {
-                setPickedPathBasePointWorld(worldPt);
+                if (inspGroup?.matrix?.path) {
+                  matrixInspectorPickGroupIdRef.current = null;
+                  handleUpdateMatrixGroup(
+                    inspGroup.id,
+                    {
+                      kind: 'path',
+                      path: {
+                        ...inspGroup.matrix.path,
+                        basePointMode: 'custom',
+                        customBasePointWorld: worldPt,
+                      },
+                    },
+                    true
+                  );
+                } else {
+                  setPickedPathBasePointWorld(worldPt);
+                }
                 setArrayPickMode(null);
               } else if (arrayPickMode === 'path-object') {
                 const isPath =
                   pickedObjId &&
                   candidateArrayPaths.some((p) => p.id === pickedObjId);
                 if (isPath && pickedObjId) {
-                  setPickedPathId(pickedObjId);
+                  if (inspGroup?.matrix?.path) {
+                    matrixInspectorPickGroupIdRef.current = null;
+                    handleUpdateMatrixGroup(
+                      inspGroup.id,
+                      {
+                        kind: 'path',
+                        path: { ...inspGroup.matrix.path, pathObjectId: pickedObjId },
+                      },
+                      true
+                    );
+                  } else {
+                    setPickedPathId(pickedObjId);
+                  }
                   setArrayPickMode(null);
                 } else {
                   setErrorToast(
@@ -6395,6 +7687,77 @@ export default function App() {
                 }
               }
             }}
+            onCompleteArrayDrawPathLine={(p1, p2) => {
+              const curBoard = activeBoardRef.current;
+              const byLayer = getEffectiveToolByLayer(toolOptions);
+              const strokeColor =
+                byLayer.color && activeBoardLayer
+                  ? resolveLayerDisplayColor(activeBoardLayer, activeBoardDefaultInk)
+                  : toolOptions.shapeStrokeColor || activeBoardDefaultInk;
+              const minX = Math.min(p1.x, p2.x);
+              const minY = Math.min(p1.y, p2.y);
+              const maxZ = curBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0);
+              const lineObj: LineObject = {
+                id: uid('ln'),
+                type: 'line',
+                layerId: curBoard.activeLayerId,
+                x: minX,
+                y: minY,
+                width: Math.max(1, Math.abs(p2.x - p1.x)),
+                height: Math.max(1, Math.abs(p2.y - p1.y)),
+                rotation: 0,
+                opacity: byLayer.opacity && activeBoardLayer ? resolveLayerOpacity(activeBoardLayer) : 1,
+                locked: false,
+                zIndex: maxZ + 1,
+                lineKind: 'line',
+                strokeColor,
+                strokeWidth: 2,
+                strokeStyle: 'solid',
+                startCap: 'none',
+                endCap: 'none',
+                startPoint: { x: p1.x - minX, y: p1.y - minY },
+                endPoint: { x: p2.x - minX, y: p2.y - minY },
+                byLayer: { color: byLayer.color, opacity: byLayer.opacity },
+              };
+              const inspGroupId = matrixInspectorPickGroupIdRef.current;
+              matrixInspectorPickGroupIdRef.current = null;
+              pushHistory(curBoard.objects, curBoard.groups);
+              const targetEditGroupId = inspGroupId || arrayModal.editingGroupId || null;
+              mutateActiveBoard((b) => {
+                const nextObjs = [...b.objects, lineObj];
+                const curGroups = ensureGroupsArray(b.groups);
+                const editGrp = targetEditGroupId
+                  ? curGroups.find((g) => g.id === targetEditGroupId) ?? null
+                  : null;
+                if (editGrp?.matrix?.path) {
+                  const res = updateParametricMatrixGroup(
+                    editGrp.id,
+                    nextObjs,
+                    curGroups,
+                    {
+                      kind: 'path',
+                      path: { ...editGrp.matrix.path, pathObjectId: lineObj.id },
+                    },
+                    cadConfig,
+                    b.activeLayerId
+                  );
+                  if (!res.error) {
+                    return {
+                      ...b,
+                      objects: recomputeAssociativeDimensions(res.objects, cadConfig),
+                      groups: res.groups,
+                    };
+                  }
+                }
+                return {
+                  ...b,
+                  objects: nextObjs,
+                };
+              });
+              setPickedPathId(lineObj.id);
+              setArrayPickMode(null);
+            }}
+            onFinishArraySelectObjects={() => setArrayPickMode(null)}
             onCadQuickStart={handleCadQuickStart}
             onCadFinishSession={handleCadFinishSession}
             onCadCancelSession={handleCadCancelSession}
@@ -6444,12 +7807,12 @@ export default function App() {
               showSettingsModal ||
                 showExportModal ||
                 showProjectManager ||
+                showLayerManagerModal ||
                 newBoardModal.open ||
                 saveBlockModal.open ||
                 equationModal.open ||
                 inlineTextEquationModal ||
                 graphModal.open ||
-                arrayModal.open ||
                 deleteSheetConfirm ||
                 quickCmdOpen
             )}
@@ -6514,11 +7877,45 @@ export default function App() {
                 : null;
             const statusSelectedCells: TableCellCoord[] =
               storedSel.length > 0 ? storedSel : editCoord ? [editCoord] : [];
+            const boardTables = activeBoard.objects.filter(
+              (o): o is TableObject => o.type === 'table'
+            );
             return (
               <TableStatusBar
                 table={safeTbl}
                 selectedCells={statusSelectedCells}
                 zoomPercent={Math.round(activeBoard.viewport.zoom * 100)}
+                tables={boardTables}
+                onSelectTable={(tblId) => {
+                  const targetTbl = boardTables.find((t) => t.id === tblId);
+                  handleSetEditingTableCell(null, null);
+                  setSelectedIds([tblId]);
+                  if (targetTbl) {
+                    const rect = stageRef.current?.getBoundingClientRect();
+                    const viewW = rect?.width ?? 900;
+                    const viewH = rect?.height ?? 600;
+                    const z = Math.max(0.12, activeBoard.viewport.zoom);
+                    const cx = targetTbl.x + targetTbl.width / 2;
+                    const cy = targetTbl.y + targetTbl.height / 2;
+                    const sx = cx * z + activeBoard.viewport.panX;
+                    const sy = cy * z + activeBoard.viewport.panY;
+                    if (sx < 60 || sx > viewW - 60 || sy < 60 || sy > viewH - 60) {
+                      mutateActiveBoard(
+                        (b) => ({
+                          ...b,
+                          viewport: {
+                            ...b.viewport,
+                            panX: viewW / 2 - cx * z,
+                            panY: viewH / 2 - cy * z,
+                          },
+                        }),
+                        false,
+                        { persistViewport: true }
+                      );
+                    }
+                  }
+                }}
+                onCreateNewTable={(rows, cols) => handleInsertTable(rows, cols, 'center')}
               />
             );
           })()}
@@ -6700,6 +8097,12 @@ export default function App() {
               onSelectGroup={handleSelectGroup}
               onAddSelectionToGroup={handleAddSelectionToGroup}
               onRemoveFromGroup={handleRemoveFromGroup}
+              onUpdateMatrixGroup={handleUpdateMatrixGroup}
+              onOpenMatrixModal={openMatrixModalForGroup}
+              onRequestMatrixPick={(groupId, mode) => {
+                matrixInspectorPickGroupIdRef.current = groupId;
+                setArrayPickMode(mode);
+              }}
               onZOrder={handleZOrder}
               onAlign={handleAlign}
               onDistribute={handleDistribute}
@@ -6722,45 +8125,27 @@ export default function App() {
                 setActiveTool('select');
               }}
               onOpenGraphEditor={(gr) => setGraphModal({ open: true, editing: gr })}
-              onLayerAdd={() => {
-                const newLayer: Layer = {
-                  id: uid('layer'),
-                  name: `Capa ${activeBoard.layers.length + 1}`,
-                  visible: true,
-                  locked: false,
-                };
-                mutateActiveBoard((b) => ({
-                  ...b,
-                  layers: [...b.layers, newLayer],
-                  activeLayerId: newLayer.id,
-                }));
-              }}
-              onLayerUpdate={(layerId, patch) => {
-                mutateActiveBoard((b) => ({
-                  ...b,
-                  layers: b.layers.map((l) => (l.id === layerId ? { ...l, ...patch } : l)),
-                }));
-              }}
-              onLayerDelete={(layerId) => {
-                if (activeBoard.layers.length <= 1) return;
-                const remaining = activeBoard.layers.filter((l) => l.id !== layerId);
-                const fallbackId = remaining[0].id;
-                pushHistory(activeBoard.objects, activeBoard.groups);
-                mutateActiveBoard((b) => ({
-                  ...b,
-                  layers: remaining,
-                  activeLayerId: b.activeLayerId === layerId ? fallbackId : b.activeLayerId,
-                  objects: b.objects.map((o) =>
-                    o.layerId === layerId ? { ...o, layerId: fallbackId } : o
-                  ),
-                }));
-              }}
-              onLayerSelect={(layerId) =>
-                mutateActiveBoard((b) => ({ ...b, activeLayerId: layerId }), false)
-              }
-              onAssignToLayer={(layerId) => {
-                handleUpdateObjects(selectedIds, (o) => ({ ...o, layerId }), true);
-              }}
+              onLayerAdd={handleLayerAdd}
+              onLayerUpdate={handleLayerUpdate}
+              onLayerDelete={handleLayerDelete}
+              onLayerSelect={handleLayerSelect}
+              onAssignToLayer={handleAssignObjectsToLayer}
+              onOpenLayerManager={() => setShowLayerManagerModal(true)}
+              onDuplicateLayer={handleDuplicateLayer}
+              onReorderLayer={handleReorderLayer}
+              onMoveLayerToIndex={handleMoveLayerToIndex}
+              onBatchLayerUpdate={handleBatchLayerUpdate}
+              onBatchLayerDelete={handleBatchLayerDelete}
+              onBatchDuplicateLayers={handleBatchDuplicateLayers}
+              onIsolateLayer={handleIsolateLayer}
+              onRestoreIsolation={handleRestoreIsolation}
+              onShowAllLayers={handleShowAllLayers}
+              onSetAllLayersLocked={handleSetAllLayersLocked}
+              onSelectLayerObjects={handleSelectLayerObjects}
+              onGroupCreate={handleGroupCreate}
+              onGroupUpdate={handleGroupUpdate}
+              onGroupDelete={handleGroupDelete}
+              onMoveLayersToGroup={handleMoveLayersToGroup}
             />
           </div>
         )}
@@ -6882,19 +8267,25 @@ export default function App() {
                 );
               } else {
                 const center = getViewportCenterWorld();
+                const byLayer = getEffectiveToolByLayer(toolOptions);
+                const effOpacity =
+                  byLayer.opacity && activeBoardLayer
+                    ? resolveLayerOpacity(activeBoardLayer)
+                    : 1;
                 const newEq: EquationObject = {
                   id: uid('eq'),
                   type: 'equation',
                   layerId: activeBoard.activeLayerId,
-                  x: center.x - 170,
-                  y: center.y - 45,
-                  width: 340,
-                  height: 90,
+                  x: center.x - 40,
+                  y: center.y - 16,
+                  width: 80,
+                  height: 32,
                   rotation: 0,
-                  opacity: 1,
+                  opacity: effOpacity,
                   locked: false,
                   zIndex: activeBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1,
                   ...data,
+                  byLayer: { color: false, opacity: byLayer.opacity },
                 };
                 handleAddObject(newEq);
                 setSelectedIds([newEq.id]);
@@ -7083,133 +8474,137 @@ export default function App() {
           />
         )}
 
-        {arrayModal.open && !arrayPickMode && (
-          <ArrayModal
-            open={true}
-            kind={arrayModal.kind}
-            selectedCount={selectedIds.length}
-            selectionCenterWorld={selectionCenterWorld}
-            cadConfig={cadConfig}
-            candidatePaths={candidateArrayPaths}
-            pickedCenterWorld={pickedPolarCenterWorld}
-            pickedPathId={pickedPathId}
-            pickedPathBasePointWorld={pickedPathBasePointWorld}
-            initialPathDraft={
-              livePathArrayDraft ??
-              (cadSession.activeCommand === 'array-path' ? cadSession.pathArray : null)
-            }
-            onChangeKind={(k) => {
-              if (k !== 'path') setLivePathArrayDraft(null);
-              setArrayModal({ open: true, kind: k });
-            }}
-            onRequestPickPolarCenter={() => setArrayPickMode('polar-center')}
-            onRequestPickPathObject={() => setArrayPickMode('path-object')}
-            onRequestPickPathBasePoint={() => setArrayPickMode('path-base-point')}
-            onPathDraftChange={setLivePathArrayDraft}
-            onClose={() => {
-              setArrayPickMode(null);
-              setLivePathArrayDraft(null);
-              setArrayModal({ open: false, kind: 'rect' });
-            }}
-            onSubmit={(payload: ArrayModalSubmitPayload) => {
-              const maxZ = activeBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0);
-              const curGroups = ensureGroupsArray(activeBoard.groups);
-              let res: {
-                addObjects: CanvasObject[];
-                addGroups: GroupRecord[];
-                createdIds: string[];
-                error?: string;
-              } = { addObjects: [], addGroups: [], createdIds: [] };
+        {arrayModal.open && (() => {
+          const editingMatrixGroup = arrayModal.editingGroupId
+            ? ensureGroupsArray(activeBoard.groups).find(
+                (g) => g.id === arrayModal.editingGroupId
+              ) ?? null
+            : null;
+          return (
+            <div className={arrayPickMode ? 'hidden' : undefined}>
+              <ArrayModal
+                open={true}
+                kind={arrayModal.kind}
+                selectedCount={selectedIds.length}
+                selectionCenterWorld={selectionCenterWorld}
+                cadConfig={cadConfig}
+                candidatePaths={candidateArrayPaths}
+                editingGroup={editingMatrixGroup}
+                pickedCenterWorld={pickedPolarCenterWorld}
+                pickedPathId={pickedPathId}
+                pickedPathBasePointWorld={pickedPathBasePointWorld}
+                initialPathDraft={
+                  livePathArrayDraft ??
+                  (cadSession.activeCommand === 'array-path' ? cadSession.pathArray : null)
+                }
+                onChangeKind={(k) => {
+                  if (k !== 'path') setLivePathArrayDraft(null);
+                  setArrayModal((prev) => ({ ...prev, kind: k }));
+                }}
+                onRequestPickPolarCenter={() => {
+                  matrixInspectorPickGroupIdRef.current = null;
+                  setArrayPickMode('polar-center');
+                }}
+                onRequestPickPathObject={() => {
+                  matrixInspectorPickGroupIdRef.current = null;
+                  setArrayPickMode('path-object');
+                }}
+                onRequestDrawPathLine={() => {
+                  matrixInspectorPickGroupIdRef.current = null;
+                  setArrayPickMode('path-draw-line');
+                }}
+                onRequestPickPathBasePoint={() => {
+                  matrixInspectorPickGroupIdRef.current = null;
+                  setArrayPickMode('path-base-point');
+                }}
+                onRequestSelectObjects={() => {
+                  matrixInspectorPickGroupIdRef.current = null;
+                  setActiveTool('select');
+                  setArrayPickMode('select-objects');
+                }}
+                onPathDraftChange={setLivePathArrayDraft}
+                onLiveUpdateMatrix={(groupId, payload) => {
+                  const shouldPush = !matrixModalEditSnapSavedRef.current;
+                  const ok = handleUpdateMatrixGroup(
+                    groupId,
+                    payloadToParametricParams(payload),
+                    shouldPush
+                  );
+                  if (ok && shouldPush) {
+                    matrixModalEditSnapSavedRef.current = true;
+                  }
+                }}
+                onUngroupMatrix={handleUngroupMatrixGroup}
+                onClose={() => {
+                  setArrayPickMode(null);
+                  setLivePathArrayDraft(null);
+                  matrixModalEditSnapSavedRef.current = false;
+                  setArrayModal({ open: false, kind: 'rect', editingGroupId: null });
+                }}
+                onSubmit={(payload: ArrayModalSubmitPayload) => {
+                  if (editingMatrixGroup?.matrix) {
+                    const shouldPush = !matrixModalEditSnapSavedRef.current;
+                    handleUpdateMatrixGroup(
+                      editingMatrixGroup.id,
+                      payloadToParametricParams(payload),
+                      shouldPush
+                    );
+                    setArrayPickMode(null);
+                    setLivePathArrayDraft(null);
+                    matrixModalEditSnapSavedRef.current = false;
+                    setArrayModal({ open: false, kind: 'rect', editingGroupId: null });
+                    setCadSession((prev) => ({
+                      ...prev,
+                      statusMessage: 'Matriz paramétrica actualizada',
+                    }));
+                    return;
+                  }
 
-              if (payload.kind === 'rect') {
-                res = generateRectangularArray(
-                  selectedObjects,
-                  curGroups,
-                  {
-                    rows: payload.rows,
-                    cols: payload.cols,
-                    dxWorld: payload.dxWorld,
-                    dyWorld: payload.dyWorld,
-                  },
-                  activeBoard.activeLayerId,
-                  maxZ + 1
-                );
-              } else if (payload.kind === 'polar') {
-                res = generatePolarArray(
-                  selectedObjects,
-                  curGroups,
-                  {
-                    centerWorld: payload.centerWorld,
-                    count: payload.polarCount,
-                    totalAngleDeg: payload.totalAngleDeg,
-                    rotateItems: payload.rotateItems,
-                  },
-                  cadConfig,
-                  activeBoard.activeLayerId,
-                  maxZ + 1
-                );
-              } else if (payload.kind === 'path') {
-                const pathObj = activeBoard.objects.find((o) => o.id === payload.pathId);
-                if (!pathObj) {
-                  res = {
-                    addObjects: [],
-                    addGroups: [],
-                    createdIds: [],
-                    error: 'Selecciona un camino válido antes de aplicar la matriz.',
-                  };
-                } else {
-                  res = generatePathArray(
+                  const curBoard = activeBoardRef.current;
+                  const maxZ = curBoard.objects.reduce((m, o) => Math.max(m, o.zIndex), 0);
+                  const curGroups = ensureGroupsArray(curBoard.groups);
+                  const res = createParametricMatrix(
                     selectedObjects,
+                    curBoard.objects,
                     curGroups,
-                    pathObj,
-                    {
-                      mode: payload.pathMode,
-                      count: payload.pathCount,
-                      spacingWorld: payload.pathSpacingWorld,
-                      alignToPath: payload.alignToPath,
-                      basePointMode: payload.pathBasePointMode,
-                      basePointWorld: payload.pathBasePointWorld,
-                      includeOriginalAtStart: payload.includeOriginalAtStart,
-                    },
+                    payloadToParametricParams(payload),
                     cadConfig,
-                    activeBoard.activeLayerId,
+                    curBoard.activeLayerId,
                     maxZ + 1
                   );
-                }
-              }
 
-              if (res.error) {
-                setErrorToast(res.error);
-              } else if (res.createdIds.length > 0) {
-                pushHistory(activeBoard.objects, activeBoard.groups);
-                mutateActiveBoard((b) => ({
-                  ...b,
-                  objects: recomputeAssociativeDimensions(
-                    [...b.objects, ...res.addObjects],
-                    cadConfig
-                  ),
-                  groups: [...ensureGroupsArray(b.groups), ...res.addGroups],
-                }));
-                setSelectedIds(res.createdIds);
-                if (cadSession.activeCommand === 'array-path') {
-                  setCadSession({
-                    ...INITIAL_CAD_SESSION,
-                    statusMessage: `Matriz por camino aplicada (${res.createdIds.length} copia(s))`,
-                  });
-                  setActiveTool('select');
-                } else {
-                  setCadSession((prev) => ({
-                    ...prev,
-                    statusMessage: `Matriz generada (${res.createdIds.length} copia(s))`,
-                  }));
-                }
-              }
-              setArrayPickMode(null);
-              setLivePathArrayDraft(null);
-              setArrayModal({ open: false, kind: 'rect' });
-            }}
-          />
-        )}
+                  if (res.error) {
+                    setErrorToast(res.error);
+                  } else if (res.createdGroup) {
+                    pushHistory(curBoard.objects, curBoard.groups);
+                    mutateActiveBoard((b) => ({
+                      ...b,
+                      objects: recomputeAssociativeDimensions(res.objects, cadConfig),
+                      groups: res.groups,
+                    }));
+                    setSelectedIds(res.selectIds);
+                    if (cadSession.activeCommand === 'array-path') {
+                      setCadSession({
+                        ...INITIAL_CAD_SESSION,
+                        statusMessage: `Matriz por camino agrupada (${res.selectIds.length} elemento(s))`,
+                      });
+                      setActiveTool('select');
+                    } else {
+                      setCadSession((prev) => ({
+                        ...prev,
+                        statusMessage: `${res.createdGroup!.name} creada (${res.selectIds.length} elemento(s) editables)`,
+                      }));
+                    }
+                  }
+                  setArrayPickMode(null);
+                  setLivePathArrayDraft(null);
+                  matrixModalEditSnapSavedRef.current = false;
+                  setArrayModal({ open: false, kind: 'rect', editingGroupId: null });
+                }}
+              />
+            </div>
+          );
+        })()}
 
         {newBoardModal.open && (
           <NewBoardModal
@@ -7304,6 +8699,41 @@ export default function App() {
             cadConfig={cadConfig}
             onSave={handleSaveCustomBlock}
             onClose={() => setSaveBlockModal({ open: false, draft: null })}
+          />
+        )}
+
+        {showLayerManagerModal && (
+          <LayerManagerModal
+            isOpen={showLayerManagerModal}
+            boardName={activeBoard.name}
+            onClose={() => setShowLayerManagerModal(false)}
+            layers={activeBoard.layers}
+            layerGroups={activeBoard.layerGroups}
+            activeLayerId={activeBoard.activeLayerId}
+            isolatedLayerState={activeBoard.isolatedLayerState}
+            objects={activeBoard.objects}
+            selectedObjectIds={selectedIds}
+            defaultInk={activeBoardDefaultInk}
+            onLayerSelect={handleLayerSelect}
+            onLayerAdd={handleLayerAdd}
+            onLayerUpdate={handleLayerUpdate}
+            onLayerDelete={handleLayerDelete}
+            onDuplicateLayer={handleDuplicateLayer}
+            onReorderLayer={handleReorderLayer}
+            onMoveLayerToIndex={handleMoveLayerToIndex}
+            onBatchLayerUpdate={handleBatchLayerUpdate}
+            onBatchLayerDelete={handleBatchLayerDelete}
+            onBatchDuplicateLayers={handleBatchDuplicateLayers}
+            onIsolateLayer={handleIsolateLayer}
+            onRestoreIsolation={handleRestoreIsolation}
+            onShowAllLayers={handleShowAllLayers}
+            onSetAllLayersLocked={handleSetAllLayersLocked}
+            onSelectLayerObjects={handleSelectLayerObjects}
+            onAssignObjectsToLayer={handleAssignObjectsToLayer}
+            onGroupCreate={handleGroupCreate}
+            onGroupUpdate={handleGroupUpdate}
+            onGroupDelete={handleGroupDelete}
+            onMoveLayersToGroup={handleMoveLayersToGroup}
           />
         )}
       </Suspense>

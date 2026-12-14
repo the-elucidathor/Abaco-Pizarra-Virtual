@@ -1,20 +1,28 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
+  Check,
   ChevronDown,
   Crop,
+  Crosshair,
   Download,
+  Eye,
+  EyeOff,
   FileText,
-  FolderOpen,
+  Layers,
+  Lock,
+  Plus,
   Redo2,
   Save,
   Settings,
   Undo2,
+  Unlock,
 } from 'lucide-react';
-import type { BackgroundPattern, ToolId } from '../types/whiteboard';
+import type { BackgroundPattern, Board, Layer, LayerGroup, ToolId } from '../types/whiteboard';
 import type { CadCommandId } from '../types/cad';
 import { LINE_QUICK_VARIANTS, type LineQuickVariantId } from '../utils/lineCaps';
 import { QUICK_MARKER_CATALOG, type QuickMarkerKind } from '../utils/quickMarkers';
+import { buildEffectiveLayerMap, resolveLayerDisplayColor } from '../utils/layerUtils';
 import { APP_VERSION } from '../version';
 
 interface TopBarProps {
@@ -78,9 +86,21 @@ interface TopBarProps {
   // V1.11.10-4: Marcadores rápidos insertables con un clic (sin atajos)
   pendingMarkerKind?: QuickMarkerKind | null;
   onSelectPendingMarker?: (kind: QuickMarkerKind) => void;
+  // V1.11.17: Selector rápido de capas en la barra superior
+  layers?: Layer[];
+  layerGroups?: LayerGroup[];
+  activeLayerId?: string;
+  isolatedLayerState?: Board['isolatedLayerState'];
+  defaultInk?: string;
+  onSelectLayer?: (layerId: string) => void;
+  onUpdateLayer?: (layerId: string, patch: Partial<Layer>) => void;
+  onAddLayer?: () => void;
+  onIsolateLayer?: (layerId: string) => void;
+  onRestoreLayerIsolation?: () => void;
+  onOpenLayerManager?: () => void;
 }
 
-type MenuKey = 'archivo' | 'editar' | 'ver' | 'insertar' | 'herramientas' | null;
+type MenuKey = 'archivo' | 'editar' | 'ver' | 'insertar' | 'herramientas' | 'capa' | null;
 
 // OPT: 2.6 — Evita re-renderizar la barra superior ante movimientos de puntero o cambios de zoom
 export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
@@ -124,14 +144,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
   return (
     <header
       ref={menuContainerRef}
-      className="no-print h-12 px-3 theme-surface border-b flex items-center justify-between gap-4 select-none shrink-0 z-30"
+      className="no-print h-12 px-2.5 xl:px-3 theme-surface border-b flex items-center justify-between gap-2 xl:gap-3 select-none shrink-0 z-30"
     >
       {/* Left: Brand & Project Name + Menus */}
-      <div className="flex items-center gap-3 min-w-0">
+      <div className="flex-1 min-w-0 flex items-center gap-1.5 xl:gap-2">
         <button
           type="button"
           onClick={props.onOpenProjectManager}
-          className="flex items-center gap-2 px-2 py-1 rounded-md hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+          className="flex items-center gap-1.5 px-1.5 py-1 rounded-md hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
           title="Gestor de proyectos locales"
         >
           <span className="w-6 h-6 rounded-md theme-accent-btn text-xs font-bold flex items-center justify-center shrink-0">
@@ -140,12 +160,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
           <span className="text-sm font-bold tracking-tight whitespace-nowrap">
             Ábaco
           </span>
-          <span className="text-[10px] font-mono-tabular opacity-55 whitespace-nowrap">
+          <span className="hidden 2xl:inline text-[10px] font-mono-tabular opacity-55 whitespace-nowrap">
             v{APP_VERSION}
           </span>
         </button>
 
-        <span className="opacity-30">/</span>
+        <span className="hidden sm:inline opacity-30 shrink-0">/</span>
 
         {editingName ? (
           <input
@@ -163,7 +183,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
                 setEditingName(false);
               }
             }}
-            className="top-project-badge-editing px-2.5 py-1.5 text-xs rounded-lg outline-none max-w-[160px] sm:max-w-[220px] xl:max-w-[260px]"
+            className="top-project-badge-editing px-2 py-1 text-xs rounded-lg outline-none min-w-[72px] max-w-[260px] xl:max-w-[300px] 2xl:max-w-[340px] flex-initial"
           />
         ) : (
           <button
@@ -171,7 +191,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
             onClick={() => setEditingName(true)}
             title={`Nombre del proyecto: ${props.projectName} (clic para editar)`}
             aria-label={`Nombre del proyecto: ${props.projectName}. Clic para editar`}
-            className="top-project-badge inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg min-w-0 max-w-[130px] sm:max-w-[200px] xl:max-w-[260px]"
+            className="top-project-badge inline-flex items-center gap-1.5 px-2 py-1 text-xs rounded-lg min-w-0 max-w-[180px] sm:max-w-[240px] xl:max-w-[280px] 2xl:max-w-[340px] flex-initial"
           >
             <FileText className="hidden sm:block w-3.5 h-3.5 shrink-0 top-project-badge-icon" />
             <span className="truncate">{props.projectName}</span>
@@ -179,13 +199,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
         )}
 
         {/* Dropdown Menus */}
-        <nav className="hidden lg:flex items-center gap-0.5 ml-1">
+        <nav className="hidden lg:flex items-center gap-0.5 ml-0.5 shrink-0">
           {/* Archivo */}
           <div className="relative">
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'archivo' ? null : 'archivo')}
-              className={`px-2.5 py-1 text-xs font-medium rounded-md flex items-center gap-1 whitespace-nowrap ${
+              className={`px-1.5 xl:px-2 py-1 text-xs font-medium rounded-md flex items-center gap-0.5 xl:gap-1 whitespace-nowrap ${
                 openMenu === 'archivo'
                   ? 'theme-surface-alt'
                   : 'opacity-85 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10'
@@ -266,7 +286,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'editar' ? null : 'editar')}
-              className={`px-2.5 py-1 text-xs font-medium rounded-md flex items-center gap-1 whitespace-nowrap ${
+              className={`px-1.5 xl:px-2 py-1 text-xs font-medium rounded-md flex items-center gap-0.5 xl:gap-1 whitespace-nowrap ${
                 openMenu === 'editar'
                   ? 'theme-surface-alt'
                   : 'opacity-85 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10'
@@ -333,7 +353,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'ver' ? null : 'ver')}
-              className={`px-2.5 py-1 text-xs font-medium rounded-md flex items-center gap-1 whitespace-nowrap ${
+              className={`px-1.5 xl:px-2 py-1 text-xs font-medium rounded-md flex items-center gap-0.5 xl:gap-1 whitespace-nowrap ${
                 openMenu === 'ver'
                   ? 'theme-surface-alt'
                   : 'opacity-85 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10'
@@ -459,7 +479,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'insertar' ? null : 'insertar')}
-              className={`px-2.5 py-1 text-xs font-medium rounded-md flex items-center gap-1 whitespace-nowrap ${
+              className={`px-1.5 xl:px-2 py-1 text-xs font-medium rounded-md flex items-center gap-0.5 xl:gap-1 whitespace-nowrap ${
                 openMenu === 'insertar'
                   ? 'theme-surface-alt'
                   : 'opacity-85 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10'
@@ -572,7 +592,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === 'herramientas' ? null : 'herramientas')}
-              className={`px-2.5 py-1 text-xs font-medium rounded-md flex items-center gap-1 whitespace-nowrap ${
+              className={`px-1.5 xl:px-2 py-1 text-xs font-medium rounded-md flex items-center gap-0.5 xl:gap-1 whitespace-nowrap ${
                 openMenu === 'herramientas'
                   ? 'theme-surface-alt'
                   : 'opacity-85 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10'
@@ -713,7 +733,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
           <button
             type="button"
             onClick={props.onOpenSettings}
-            className="px-2.5 py-1 text-xs font-medium rounded-md opacity-85 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 whitespace-nowrap"
+            className="px-2 py-1 text-xs font-medium rounded-md opacity-85 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 whitespace-nowrap shrink-0"
           >
             Configuración
           </button>
@@ -721,8 +741,198 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
       </div>
 
       {/* Right: Quick Action Controls */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        <span className="hidden xl:inline text-[11px] opacity-65 mr-1 whitespace-nowrap">
+      <div className="flex items-center gap-1 xl:gap-1.5 shrink-0">
+        {props.layers && props.layers.length > 0 && (() => {
+          const layers = props.layers;
+          const activeLayer =
+            layers.find((l) => l.id === props.activeLayerId) ?? layers[0];
+          const ink = props.defaultInk ?? '#0f172a';
+          const { layerMap } = buildEffectiveLayerMap({
+            layers,
+            layerGroups: props.layerGroups,
+          });
+          const activeColor = resolveLayerDisplayColor(activeLayer, ink);
+          const isIsolated = Boolean(props.isolatedLayerState);
+          return (
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setOpenMenu(openMenu === 'capa' ? null : 'capa')}
+                title={`Capa activa: ${activeLayer.name}${isIsolated ? ' (aislamiento activo)' : ''}`}
+                className="flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium border rounded-lg min-w-0 max-w-[136px] xl:max-w-[186px] 2xl:max-w-[210px] shrink-0 transition-colors"
+                style={{
+                  backgroundColor: isIsolated ? 'var(--ui-accent-soft)' : 'transparent',
+                  borderColor: isIsolated ? 'var(--ui-accent)' : 'var(--ui-border)',
+                  color: isIsolated ? 'var(--ui-accent-text)' : 'var(--ui-text)',
+                }}
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-full border shrink-0"
+                  style={{
+                    backgroundColor: activeColor,
+                    borderColor: 'var(--ui-border)',
+                  }}
+                />
+                <span className="hidden sm:inline min-w-0 truncate">
+                  {activeLayer.name}
+                </span>
+                <ChevronDown className="w-3 h-3 opacity-65 shrink-0" />
+              </button>
+
+              {openMenu === 'capa' && (
+                <div
+                  className="absolute right-0 top-full mt-1 w-72 rounded-xl border shadow-2xl py-1.5 z-50 text-xs"
+                  style={{
+                    backgroundColor: 'var(--ui-surface)',
+                    borderColor: 'var(--ui-border)',
+                    color: 'var(--ui-text)',
+                  }}
+                >
+                  <div
+                    className="px-3 py-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider border-b mb-1"
+                    style={{
+                      color: 'var(--ui-text-muted)',
+                      borderColor: 'var(--ui-border)',
+                    }}
+                  >
+                    <span>Capa activa</span>
+                    {isIsolated && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          runAndClose(() => props.onRestoreLayerIsolation?.())
+                        }
+                        className="normal-case font-semibold hover:underline"
+                        style={{ color: 'var(--ui-accent-text)' }}
+                      >
+                        Restaurar todas
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-56 overflow-y-auto panel-scroll px-1 space-y-0.5">
+                    {[...layers].reverse().map((l) => {
+                      const info = layerMap.get(l.id);
+                      const effVis = info ? info.effectiveVisible : l.visible !== false;
+                      const effLock = info ? info.effectiveLocked : Boolean(l.locked);
+                      const isAct = l.id === activeLayer.id;
+                      const dotColor = resolveLayerDisplayColor(l, ink);
+                      return (
+                        <div
+                          key={l.id}
+                          className="flex items-center gap-1.5 px-2 py-1 rounded-lg"
+                          style={{
+                            backgroundColor: isAct ? 'var(--ui-accent-soft)' : 'transparent',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => runAndClose(() => props.onSelectLayer?.(l.id))}
+                            className="flex-1 min-w-0 flex items-center gap-2 text-left"
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border shrink-0"
+                              style={{
+                                backgroundColor: dotColor,
+                                borderColor: 'var(--ui-border)',
+                              }}
+                            />
+                            <span className={`truncate ${isAct ? 'font-semibold' : ''}`}>
+                              {l.name}
+                            </span>
+                            {isAct && (
+                              <Check
+                                className="w-3 h-3 shrink-0"
+                                style={{ color: 'var(--ui-accent-text)' }}
+                              />
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              props.onUpdateLayer?.(l.id, { visible: !l.visible });
+                            }}
+                            title={effVis ? 'Ocultar capa' : 'Mostrar capa'}
+                            className="p-1 rounded opacity-75 hover:opacity-100"
+                          >
+                            {effVis ? (
+                              <Eye className="w-3.5 h-3.5" />
+                            ) : (
+                              <EyeOff className="w-3.5 h-3.5 opacity-60" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              props.onUpdateLayer?.(l.id, { locked: !l.locked });
+                            }}
+                            title={effLock ? 'Desbloquear capa' : 'Bloquear capa'}
+                            className="p-1 rounded opacity-75 hover:opacity-100"
+                            style={{
+                              color: effLock ? 'var(--ui-accent-text)' : 'inherit',
+                            }}
+                          >
+                            {effLock ? (
+                              <Lock className="w-3.5 h-3.5" />
+                            ) : (
+                              <Unlock className="w-3.5 h-3.5 opacity-70" />
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div
+                    className="mt-1 pt-1 border-t px-1 space-y-0.5"
+                    style={{ borderColor: 'var(--ui-border)' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => runAndClose(() => props.onAddLayer?.())}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left hover:opacity-90"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Nueva capa</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runAndClose(() =>
+                          isIsolated
+                            ? props.onRestoreLayerIsolation?.()
+                            : props.onIsolateLayer?.(activeLayer.id)
+                        )
+                      }
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left hover:opacity-90"
+                    >
+                      <Crosshair className="w-3.5 h-3.5" />
+                      <span>
+                        {isIsolated
+                          ? 'Restaurar visibilidad previa'
+                          : `Aislar capa "${activeLayer.name}"`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runAndClose(() => props.onOpenLayerManager?.())}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left font-medium hover:opacity-90"
+                      style={{ color: 'var(--ui-accent-text)' }}
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>Administrador de capas...</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        <span className="hidden xl:inline text-[11px] opacity-65 mx-0.5 whitespace-nowrap shrink-0">
           {props.saveStatus === 'saving'
             ? 'Guardando...'
             : props.saveStatus === 'unsaved'
@@ -730,7 +940,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
             : 'Guardado local'}
         </span>
 
-        <div className="flex items-center border theme-border rounded-lg overflow-hidden">
+        <div className="flex items-center border theme-border rounded-lg overflow-hidden shrink-0">
           <button
             type="button"
             onClick={props.onUndo}
@@ -753,39 +963,29 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
 
         <button
           type="button"
-          onClick={props.onOpenProjectManager}
-          title="Abrir o administrar proyectos locales"
-          className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border theme-border hover:bg-black/5 dark:hover:bg-white/10 rounded-lg whitespace-nowrap shrink-0"
-        >
-          <FolderOpen className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Proyectos</span>
-        </button>
-
-        <button
-          type="button"
           onClick={props.onSaveNow}
           title="Guardar proyecto y crear versión (Ctrl+S)"
-          className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border theme-border hover:bg-black/5 dark:hover:bg-white/10 rounded-lg whitespace-nowrap shrink-0"
+          className="flex items-center gap-1.5 px-2 xl:px-2.5 py-1.5 text-xs font-medium border theme-border hover:bg-black/5 dark:hover:bg-white/10 rounded-lg whitespace-nowrap shrink-0"
         >
           <Save className="w-3.5 h-3.5" />
-          <span className="hidden md:inline">Guardar</span>
+          <span className="hidden md:inline lg:hidden xl:inline">Guardar</span>
         </button>
 
         <button
           type="button"
           onClick={props.onStartAreaExport}
           title="Exportar un área específica de la pizarra"
-          className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border theme-border hover:bg-black/5 dark:hover:bg-white/10 rounded-lg whitespace-nowrap shrink-0"
+          className="flex items-center gap-1.5 px-2 xl:px-2.5 py-1.5 text-xs font-medium border theme-border hover:bg-black/5 dark:hover:bg-white/10 rounded-lg whitespace-nowrap shrink-0"
         >
           <Crop className="w-3.5 h-3.5" />
-          <span className="hidden md:inline">Exportar área</span>
+          <span className="hidden md:inline lg:hidden 2xl:inline">Exportar área</span>
         </button>
 
         <button
           type="button"
           onClick={props.onOpenExport}
           title="Exportar a PDF, PNG o imprimir"
-          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium theme-accent-btn rounded-lg whitespace-nowrap shrink-0"
+          className="flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 text-xs font-medium theme-accent-btn rounded-lg whitespace-nowrap shrink-0"
         >
           <Download className="w-3.5 h-3.5" />
           <span>Exportar</span>
@@ -795,10 +995,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo((props) => {
           type="button"
           onClick={props.onDownloadManual}
           title="Descargar Manual de Usuario completo (PDF)"
-          className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border theme-border hover:bg-black/5 dark:hover:bg-white/10 rounded-lg whitespace-nowrap shrink-0"
+          className="flex items-center gap-1.5 px-2 xl:px-2.5 py-1.5 text-xs font-medium border theme-border hover:bg-black/5 dark:hover:bg-white/10 rounded-lg whitespace-nowrap shrink-0"
         >
           <BookOpen className="w-3.5 h-3.5" />
-          <span className="hidden xl:inline">Manual PDF</span>
+          <span className="hidden 2xl:inline">Manual PDF</span>
         </button>
 
         <button

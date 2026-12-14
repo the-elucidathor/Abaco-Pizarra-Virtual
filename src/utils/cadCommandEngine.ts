@@ -2,6 +2,7 @@ import type { Board, BoardViewport, LineObject, Point2D, ShapeObject, ToolOption
 import { buildLineObjectFromWorldEndpoints } from './geometryCad';
 import { isFixedSizeBoard } from './boardSizes';
 import { uid } from './id';
+import { getEffectiveToolByLayer } from './layerUtils';
 
 export interface CadPoint {
   x: number;
@@ -350,6 +351,7 @@ export function buildCadLineSegmentObject(
 ): LineObject {
   const worldStart = cadToWorldPx(cadStart, originWorld, unitPx);
   const worldEnd = cadToWorldPx(cadEnd, originWorld, unitPx);
+  const byLayer = getEffectiveToolByLayer(toolOptions);
   const template: LineObject = {
     id: '',
     type: 'line',
@@ -368,6 +370,7 @@ export function buildCadLineSegmentObject(
     strokeColor: toolOptions.shapeStrokeColor || '#1e293b',
     strokeWidth: toolOptions.shapeStrokeWidth || 2,
     strokeStyle: toolOptions.shapeStrokeStyle || 'solid',
+    byLayer,
   };
   return buildLineObjectFromWorldEndpoints(template, worldStart, worldEnd, uid('line'), zIndex);
 }
@@ -388,6 +391,7 @@ export function buildCadCircleObject(
   const diameterPx = radiusPx * 2;
   const width = diameterPx + pad * 2;
   const height = diameterPx + pad * 2;
+  const byLayer = getEffectiveToolByLayer(toolOptions);
 
   return {
     id: uid('shp'),
@@ -406,6 +410,7 @@ export function buildCadCircleObject(
     fillColor: toolOptions.shapeFillColor || 'transparent',
     strokeWidth: sw,
     strokeStyle: toolOptions.shapeStrokeStyle || 'solid',
+    byLayer,
   };
 }
 
@@ -426,6 +431,7 @@ export function buildCadRectangleObject(
   const maxX = Math.max(w1.x, w2.x);
   const minY = Math.min(w1.y, w2.y);
   const maxY = Math.max(w1.y, w2.y);
+  const byLayer = getEffectiveToolByLayer(toolOptions);
 
   return {
     id: uid('shp'),
@@ -445,5 +451,6 @@ export function buildCadRectangleObject(
     strokeWidth: sw,
     strokeStyle: toolOptions.shapeStrokeStyle || 'solid',
     cornerRadius: 0,
+    byLayer,
   };
 }

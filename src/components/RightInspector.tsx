@@ -19,18 +19,23 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Crosshair,
   Eye,
   EyeOff,
   FlipHorizontal2,
   FlipVertical2,
+  Grid,
   Group,
   Italic,
   Layers,
   List,
   ListOrdered,
   Lock,
+  Minus,
+  Orbit,
   PaintBucket,
   Plus,
+  Route,
   Sliders,
   Trash2,
   Underline,
@@ -51,9 +56,12 @@ import type {
   GroupRecord,
   ImageObject,
   Layer,
+  LayerGroup,
+  LayerPropertyInheritance,
   LineEndpointCap,
   LineKind,
   LineObject,
+  MatrixGroupKind,
   PageOrientation,
   ShapeObject,
   StickyObject,
@@ -107,6 +115,19 @@ import {
   translateCanvasObject,
 } from '../utils/cad/cadGroups';
 import {
+  extractWorldPathPoints,
+  findTopLevelMatrixGroupForSelection,
+  type ParametricArrayParamsInput,
+} from '../utils/cad/cadArrays';
+import {
+  cadDistToWorldDist,
+  cadToWorld,
+  formatCadNumber,
+  getUnitShortLabel,
+  worldDistToCadDist,
+  worldToCad,
+} from '../utils/cad/cadCoords';
+import {
   getObjectsWorldBoundingBox,
   rotateCanvasObjectAroundPivot,
   scaleCanvasObjectInBox,
@@ -156,6 +177,19 @@ import {
   syncTextObjectFromParagraphs,
 } from '../utils/richText';
 import { setRememberedTextLang } from '../utils/spellcheck/personalDictionary';
+import {
+  buildEffectiveLayerMap,
+  clearObjectByLayerFlag,
+  getEffectiveToolByLayer,
+  resolveLayerDisplayColor,
+  resolveLayerOpacity,
+  resolveLayerStrokeStyle,
+  resolveLayerStrokeWidth,
+  resolveObjectEffectiveAppearance,
+  updateObjectByLayerFlag,
+  withTextEffectiveColor,
+} from '../utils/layerUtils';
+import { LayerManagerPanel } from './LayerManagerPanel';
 
 interface RightInspectorProps {
   board: Board;
@@ -192,11 +226,27 @@ interface RightInspectorProps {
   onOpenEquationEditor: (obj: EquationObject) => void;
   onStartEditingEquation: (id: string) => void;
   onOpenGraphEditor: (obj: GraphObject) => void;
-  onLayerAdd: () => void;
+  onLayerAdd: (groupId?: string) => void;
   onLayerUpdate: (layerId: string, patch: Partial<Layer>) => void;
   onLayerDelete: (layerId: string) => void;
   onLayerSelect: (layerId: string) => void;
   onAssignToLayer: (layerId: string) => void;
+  onOpenLayerManager?: () => void;
+  onDuplicateLayer?: (layerId: string, includeObjects: boolean) => void;
+  onReorderLayer?: (layerId: string, direction: 'up' | 'down' | 'top' | 'bottom') => void;
+  onMoveLayerToIndex?: (layerId: string, targetIndex: number) => void;
+  onBatchLayerUpdate?: (layerIds: string[], patch: Partial<Layer>) => void;
+  onBatchLayerDelete?: (layerIds: string[]) => void;
+  onBatchDuplicateLayers?: (layerIds: string[], includeObjects: boolean) => void;
+  onIsolateLayer?: (layerId: string) => void;
+  onRestoreIsolation?: () => void;
+  onShowAllLayers?: () => void;
+  onSetAllLayersLocked?: (locked: boolean) => void;
+  onSelectLayerObjects?: (layerId: string) => void;
+  onGroupCreate?: (name?: string, layerIds?: string[]) => void;
+  onGroupUpdate?: (groupId: string, patch: Partial<LayerGroup>) => void;
+  onGroupDelete?: (groupId: string) => void;
+  onMoveLayersToGroup?: (layerIds: string[], groupId: string | undefined) => void;
   activeTab?: 'props' | 'layers' | 'arrange';
   onChangeTab?: (tab: 'props' | 'layers' | 'arrange') => void;
   // V1.11.9-11: Comando CAD activo y selector de variante rápida de línea antes de dibujar
@@ -211,6 +261,17 @@ interface RightInspectorProps {
   onConvertDocumentToTable?: (docId: string) => void;
   // V1.11.16: Rellenar contorno cerrado desde selección/agrupación
   onFillClosedSelection?: () => void;
+  // V1.11.17: Edición directa de matrices paramétricas agrupadas
+  onUpdateMatrixGroup?: (
+    groupId: string,
+    params: ParametricArrayParamsInput,
+    recordHistory?: boolean
+  ) => void;
+  onOpenMatrixModal?: (groupId: string, kind: MatrixGroupKind) => void;
+  onRequestMatrixPick?: (
+    groupId: string,
+    mode: 'polar-center' | 'path-object' | 'path-base-point' | 'path-draw-line'
+  ) => void;
 }
 
 const COLOR_SWATCHES = [
@@ -241,8 +302,6 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
     setLocalTab(next);
     props.onChangeTab?.(next);
   };
-  const [editingLayerId, setEditingLayerId] = useState<string | null>(null);
-  const [layerNameDraft, setLayerNameDraft] = useState('');
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [groupNameDraft, setGroupNameDraft] = useState('');
   const [groupRotInput, setGroupRotInput] = useState('15');
@@ -269,6 +328,16 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
   React.useEffect(() => {
     setBorderMenuOpen(false);
   }, [selectedSingleId]);
+  const selectedIds = props.selectedObjects.map((o) => o.id);
+  const selectedMatrixGroup = React.useMemo(
+    () =>
+      findTopLevelMatrixGroupForSelection(
+        selectedIds,
+        props.board.objects,
+        ensureGroupsArray(props.board.groups)
+      ),
+    [props.selectedObjects, props.board.objects, props.board.groups]
+  );
 
   const updateCustomSwatches = (next: string[]) => {
     try {
@@ -359,13 +428,85 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
       fillColor: effectiveColor,
     };
   };
+  const { layerMap } = buildEffectiveLayerMap(props.board);
+  const activeLayer =
+    props.board.layers.find((l) => l.id === props.board.activeLayerId) ?? props.board.layers[0];
+  const singleAppearance = single
+    ? resolveObjectEffectiveAppearance(single, layerMap, defaultInk)
+    : null;
+  const toolByLayer = getEffectiveToolByLayer(props.toolOptions);
+
+  const toggleToolByLayer = (prop: keyof LayerPropertyInheritance) => {
+    props.onUpdateToolOptions({
+      toolByLayer: {
+        ...toolByLayer,
+        [prop]: !toolByLayer[prop],
+      },
+    });
+  };
+
+  const applyObjectByLayerToggle = (
+    ids: string[],
+    prop: keyof LayerPropertyInheritance,
+    enable: boolean
+  ) => {
+    props.onUpdateObjects(
+      ids,
+      (obj) => {
+        const layer = props.board.layers.find((l) => l.id === obj.layerId);
+        let next = updateObjectByLayerFlag(obj, prop, enable);
+        if (enable && layer) {
+          const lColor = resolveLayerDisplayColor(layer, defaultInk);
+          const lStyle = resolveLayerStrokeStyle(layer);
+          const lWidth = resolveLayerStrokeWidth(layer);
+          const lOp = resolveLayerOpacity(layer);
+          if (prop === 'color') {
+            if (next.type === 'stroke' || next.type === 'equation') {
+              next = { ...next, color: lColor };
+            } else if (next.type === 'shape' || next.type === 'line') {
+              next = { ...next, strokeColor: lColor };
+            } else if (next.type === 'dimension') {
+              next = { ...next, strokeColor: lColor, textColor: lColor };
+            } else if (next.type === 'sticky') {
+              next = { ...next, textColor: lColor };
+            } else if (next.type === 'text') {
+              next = withTextEffectiveColor(next, lColor);
+            } else if (next.type === 'table') {
+              next = { ...next, color: lColor, borderColor: lColor };
+            }
+          } else if (prop === 'strokeStyle') {
+            if (next.type === 'stroke' || next.type === 'shape') {
+              next = { ...next, strokeStyle: lStyle };
+            } else if (next.type === 'line') {
+              const synced = syncLineKindAndStrokeStyle(next.lineKind, next.strokeStyle, {
+                strokeStyle: lStyle,
+              });
+              next = { ...next, lineKind: synced.lineKind, strokeStyle: synced.strokeStyle };
+            } else if (next.type === 'dimension') {
+              next = { ...next, dimStrokeStyle: lStyle, extStrokeStyle: lStyle };
+            }
+          } else if (prop === 'strokeWidth') {
+            if (next.type === 'stroke' || next.type === 'shape' || next.type === 'line') {
+              next = { ...next, strokeWidth: lWidth };
+            } else if (next.type === 'dimension') {
+              next = { ...next, dimStrokeWidth: lWidth };
+            }
+          } else if (prop === 'opacity') {
+            next = { ...next, opacity: lOp };
+          }
+        }
+        return next;
+      },
+      true
+    );
+  };
+
   const groupBox =
     !single && props.selectedObjects.length > 1
       ? getObjectsWorldBoundingBox(props.selectedObjects)
       : null;
   const anyLocked = props.selectedObjects.some((o) => o.locked);
   const hasGroup = props.selectedObjects.some((o) => Boolean(o.groupId));
-  const selectedIds = props.selectedObjects.map((o) => o.id);
   const unlockedSelectedIds = props.selectedObjects.filter((o) => !o.locked).map((o) => o.id);
 
   const objectTypeLabel = (obj: CanvasObject) => {
@@ -399,7 +540,11 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
   };
 
   return (
-    <aside className="no-print w-72 theme-surface border-l flex flex-col shrink-0 z-20 select-none">
+    <aside
+      className={`no-print ${
+        tab === 'layers' ? 'w-[356px]' : 'w-72'
+      } theme-surface border-l flex flex-col shrink-0 z-20 select-none`}
+    >
       {/* Header & Tabs */}
       <div className="px-2.5 py-2 border-b theme-border flex items-center justify-between gap-1">
         <div className="flex items-center gap-0.5 p-0.5 theme-surface-alt rounded-lg flex-1">
@@ -559,6 +704,45 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         className="accent-blue-600"
                       />
                     </label>
+
+                    {!props.toolOptions.penHighlighter && activeLayer && (
+                      <div
+                        className="pt-2 border-t space-y-1.5"
+                        style={{ borderColor: 'var(--ui-border)' }}
+                      >
+                        <div className="flex items-center justify-between text-[10px] opacity-75">
+                          <span>Heredar de capa ({activeLayer.name})</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {(
+                            [
+                              ['color', 'Color'],
+                              ['strokeStyle', 'Línea'],
+                              ['strokeWidth', 'Grosor'],
+                              ['opacity', 'Opac.'],
+                            ] as const
+                          ).map(([propKey, lbl]) => {
+                            const active = toolByLayer[propKey];
+                            return (
+                              <button
+                                key={propKey}
+                                type="button"
+                                onClick={() => toggleToolByLayer(propKey)}
+                                className="py-1 px-1 rounded border text-[10px] font-medium truncate"
+                                style={{
+                                  backgroundColor: active ? 'var(--ui-accent-soft)' : 'transparent',
+                                  borderColor: active ? 'var(--ui-accent)' : 'var(--ui-border)',
+                                  color: active ? 'var(--ui-accent-text)' : 'var(--ui-text-muted)',
+                                }}
+                                title={`${active ? 'Usando propiedad Por capa' : 'Usando valor manual del lápiz'}: ${lbl}`}
+                              >
+                                {lbl}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </>
                 )}
               </div>
@@ -635,7 +819,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     Haz clic dentro de cualquier área cerrada (líneas, polilíneas, arcos o figuras visibles) para crear un relleno o sombreado técnico.
                   </p>
                   <p className="text-[10.5px] opacity-65 leading-relaxed">
-                    La herramienta permanece activa hasta pulsar <strong>Esc</strong> o hacer clic derecho.
+                    La herramienta permanece activa hasta pulsar <strong>Enter</strong>, <strong>Esc</strong> o hacer clic derecho.
                   </p>
                 </div>
               );
@@ -869,6 +1053,45 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         </div>
                       </>
                     )}
+
+                    {activeLayer && (
+                      <div
+                        className="pt-2 border-t space-y-1.5"
+                        style={{ borderColor: 'var(--ui-border)' }}
+                      >
+                        <div className="flex items-center justify-between text-[10px] opacity-75">
+                          <span>Heredar de capa ({activeLayer.name})</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {(
+                            [
+                              ['color', 'Color'],
+                              ['strokeStyle', 'Línea'],
+                              ['strokeWidth', 'Grosor'],
+                              ['opacity', 'Opac.'],
+                            ] as const
+                          ).map(([propKey, lbl]) => {
+                            const active = toolByLayer[propKey];
+                            return (
+                              <button
+                                key={propKey}
+                                type="button"
+                                onClick={() => toggleToolByLayer(propKey)}
+                                className="py-1 px-1 rounded border text-[10px] font-medium truncate"
+                                style={{
+                                  backgroundColor: active ? 'var(--ui-accent-soft)' : 'transparent',
+                                  borderColor: active ? 'var(--ui-accent)' : 'var(--ui-border)',
+                                  color: active ? 'var(--ui-accent-text)' : 'var(--ui-text-muted)',
+                                }}
+                                title={`${active ? 'Usando propiedad Por capa' : 'Usando valor manual de herramienta'}: ${lbl}`}
+                              >
+                                {lbl}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })()}
@@ -911,6 +1134,185 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     </button>
                   </div>
                 </div>
+
+                {/* Capa asignada y herencia "Por capa" */}
+                {(() => {
+                  const selLayerIds = Array.from(new Set(props.selectedObjects.map((o) => o.layerId)));
+                  const currentLayerVal = selLayerIds.length === 1 ? selLayerIds[0] : '__mixed__';
+                  const compatibleColor = props.selectedObjects.filter(
+                    (o) => o.type !== 'image' && o.type !== 'document' && o.type !== 'graph'
+                  );
+                  const compatibleStyle = props.selectedObjects.filter(
+                    (o) =>
+                      o.type === 'stroke' ||
+                      o.type === 'shape' ||
+                      o.type === 'line' ||
+                      o.type === 'dimension'
+                  );
+                  const compatibleWidth = props.selectedObjects.filter(
+                    (o) =>
+                      (o.type === 'shape' && !o.isFillObject) ||
+                      o.type === 'stroke' ||
+                      o.type === 'line' ||
+                      o.type === 'dimension'
+                  );
+
+                  const isAllInherited = (
+                    items: CanvasObject[],
+                    prop: keyof LayerPropertyInheritance
+                  ) => items.length > 0 && items.every((o) => Boolean(o.byLayer?.[prop]));
+
+                  return (
+                    <div
+                      className="rounded-lg border p-2 space-y-2"
+                      style={{
+                        backgroundColor: 'color-mix(in srgb, var(--ui-surface-alt) 45%, var(--ui-surface))',
+                        borderColor: 'var(--ui-border)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium opacity-80 shrink-0">Capa</span>
+                        <select
+                          value={currentLayerVal}
+                          onChange={(e) => {
+                            if (e.target.value !== '__mixed__') {
+                              props.onAssignToLayer(e.target.value);
+                            }
+                          }}
+                          className="flex-1 min-w-0 rounded border px-2 py-1 text-[11px] outline-none"
+                          style={{
+                            backgroundColor: 'var(--ui-surface)',
+                            borderColor: 'var(--ui-border)',
+                            color: 'var(--ui-text)',
+                          }}
+                        >
+                          {currentLayerVal === '__mixed__' && (
+                            <option value="__mixed__" disabled>
+                              Varias capas
+                            </option>
+                          )}
+                          {[...props.board.layers].reverse().map((l) => (
+                            <option key={l.id} value={l.id}>
+                              {l.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="text-[10px] opacity-70">Propiedades Por capa</div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {compatibleColor.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cur = isAllInherited(compatibleColor, 'color');
+                                applyObjectByLayerToggle(
+                                  compatibleColor.map((o) => o.id),
+                                  'color',
+                                  !cur
+                                );
+                              }}
+                              className="py-1 px-1 rounded border text-[10px] font-medium truncate"
+                              style={{
+                                backgroundColor: isAllInherited(compatibleColor, 'color')
+                                  ? 'var(--ui-accent-soft)'
+                                  : 'transparent',
+                                borderColor: isAllInherited(compatibleColor, 'color')
+                                  ? 'var(--ui-accent)'
+                                  : 'var(--ui-border)',
+                                color: isAllInherited(compatibleColor, 'color')
+                                  ? 'var(--ui-accent-text)'
+                                  : 'var(--ui-text-muted)',
+                              }}
+                              title="Heredar Color de la capa"
+                            >
+                              Color
+                            </button>
+                          )}
+                          {compatibleStyle.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cur = isAllInherited(compatibleStyle, 'strokeStyle');
+                                applyObjectByLayerToggle(
+                                  compatibleStyle.map((o) => o.id),
+                                  'strokeStyle',
+                                  !cur
+                                );
+                              }}
+                              className="py-1 px-1 rounded border text-[10px] font-medium truncate"
+                              style={{
+                                backgroundColor: isAllInherited(compatibleStyle, 'strokeStyle')
+                                  ? 'var(--ui-accent-soft)'
+                                  : 'transparent',
+                                borderColor: isAllInherited(compatibleStyle, 'strokeStyle')
+                                  ? 'var(--ui-accent)'
+                                  : 'var(--ui-border)',
+                                color: isAllInherited(compatibleStyle, 'strokeStyle')
+                                  ? 'var(--ui-accent-text)'
+                                  : 'var(--ui-text-muted)',
+                              }}
+                              title="Heredar Tipo de línea de la capa"
+                            >
+                              Línea
+                            </button>
+                          )}
+                          {compatibleWidth.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cur = isAllInherited(compatibleWidth, 'strokeWidth');
+                                applyObjectByLayerToggle(
+                                  compatibleWidth.map((o) => o.id),
+                                  'strokeWidth',
+                                  !cur
+                                );
+                              }}
+                              className="py-1 px-1 rounded border text-[10px] font-medium truncate"
+                              style={{
+                                backgroundColor: isAllInherited(compatibleWidth, 'strokeWidth')
+                                  ? 'var(--ui-accent-soft)'
+                                  : 'transparent',
+                                borderColor: isAllInherited(compatibleWidth, 'strokeWidth')
+                                  ? 'var(--ui-accent)'
+                                  : 'var(--ui-border)',
+                                color: isAllInherited(compatibleWidth, 'strokeWidth')
+                                  ? 'var(--ui-accent-text)'
+                                  : 'var(--ui-text-muted)',
+                              }}
+                              title="Heredar Grosor de la capa"
+                            >
+                              Grosor
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const cur = isAllInherited(props.selectedObjects, 'opacity');
+                              applyObjectByLayerToggle(selectedIds, 'opacity', !cur);
+                            }}
+                            className="py-1 px-1 rounded border text-[10px] font-medium truncate"
+                            style={{
+                              backgroundColor: isAllInherited(props.selectedObjects, 'opacity')
+                                ? 'var(--ui-accent-soft)'
+                                : 'transparent',
+                              borderColor: isAllInherited(props.selectedObjects, 'opacity')
+                                ? 'var(--ui-accent)'
+                                : 'var(--ui-border)',
+                              color: isAllInherited(props.selectedObjects, 'opacity')
+                                ? 'var(--ui-accent-text)'
+                                : 'var(--ui-text-muted)',
+                            }}
+                            title="Heredar Opacidad de la capa"
+                          >
+                            Opac.
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Single Object Geometry (V1.11.8-2: traslación real de puntos para cotas) */}
                 {single && (
@@ -1198,16 +1600,29 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">Opacidad (%)</label>
+                      <div className="flex items-center justify-between mb-0.5">
+                        <label className="block text-[10px] text-slate-500">Opacidad (%)</label>
+                        {singleAppearance?.inheritsOpacity && (
+                          <span
+                            className="text-[9px] px-1 rounded"
+                            style={{
+                              backgroundColor: 'var(--ui-accent-soft)',
+                              color: 'var(--ui-accent-text)',
+                            }}
+                          >
+                            Por capa
+                          </span>
+                        )}
+                      </div>
                       <input
                         type="number"
-                        min={10}
+                        min={5}
                         max={100}
-                        value={Math.round(single.opacity * 100)}
+                        value={Math.round((singleAppearance?.opacity ?? single.opacity) * 100)}
                         onChange={(e) =>
                           props.onUpdateObjects([single.id], (o) => ({
-                            ...o,
-                            opacity: Math.max(0.1, Math.min(1, Number(e.target.value) / 100)),
+                            ...clearObjectByLayerFlag(o, 'opacity'),
+                            opacity: Math.max(0.05, Math.min(1, Number(e.target.value) / 100)),
                           }))
                         }
                         className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono-tabular"
@@ -1215,6 +1630,456 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     </div>
                   </div>
                 )}
+
+                {/* Editable Parametric Matrix Group Properties */}
+                {selectedMatrixGroup && selectedMatrixGroup.matrix && props.onUpdateMatrixGroup && (() => {
+                  const matrix = selectedMatrixGroup.matrix!;
+                  const unit = getUnitShortLabel(props.cadConfig.unit);
+                  const dec = Math.min(2, props.cadConfig.decimals);
+                  const groupId = selectedMatrixGroup.id;
+                  const matrixMemberIds = new Set(
+                    getGroupMemberObjects(
+                      groupId,
+                      props.board.objects,
+                      ensureGroupsArray(props.board.groups)
+                    ).map((o) => o.id)
+                  );
+                  const pathCandidates = props.board.objects.filter(
+                    (o) => !matrixMemberIds.has(o.id) && extractWorldPathPoints(o) !== null
+                  );
+                  const KindIcon =
+                    matrix.kind === 'rect' ? Grid : matrix.kind === 'polar' ? Orbit : Route;
+                  const kindLabel =
+                    matrix.kind === 'rect'
+                      ? 'Rectangular'
+                      : matrix.kind === 'polar'
+                      ? 'Polar'
+                      : 'Camino';
+
+                  return (
+                    <div
+                      className="rounded-lg border p-2.5 space-y-2.5 mb-2"
+                      style={{
+                        borderColor: 'var(--ui-border)',
+                        backgroundColor: 'var(--ui-surface-alt)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <KindIcon className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ui-accent)' }} />
+                          <span className="text-[11px] font-semibold truncate">
+                            Matriz paramétrica ({kindLabel})
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {props.onOpenMatrixModal && (
+                            <button
+                              type="button"
+                              onClick={() => props.onOpenMatrixModal?.(groupId, matrix.kind)}
+                              className="px-2 py-0.5 rounded border theme-border text-[10.5px] font-medium hover:bg-black/5 dark:hover:bg-white/10"
+                              title="Abrir el menú flotante de matriz"
+                            >
+                              Panel
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => props.onDissolveGroup(groupId)}
+                            className="px-2 py-0.5 rounded border border-amber-500/40 text-amber-600 dark:text-amber-400 text-[10.5px] font-medium hover:bg-amber-500/10 flex items-center gap-1"
+                            title="Desagrupar matriz en objetos independientes"
+                          >
+                            <Ungroup className="w-3 h-3" />
+                            Desagrupar
+                          </button>
+                        </div>
+                      </div>
+
+                      {matrix.kind === 'rect' && matrix.rect && (
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="space-y-0.5">
+                            <span className="text-[10px] opacity-75 block">Filas</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={40}
+                              value={matrix.rect.rows}
+                              onChange={(e) => {
+                                const rows = Math.max(1, Math.min(40, Math.round(Number(e.target.value) || 1)));
+                                props.onUpdateMatrixGroup?.(
+                                  groupId,
+                                  { kind: 'rect', rect: { ...matrix.rect!, rows } },
+                                  true
+                                );
+                              }}
+                              className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                            />
+                          </label>
+                          <label className="space-y-0.5">
+                            <span className="text-[10px] opacity-75 block">Columnas</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={40}
+                              value={matrix.rect.cols}
+                              onChange={(e) => {
+                                const cols = Math.max(1, Math.min(40, Math.round(Number(e.target.value) || 1)));
+                                props.onUpdateMatrixGroup?.(
+                                  groupId,
+                                  { kind: 'rect', rect: { ...matrix.rect!, cols } },
+                                  true
+                                );
+                              }}
+                              className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                            />
+                          </label>
+                          <label className="space-y-0.5">
+                            <span className="text-[10px] opacity-75 block">Espaciado X ({unit})</span>
+                            <input
+                              type="number"
+                              step="any"
+                              value={Number(
+                                formatCadNumber(
+                                  worldDistToCadDist(matrix.rect.dxWorld, props.cadConfig),
+                                  dec
+                                )
+                              )}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                props.onUpdateMatrixGroup?.(
+                                  groupId,
+                                  {
+                                    kind: 'rect',
+                                    rect: {
+                                      ...matrix.rect!,
+                                      dxWorld: cadDistToWorldDist(v, props.cadConfig),
+                                    },
+                                  },
+                                  true
+                                );
+                              }}
+                              className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                            />
+                          </label>
+                          <label className="space-y-0.5">
+                            <span className="text-[10px] opacity-75 block">Espaciado Y ({unit})</span>
+                            <input
+                              type="number"
+                              step="any"
+                              value={Number(
+                                formatCadNumber(
+                                  worldDistToCadDist(
+                                    props.cadConfig.yAxisUp
+                                      ? -matrix.rect.dyWorld
+                                      : matrix.rect.dyWorld,
+                                    props.cadConfig
+                                  ),
+                                  dec
+                                )
+                              )}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                const rawWorld = cadDistToWorldDist(v, props.cadConfig);
+                                props.onUpdateMatrixGroup?.(
+                                  groupId,
+                                  {
+                                    kind: 'rect',
+                                    rect: {
+                                      ...matrix.rect!,
+                                      dyWorld: props.cadConfig.yAxisUp ? -rawWorld : rawWorld,
+                                    },
+                                  },
+                                  true
+                                );
+                              }}
+                              className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      {matrix.kind === 'polar' && matrix.polar && (() => {
+                        const cCad = worldToCad(matrix.polar.centerWorld, props.cadConfig);
+                        return (
+                          <div className="space-y-2">
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="space-y-0.5">
+                                <span className="text-[10px] opacity-75 block">Centro X ({unit})</span>
+                                <input
+                                  type="number"
+                                  step="any"
+                                  value={Number(cCad.x.toFixed(dec))}
+                                  onChange={(e) => {
+                                    const x = Number(e.target.value);
+                                    if (!Number.isFinite(x)) return;
+                                    const nextCenter = cadToWorld({ x, y: cCad.y }, props.cadConfig);
+                                    props.onUpdateMatrixGroup?.(
+                                      groupId,
+                                      { kind: 'polar', polar: { ...matrix.polar!, centerWorld: nextCenter } },
+                                      true
+                                    );
+                                  }}
+                                  className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                                />
+                              </label>
+                              <label className="space-y-0.5">
+                                <span className="text-[10px] opacity-75 block">Centro Y ({unit})</span>
+                                <input
+                                  type="number"
+                                  step="any"
+                                  value={Number(cCad.y.toFixed(dec))}
+                                  onChange={(e) => {
+                                    const y = Number(e.target.value);
+                                    if (!Number.isFinite(y)) return;
+                                    const nextCenter = cadToWorld({ x: cCad.x, y }, props.cadConfig);
+                                    props.onUpdateMatrixGroup?.(
+                                      groupId,
+                                      { kind: 'polar', polar: { ...matrix.polar!, centerWorld: nextCenter } },
+                                      true
+                                    );
+                                  }}
+                                  className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                                />
+                              </label>
+                              <label className="space-y-0.5">
+                                <span className="text-[10px] opacity-75 block">Cantidad</span>
+                                <input
+                                  type="number"
+                                  min={2}
+                                  max={120}
+                                  value={matrix.polar.count}
+                                  onChange={(e) => {
+                                    const count = Math.max(2, Math.min(120, Math.round(Number(e.target.value) || 2)));
+                                    props.onUpdateMatrixGroup?.(
+                                      groupId,
+                                      { kind: 'polar', polar: { ...matrix.polar!, count } },
+                                      true
+                                    );
+                                  }}
+                                  className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                                />
+                              </label>
+                              <label className="space-y-0.5">
+                                <span className="text-[10px] opacity-75 block">Ángulo (°)</span>
+                                <input
+                                  type="number"
+                                  min={-360}
+                                  max={360}
+                                  step="any"
+                                  value={matrix.polar.totalAngleDeg}
+                                  onChange={(e) => {
+                                    const totalAngleDeg = Number(e.target.value);
+                                    if (!Number.isFinite(totalAngleDeg)) return;
+                                    props.onUpdateMatrixGroup?.(
+                                      groupId,
+                                      { kind: 'polar', polar: { ...matrix.polar!, totalAngleDeg } },
+                                      true
+                                    );
+                                  }}
+                                  className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                                />
+                              </label>
+                            </div>
+                            {props.onRequestMatrixPick && (
+                              <button
+                                type="button"
+                                onClick={() => props.onRequestMatrixPick?.(groupId, 'polar-center')}
+                                className="w-full h-7 px-2 rounded border theme-border hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-center gap-1.5 text-[11px] font-medium"
+                              >
+                                <Crosshair className="w-3 h-3" />
+                                Elegir centro en pizarra
+                              </button>
+                            )}
+                            <label className="flex items-center justify-between text-[11px] cursor-pointer">
+                              <span>Rotar elementos alrededor del centro</span>
+                              <input
+                                type="checkbox"
+                                checked={matrix.polar.rotateItems}
+                                onChange={(e) =>
+                                  props.onUpdateMatrixGroup?.(
+                                    groupId,
+                                    {
+                                      kind: 'polar',
+                                      polar: { ...matrix.polar!, rotateItems: e.target.checked },
+                                    },
+                                    true
+                                  )
+                                }
+                              />
+                            </label>
+                          </div>
+                        );
+                      })()}
+
+                      {matrix.kind === 'path' && matrix.path && (() => {
+                        const pCfg = matrix.path!;
+                        return (
+                          <div className="space-y-2">
+                            <label className="space-y-0.5 block">
+                              <span className="text-[10px] opacity-75 block">Camino / Línea guía</span>
+                              <select
+                                value={pCfg.pathObjectId}
+                                onChange={(e) =>
+                                  props.onUpdateMatrixGroup?.(
+                                    groupId,
+                                    { kind: 'path', path: { ...pCfg, pathObjectId: e.target.value } },
+                                    true
+                                  )
+                                }
+                                className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950"
+                              >
+                                {pathCandidates.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {objectTypeLabel(p)}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            {props.onRequestMatrixPick && (
+                              <div className="grid grid-cols-2 gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => props.onRequestMatrixPick?.(groupId, 'path-object')}
+                                  className="h-7 px-2 rounded border theme-border hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-center gap-1 text-[10.5px] font-medium"
+                                >
+                                  <Crosshair className="w-3 h-3" />
+                                  Elegir línea
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => props.onRequestMatrixPick?.(groupId, 'path-draw-line')}
+                                  className="h-7 px-2 rounded border theme-border hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-center gap-1 text-[10.5px] font-medium"
+                                >
+                                  <Minus className="w-3 h-3 -rotate-45" />
+                                  Trazar línea
+                                </button>
+                              </div>
+                            )}
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  props.onUpdateMatrixGroup?.(
+                                    groupId,
+                                    { kind: 'path', path: { ...pCfg, mode: 'count' } },
+                                    true
+                                  )
+                                }
+                                className={`py-1 px-2 rounded border text-[10.5px] font-medium ${
+                                  pCfg.mode === 'count'
+                                    ? 'theme-accent-soft border-current'
+                                    : 'theme-border'
+                                }`}
+                              >
+                                Por cantidad
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  props.onUpdateMatrixGroup?.(
+                                    groupId,
+                                    { kind: 'path', path: { ...pCfg, mode: 'spacing' } },
+                                    true
+                                  )
+                                }
+                                className={`py-1 px-2 rounded border text-[10.5px] font-medium ${
+                                  pCfg.mode === 'spacing'
+                                    ? 'theme-accent-soft border-current'
+                                    : 'theme-border'
+                                }`}
+                              >
+                                Por distancia
+                              </button>
+                            </div>
+                            {pCfg.mode === 'count' ? (
+                              <label className="space-y-0.5 block">
+                                <span className="text-[10px] opacity-75 block">Cantidad de elementos</span>
+                                <input
+                                  type="number"
+                                  min={2}
+                                  max={80}
+                                  value={pCfg.count}
+                                  onChange={(e) => {
+                                    const count = Math.max(2, Math.min(80, Math.round(Number(e.target.value) || 2)));
+                                    props.onUpdateMatrixGroup?.(
+                                      groupId,
+                                      { kind: 'path', path: { ...pCfg, count } },
+                                      true
+                                    );
+                                  }}
+                                  className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                                />
+                              </label>
+                            ) : (
+                              <label className="space-y-0.5 block">
+                                <span className="text-[10px] opacity-75 block">Separación ({unit})</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  step="any"
+                                  value={Number(
+                                    formatCadNumber(
+                                      worldDistToCadDist(pCfg.spacingWorld, props.cadConfig),
+                                      dec
+                                    )
+                                  )}
+                                  onChange={(e) => {
+                                    const v = Number(e.target.value);
+                                    if (!Number.isFinite(v) || v <= 0) return;
+                                    props.onUpdateMatrixGroup?.(
+                                      groupId,
+                                      {
+                                        kind: 'path',
+                                        path: {
+                                          ...pCfg,
+                                          spacingWorld: Math.max(4, cadDistToWorldDist(v, props.cadConfig)),
+                                        },
+                                      },
+                                      true
+                                    );
+                                  }}
+                                  className="w-full h-7 px-2 rounded border theme-border bg-white dark:bg-slate-950 font-mono-tabular"
+                                />
+                              </label>
+                            )}
+                            <label className="flex items-center justify-between text-[11px] cursor-pointer">
+                              <span>Alinear orientación al ángulo del camino</span>
+                              <input
+                                type="checkbox"
+                                checked={pCfg.alignToPath}
+                                onChange={(e) =>
+                                  props.onUpdateMatrixGroup?.(
+                                    groupId,
+                                    { kind: 'path', path: { ...pCfg, alignToPath: e.target.checked } },
+                                    true
+                                  )
+                                }
+                              />
+                            </label>
+                            <label className="flex items-center justify-between text-[11px] cursor-pointer">
+                              <span>Incluir original en el inicio</span>
+                              <input
+                                type="checkbox"
+                                checked={pCfg.includeOriginalAtStart}
+                                onChange={(e) =>
+                                  props.onUpdateMatrixGroup?.(
+                                    groupId,
+                                    {
+                                      kind: 'path',
+                                      path: { ...pCfg, includeOriginalAtStart: e.target.checked },
+                                    },
+                                    true
+                                  )
+                                }
+                              />
+                            </label>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  );
+                })()}
 
                 {/* Multi-Object / Group Joint Geometry */}
                 {!single && groupBox && (
@@ -1440,13 +2305,9 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       );
                       const strokeIds = strokeObjs.map((o) => o.id);
                       const commonStrokeColor = resolveUniform<string>(
-                        strokeObjs.map((o) => {
-                          if (o.type === 'shape' || o.type === 'line' || o.type === 'dimension') {
-                            return o.strokeColor;
-                          }
-                          if (o.type === 'stroke') return o.color;
-                          return o.borderColor ?? o.color ?? '#0f172a';
-                        }),
+                        strokeObjs.map(
+                          (o) => resolveObjectEffectiveAppearance(o, layerMap, defaultInk).strokeColor
+                        ),
                         (v) => v.trim().toLowerCase()
                       );
                       const applyMultiStrokeColor = (color: string, recordHistory = true) => {
@@ -1454,12 +2315,13 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           props.onUpdateObjects(
                             strokeIds,
                             (o) => {
-                              if (o.type === 'shape' || o.type === 'line' || o.type === 'dimension') {
-                                return { ...o, strokeColor: color };
+                              const cleared = clearObjectByLayerFlag(o, 'color');
+                              if (cleared.type === 'shape' || cleared.type === 'line' || cleared.type === 'dimension') {
+                                return { ...cleared, strokeColor: color };
                               }
-                              if (o.type === 'stroke') return { ...o, color };
-                              if (o.type === 'table') return { ...o, borderColor: color };
-                              return o;
+                              if (cleared.type === 'stroke') return { ...cleared, color };
+                              if (cleared.type === 'table') return { ...cleared, borderColor: color };
+                              return cleared;
                             },
                             recordHistory
                           );
@@ -1545,6 +2407,9 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       const commonTextColor = resolveUniform<string>(
                         textColorObjs.map((o) => {
                           if (o.type === 'text') {
+                            if (o.byLayer?.color) {
+                              return resolveObjectEffectiveAppearance(o, layerMap, defaultInk).color;
+                            }
                             const d = getDefaultRunStyle(o);
                             const p = ensureTextParagraphs(o);
                             const s = getSelectionStyleSummary(
@@ -1555,9 +2420,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                             );
                             return s.color;
                           }
-                          if (o.type === 'sticky' || o.type === 'dimension') return o.textColor;
-                          if (o.type === 'equation') return o.color;
-                          return o.color ?? '#0f172a';
+                          return resolveObjectEffectiveAppearance(o, layerMap, defaultInk).textColor;
                         }),
                         (v) => v.trim().toLowerCase()
                       );
@@ -1566,21 +2429,22 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           props.onUpdateObjects(
                             textColorIds,
                             (o) => {
-                              if (o.type === 'text') {
+                              const cleared = clearObjectByLayerFlag(o, 'color');
+                              if (cleared.type === 'text') {
                                 const nextP = applyStyleToAllParagraphs(
-                                  ensureTextParagraphs(o),
+                                  ensureTextParagraphs(cleared),
                                   { color },
-                                  getDefaultRunStyle(o)
+                                  getDefaultRunStyle(cleared)
                                 );
-                                return syncTextObjectFromParagraphs(o, nextP);
+                                return syncTextObjectFromParagraphs(cleared, nextP);
                               }
-                              if (o.type === 'sticky' || o.type === 'dimension') {
-                                return { ...o, textColor: color };
+                              if (cleared.type === 'sticky' || cleared.type === 'dimension') {
+                                return { ...cleared, textColor: color };
                               }
-                              if (o.type === 'equation' || o.type === 'table') {
-                                return { ...o, color };
+                              if (cleared.type === 'equation' || cleared.type === 'table') {
+                                return { ...cleared, color };
                               }
-                              return o;
+                              return cleared;
                             },
                             recordHistory
                           );
@@ -1594,18 +2458,24 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       );
                       const widthIds = widthObjs.map((o) => o.id);
                       const commonWidth = resolveUniform<number>(
-                        widthObjs.map((o) => o.strokeWidth),
-                        (v) => Math.round(v * 10) / 10
+                        widthObjs.map(
+                          (o) => resolveObjectEffectiveAppearance(o, layerMap, defaultInk).strokeWidth
+                        ),
+                        (v) => Math.round(v * 100) / 100
                       );
                       const applyMultiWidth = (w: number, recordHistory = true) => {
                         try {
-                          const clampedW = Math.max(1, Math.min(36, w));
+                          const clampedW = Math.max(0.25, Math.min(36, w));
                           props.onUpdateObjects(
                             widthIds,
-                            (o) =>
-                              o.type === 'shape' || o.type === 'line' || o.type === 'stroke'
-                                ? { ...o, strokeWidth: clampedW }
-                                : o,
+                            (o) => {
+                              const cleared = clearObjectByLayerFlag(o, 'strokeWidth');
+                              return cleared.type === 'shape' ||
+                                cleared.type === 'line' ||
+                                cleared.type === 'stroke'
+                                ? { ...cleared, strokeWidth: clampedW }
+                                : cleared;
+                            },
                             recordHistory
                           );
                         } catch {
@@ -1613,7 +2483,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         }
                       };
 
-                      // V1.11.16: Tipo / patrón de línea común para selección múltiple y grupos
+                      // V1.11.16 + V1.11.17: Tipo / patrón de línea común con soporte real de "Por capa"
                       const lineStyleObjs = multiTargets.filter(
                         (o) =>
                           o.type === 'shape' ||
@@ -1622,48 +2492,72 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           o.type === 'dimension'
                       );
                       const lineStyleIds = lineStyleObjs.map((o) => o.id);
+                      const allLineStyleByLayer =
+                        lineStyleObjs.length > 0 &&
+                        lineStyleObjs.every((o) => Boolean(o.byLayer?.strokeStyle));
                       const commonLineStyle = resolveUniform<StrokeStyle>(
-                        lineStyleObjs.map((o) => {
-                          if (o.type === 'line') {
-                            return resolveEffectiveLineStrokeStyle(o.strokeStyle, o.lineKind);
-                          }
-                          if (o.type === 'dimension') {
-                            return o.dimStrokeStyle ?? 'solid';
-                          }
-                          return o.strokeStyle ?? 'solid';
-                        })
+                        lineStyleObjs.map(
+                          (o) => resolveObjectEffectiveAppearance(o, layerMap, defaultInk).strokeStyle
+                        )
                       );
                       const applyMultiLineStyle = (nextVal: StrokeStyle | 'by-layer') => {
                         try {
-                          const targetStyle: StrokeStyle = nextVal === 'by-layer' ? 'solid' : nextVal;
                           props.onUpdateObjects(
                             lineStyleIds,
                             (o) => {
-                              if (o.type === 'line') {
+                              if (nextVal === 'by-layer') {
+                                const layer = props.board.layers.find((l) => l.id === o.layerId);
+                                const lStyle = resolveLayerStrokeStyle(layer);
+                                const withFlag = updateObjectByLayerFlag(o, 'strokeStyle', true);
+                                if (withFlag.type === 'line') {
+                                  const synced = syncLineKindAndStrokeStyle(
+                                    withFlag.lineKind,
+                                    withFlag.strokeStyle,
+                                    { strokeStyle: lStyle }
+                                  );
+                                  return {
+                                    ...withFlag,
+                                    lineKind: synced.lineKind,
+                                    strokeStyle: synced.strokeStyle,
+                                  };
+                                }
+                                if (withFlag.type === 'shape' || withFlag.type === 'stroke') {
+                                  return { ...withFlag, strokeStyle: lStyle };
+                                }
+                                if (withFlag.type === 'dimension') {
+                                  return {
+                                    ...withFlag,
+                                    dimStrokeStyle: lStyle,
+                                    extStrokeStyle: lStyle,
+                                  };
+                                }
+                                return withFlag;
+                              }
+
+                              const cleared = clearObjectByLayerFlag(o, 'strokeStyle');
+                              if (cleared.type === 'line') {
                                 const synced = syncLineKindAndStrokeStyle(
-                                  o.lineKind,
-                                  o.strokeStyle,
-                                  { strokeStyle: targetStyle }
+                                  cleared.lineKind,
+                                  cleared.strokeStyle,
+                                  { strokeStyle: nextVal }
                                 );
                                 return {
-                                  ...o,
+                                  ...cleared,
                                   lineKind: synced.lineKind,
                                   strokeStyle: synced.strokeStyle,
                                 };
                               }
-                              if (o.type === 'shape' || o.type === 'stroke') {
-                                return { ...o, strokeStyle: targetStyle };
+                              if (cleared.type === 'shape' || cleared.type === 'stroke') {
+                                return { ...cleared, strokeStyle: nextVal };
                               }
-                              if (o.type === 'dimension') {
+                              if (cleared.type === 'dimension') {
                                 return {
-                                  ...o,
-                                  dimStrokeStyle:
-                                    nextVal === 'by-layer' ? undefined : targetStyle,
-                                  extStrokeStyle:
-                                    nextVal === 'by-layer' ? undefined : targetStyle,
+                                  ...cleared,
+                                  dimStrokeStyle: nextVal,
+                                  extStrokeStyle: nextVal,
                                 };
                               }
-                              return o;
+                              return cleared;
                             },
                             true
                           );
@@ -2032,7 +2926,13 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                               </span>
                               <select
                                 disabled={multiDisabled}
-                                value={commonLineStyle === 'mixed' ? '__mixed__' : commonLineStyle}
+                                value={
+                                  allLineStyleByLayer
+                                    ? 'by-layer'
+                                    : commonLineStyle === 'mixed'
+                                    ? '__mixed__'
+                                    : commonLineStyle
+                                }
                                 onChange={(e) => {
                                   const val = e.target.value;
                                   if (val === '__mixed__') return;
@@ -2040,7 +2940,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                                 }}
                                 className="max-w-[148px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs disabled:opacity-50"
                               >
-                                {commonLineStyle === 'mixed' && (
+                                {commonLineStyle === 'mixed' && !allLineStyleByLayer && (
                                   <option value="__mixed__" disabled>
                                     Mixto
                                   </option>
@@ -2169,20 +3069,23 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     <div className="flex items-center justify-between">
                       <span className="text-slate-600 dark:text-slate-400">Color de borde</span>
                       <ColorSwatchPicker
-                        value={single.strokeColor}
+                        value={singleAppearance?.strokeColor ?? single.strokeColor}
                         customSwatches={props.settings.customColorSwatches}
                         onUpdateCustomSwatches={updateCustomSwatches}
                         onStartPreview={startObjectColorPreview}
                         onPreviewColor={(c) =>
                           props.onUpdateObjects(
                             [single.id],
-                            (o) => ({ ...(o as ShapeObject), strokeColor: c }),
+                            (o) => ({
+                              ...(clearObjectByLayerFlag(o, 'color') as ShapeObject),
+                              strokeColor: c,
+                            }),
                             false
                           )
                         }
                         onCommitColor={(c) =>
                           commitObjectColorWithPreview([single.id], (o) => ({
-                            ...(o as ShapeObject),
+                            ...(clearObjectByLayerFlag(o, 'color') as ShapeObject),
                             strokeColor: c,
                           }))
                         }
@@ -2249,16 +3152,19 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     <div>
                       <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
                         <span>Grosor</span>
-                        <span className="font-mono-tabular">{single.strokeWidth} px</span>
+                        <span className="font-mono-tabular">
+                          {singleAppearance?.strokeWidth ?? single.strokeWidth} px
+                        </span>
                       </label>
                       <input
                         type="range"
-                        min={1}
+                        min={0.5}
                         max={16}
-                        value={single.strokeWidth}
+                        step={0.5}
+                        value={singleAppearance?.strokeWidth ?? single.strokeWidth}
                         onChange={(e) =>
                           props.onUpdateObjects([single.id], (o) => ({
-                            ...(o as ShapeObject),
+                            ...(clearObjectByLayerFlag(o, 'strokeWidth') as ShapeObject),
                             strokeWidth: Number(e.target.value),
                           }))
                         }
@@ -2268,10 +3174,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     <div className="flex items-center justify-between">
                       <span className="text-slate-600 dark:text-slate-400">Estilo</span>
                       <select
-                        value={single.strokeStyle}
+                        value={singleAppearance?.strokeStyle ?? single.strokeStyle}
                         onChange={(e) =>
                           props.onUpdateObjects([single.id], (o) => ({
-                            ...(o as ShapeObject),
+                            ...(clearObjectByLayerFlag(o, 'strokeStyle') as ShapeObject),
                             strokeStyle: e.target.value as StrokeStyle,
                           }))
                         }
@@ -2426,10 +3332,9 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
 
                 {/* Specific: Line */}
                 {single?.type === 'line' && (() => {
-                  const effectiveStyle = resolveEffectiveLineStrokeStyle(
-                    single.strokeStyle,
-                    single.lineKind
-                  );
+                  const effectiveStyle =
+                    singleAppearance?.strokeStyle ??
+                    resolveEffectiveLineStrokeStyle(single.strokeStyle, single.lineKind);
                   const lineCaps = resolveLineEndpointCaps(single);
                   return (
                     <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
@@ -2441,7 +3346,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           onChange={(e) => {
                             const nextKind = e.target.value as LineKind;
                             props.onUpdateObjects([single.id], (o) => {
-                              const cur = o as LineObject;
+                              const cur = clearObjectByLayerFlag(o, 'strokeStyle') as LineObject;
                               const synced = syncLineKindAndStrokeStyle(
                                 cur.lineKind,
                                 cur.strokeStyle,
@@ -2472,20 +3377,23 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       <div className="flex items-center justify-between">
                         <span className="text-slate-600 dark:text-slate-400">Color</span>
                         <ColorSwatchPicker
-                          value={single.strokeColor}
+                          value={singleAppearance?.strokeColor ?? single.strokeColor}
                           customSwatches={props.settings.customColorSwatches}
                           onUpdateCustomSwatches={updateCustomSwatches}
                           onStartPreview={startObjectColorPreview}
                           onPreviewColor={(c) =>
                             props.onUpdateObjects(
                               [single.id],
-                              (o) => ({ ...(o as LineObject), strokeColor: c }),
+                              (o) => ({
+                                ...(clearObjectByLayerFlag(o, 'color') as LineObject),
+                                strokeColor: c,
+                              }),
                               false
                             )
                           }
                           onCommitColor={(c) =>
                             commitObjectColorWithPreview([single.id], (o) => ({
-                              ...(o as LineObject),
+                              ...(clearObjectByLayerFlag(o, 'color') as LineObject),
                               strokeColor: c,
                             }))
                           }
@@ -2496,16 +3404,19 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       <div>
                         <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
                           <span>Grosor</span>
-                          <span className="font-mono-tabular">{single.strokeWidth} px</span>
+                          <span className="font-mono-tabular">
+                            {singleAppearance?.strokeWidth ?? single.strokeWidth} px
+                          </span>
                         </label>
                         <input
                           type="range"
-                          min={1}
+                          min={0.5}
                           max={14}
-                          value={single.strokeWidth}
+                          step={0.5}
+                          value={singleAppearance?.strokeWidth ?? single.strokeWidth}
                           onChange={(e) =>
                             props.onUpdateObjects([single.id], (o) => ({
-                              ...(o as LineObject),
+                              ...(clearObjectByLayerFlag(o, 'strokeWidth') as LineObject),
                               strokeWidth: Number(e.target.value),
                             }))
                           }
@@ -2519,7 +3430,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           onChange={(e) => {
                             const nextStyle = e.target.value as StrokeStyle;
                             props.onUpdateObjects([single.id], (o) => {
-                              const cur = o as LineObject;
+                              const cur = clearObjectByLayerFlag(o, 'strokeStyle') as LineObject;
                               const synced = syncLineKindAndStrokeStyle(
                                 cur.lineKind,
                                 cur.strokeStyle,
@@ -2598,20 +3509,23 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     <div className="flex items-center justify-between">
                       <span className="text-slate-600 dark:text-slate-400">Color de trazo</span>
                       <ColorSwatchPicker
-                        value={single.color}
+                        value={singleAppearance?.color ?? single.color}
                         customSwatches={props.settings.customColorSwatches}
                         onUpdateCustomSwatches={updateCustomSwatches}
                         onStartPreview={startObjectColorPreview}
                         onPreviewColor={(c) =>
                           props.onUpdateObjects(
                             [single.id],
-                            (o) => ({ ...(o as StrokeObject), color: c }),
+                            (o) => ({
+                              ...(clearObjectByLayerFlag(o, 'color') as StrokeObject),
+                              color: c,
+                            }),
                             false
                           )
                         }
                         onCommitColor={(c) =>
                           commitObjectColorWithPreview([single.id], (o) => ({
-                            ...(o as StrokeObject),
+                            ...(clearObjectByLayerFlag(o, 'color') as StrokeObject),
                             color: c,
                           }))
                         }
@@ -2622,21 +3536,41 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     <div>
                       <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
                         <span>Grosor</span>
-                        <span className="font-mono-tabular">{single.strokeWidth} px</span>
+                        <span className="font-mono-tabular">
+                          {singleAppearance?.strokeWidth ?? single.strokeWidth} px
+                        </span>
                       </label>
                       <input
                         type="range"
-                        min={1}
+                        min={0.5}
                         max={36}
-                        value={single.strokeWidth}
+                        step={0.5}
+                        value={singleAppearance?.strokeWidth ?? single.strokeWidth}
                         onChange={(e) =>
                           props.onUpdateObjects([single.id], (o) => ({
-                            ...(o as StrokeObject),
+                            ...(clearObjectByLayerFlag(o, 'strokeWidth') as StrokeObject),
                             strokeWidth: Number(e.target.value),
                           }))
                         }
                         className="w-full accent-blue-600"
                       />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600 dark:text-slate-400">Estilo</span>
+                      <select
+                        value={singleAppearance?.strokeStyle ?? single.strokeStyle}
+                        onChange={(e) =>
+                          props.onUpdateObjects([single.id], (o) => ({
+                            ...(clearObjectByLayerFlag(o, 'strokeStyle') as StrokeObject),
+                            strokeStyle: e.target.value as StrokeStyle,
+                          }))
+                        }
+                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
+                      >
+                        <option value="solid">Sólido</option>
+                        <option value="dashed">Discontinuo</option>
+                        <option value="dotted">Punteado</option>
+                      </select>
                     </div>
                   </div>
                 )}
@@ -2704,7 +3638,9 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     props.onUpdateObjects(
                       [single.id],
                       (o) => {
-                        const t = o as TextObject;
+                        const t = (patch.color !== undefined
+                          ? clearObjectByLayerFlag(o, 'color')
+                          : o) as TextObject;
                         const nextP = applyStyleToAllParagraphs(
                           ensureTextParagraphs(t),
                           patch,
@@ -3071,7 +4007,9 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         </span>
                         <ColorSwatchPicker
                           value={
-                            textSummary.color === 'mixed'
+                            singleAppearance?.inheritsColor
+                              ? singleAppearance.color
+                              : textSummary.color === 'mixed'
                               ? 'mixed'
                               : safeColorInputValue
                           }
@@ -4215,20 +5153,23 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       <span className="text-slate-600 dark:text-slate-400">Color de texto</span>
                       <ColorSwatchPicker
                         compact
-                        value={single.textColor}
+                        value={singleAppearance?.textColor ?? single.textColor}
                         customSwatches={props.settings.customColorSwatches}
                         onUpdateCustomSwatches={updateCustomSwatches}
                         onStartPreview={startObjectColorPreview}
                         onPreviewColor={(c) =>
                           props.onUpdateObjects(
                             [single.id],
-                            (o) => ({ ...(o as StickyObject), textColor: c }),
+                            (o) => ({
+                              ...(clearObjectByLayerFlag(o, 'color') as StickyObject),
+                              textColor: c,
+                            }),
                             false
                           )
                         }
                         onCommitColor={(c) =>
                           commitObjectColorWithPreview([single.id], (o) => ({
-                            ...(o as StickyObject),
+                            ...(clearObjectByLayerFlag(o, 'color') as StickyObject),
                             textColor: c,
                           }))
                         }
@@ -4317,20 +5258,23 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                     <div className="flex items-center justify-between">
                       <span className="text-slate-600 dark:text-slate-400">Color de tinta</span>
                       <ColorSwatchPicker
-                        value={single.color}
+                        value={singleAppearance?.color ?? single.color}
                         customSwatches={props.settings.customColorSwatches}
                         onUpdateCustomSwatches={updateCustomSwatches}
                         onStartPreview={startObjectColorPreview}
                         onPreviewColor={(c) =>
                           props.onUpdateObjects(
                             [single.id],
-                            (o) => ({ ...(o as EquationObject), color: c }),
+                            (o) => ({
+                              ...(clearObjectByLayerFlag(o, 'color') as EquationObject),
+                              color: c,
+                            }),
                             false
                           )
                         }
                         onCommitColor={(c) =>
                           commitObjectColorWithPreview([single.id], (o) => ({
-                            ...(o as EquationObject),
+                            ...(clearObjectByLayerFlag(o, 'color') as EquationObject),
                             color: c,
                           }))
                         }
@@ -4744,7 +5688,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                       <div className="flex items-center justify-between">
                         <span className="text-slate-600 dark:text-slate-400">Color general</span>
                         <ColorSwatchPicker
-                          value={dim.strokeColor}
+                          value={singleAppearance?.strokeColor ?? dim.strokeColor}
                           customSwatches={props.settings.customColorSwatches}
                           onUpdateCustomSwatches={updateCustomSwatches}
                           onStartPreview={startObjectColorPreview}
@@ -4752,7 +5696,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                             props.onUpdateObjects(
                               [dim.id],
                               (o) => ({
-                                ...(o as DimensionObject),
+                                ...(clearObjectByLayerFlag(o, 'color') as DimensionObject),
                                 strokeColor: c,
                                 textColor: c,
                               }),
@@ -4761,7 +5705,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           }
                           onCommitColor={(c) =>
                             commitObjectColorWithPreview([dim.id], (o) => ({
-                              ...(o as DimensionObject),
+                              ...(clearObjectByLayerFlag(o, 'color') as DimensionObject),
                               strokeColor: c,
                               textColor: c,
                             }))
@@ -4795,7 +5739,11 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         <div className="flex items-center justify-between">
                           <span className="text-slate-600 dark:text-slate-400">Color</span>
                           <ColorSwatchPicker
-                            value={dim.dimStrokeColor || dim.strokeColor}
+                            value={
+                              dim.dimStrokeColor ||
+                              singleAppearance?.strokeColor ||
+                              dim.strokeColor
+                            }
                             customSwatches={props.settings.customColorSwatches}
                             onUpdateCustomSwatches={updateCustomSwatches}
                             onStartPreview={startObjectColorPreview}
@@ -4822,10 +5770,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-slate-600 dark:text-slate-400">Estilo</span>
                           <select
-                            value={dim.dimStrokeStyle ?? 'solid'}
+                            value={singleAppearance?.strokeStyle ?? dim.dimStrokeStyle ?? 'solid'}
                             onChange={(e) =>
                               props.onUpdateObjects([dim.id], (o) => ({
-                                ...(o as DimensionObject),
+                                ...(clearObjectByLayerFlag(o, 'strokeStyle') as DimensionObject),
                                 dimStrokeStyle: e.target.value as StrokeStyle,
                               }))
                             }
@@ -4840,7 +5788,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                           <label className="flex justify-between text-slate-600 dark:text-slate-400 mb-1">
                             <span>Grosor</span>
                             <span className="font-mono-tabular">
-                              {(dim.dimStrokeWidth ?? 1.4).toFixed(1)} px
+                              {(singleAppearance?.strokeWidth ?? dim.dimStrokeWidth ?? 1.4).toFixed(1)} px
                             </span>
                           </label>
                           <input
@@ -4848,10 +5796,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
                             min={0.6}
                             max={6}
                             step={0.2}
-                            value={dim.dimStrokeWidth ?? 1.4}
+                            value={singleAppearance?.strokeWidth ?? dim.dimStrokeWidth ?? 1.4}
                             onChange={(e) =>
                               props.onUpdateObjects([dim.id], (o) => ({
-                                ...(o as DimensionObject),
+                                ...(clearObjectByLayerFlag(o, 'strokeWidth') as DimensionObject),
                                 dimStrokeWidth: Number(e.target.value),
                               }))
                             }
@@ -5397,32 +6345,30 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
         )}
 
         {tab === 'layers' && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                Capas del tablero
-              </span>
-              <button
-                type="button"
-                onClick={props.onLayerAdd}
-                className="flex items-center gap-1 px-2 py-1 rounded theme-accent-btn text-[11px] font-medium"
-              >
-                <Plus className="w-3 h-3" />
-                Nueva capa
-              </button>
-            </div>
-
+          <div className="space-y-3 flex flex-col min-h-full">
             {selectedIds.length > 0 && (
-              <div className="p-2 rounded bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900">
-                <label className="block text-[11px] text-blue-800 dark:text-blue-200 mb-1">
+              <div
+                className="p-2 rounded-lg border space-y-1"
+                style={{
+                  backgroundColor: 'var(--ui-accent-soft)',
+                  borderColor: 'var(--ui-accent)',
+                  color: 'var(--ui-accent-text)',
+                }}
+              >
+                <label className="block text-[11px] font-medium">
                   Mover selección ({selectedIds.length}) a capa:
                 </label>
                 <select
                   value={props.selectedObjects[0]?.layerId || props.board.activeLayerId}
                   onChange={(e) => props.onAssignToLayer(e.target.value)}
-                  className="w-full rounded border border-blue-300 dark:border-blue-800 bg-white dark:bg-slate-900 px-2 py-1 text-xs"
+                  className="w-full rounded border px-2 py-1 text-xs outline-none"
+                  style={{
+                    backgroundColor: 'var(--ui-surface)',
+                    borderColor: 'var(--ui-border)',
+                    color: 'var(--ui-text)',
+                  }}
                 >
-                  {props.board.layers.map((l) => (
+                  {[...props.board.layers].reverse().map((l) => (
                     <option key={l.id} value={l.id}>
                       {l.name}
                     </option>
@@ -5431,147 +6377,75 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo((props) 
               </div>
             )}
 
-            <div className="space-y-2">
-              {[...props.board.layers].reverse().map((layer) => {
-                const isActive = layer.id === props.board.activeLayerId;
-                const layerObjects = props.board.objects.filter((o) => o.layerId === layer.id);
-                return (
-                  <div
-                    key={layer.id}
-                    className={`rounded-lg border p-2 ${
-                      isActive
-                        ? 'border-blue-500 bg-blue-50/40 dark:bg-blue-950/20'
-                        : 'border-slate-200 dark:border-slate-800'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      {editingLayerId === layer.id ? (
-                        <input
-                          autoFocus
-                          type="text"
-                          value={layerNameDraft}
-                          onChange={(e) => setLayerNameDraft(e.target.value)}
-                          onBlur={() => {
-                            if (layerNameDraft.trim()) {
-                              props.onLayerUpdate(layer.id, { name: layerNameDraft.trim() });
-                            }
-                            setEditingLayerId(null);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              if (layerNameDraft.trim()) {
-                                props.onLayerUpdate(layer.id, { name: layerNameDraft.trim() });
-                              }
-                              setEditingLayerId(null);
-                            }
-                          }}
-                          className="flex-1 min-w-0 px-1.5 py-0.5 text-xs border border-blue-500 rounded bg-white dark:bg-slate-900"
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => props.onLayerSelect(layer.id)}
-                          onDoubleClick={() => {
-                            setEditingLayerId(layer.id);
-                            setLayerNameDraft(layer.name);
-                          }}
-                          className="flex-1 text-left font-medium text-slate-800 dark:text-slate-100 truncate"
-                          title="Clic para activar, doble clic para renombrar"
-                        >
-                          {layer.name}{' '}
-                          <span className="text-[10px] text-slate-400 tabular-nums">
-                            ({layerObjects.length})
-                          </span>
-                        </button>
-                      )}
-                      <div className="flex items-center gap-0.5 shrink-0">
-                        <label
-                          className="w-4 h-4 rounded border cursor-pointer shrink-0 mr-0.5 block"
-                          style={{
-                            backgroundColor: layer.color || defaultInk,
-                            borderColor: 'var(--ui-border)',
-                          }}
-                          title="Color de capa (usado por 'Por capa' en rellenos)"
-                        >
-                          <input
-                            type="color"
-                            value={layer.color || defaultInk}
-                            onChange={(e) =>
-                              props.onLayerUpdate(layer.id, { color: e.target.value })
-                            }
-                            className="sr-only"
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            props.onLayerUpdate(layer.id, { visible: !layer.visible })
-                          }
-                          className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800"
-                          title={layer.visible ? 'Ocultar capa' : 'Mostrar capa'}
-                        >
-                          {layer.visible ? (
-                            <Eye className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
-                          ) : (
-                            <EyeOff className="w-3.5 h-3.5 text-slate-400" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => props.onLayerUpdate(layer.id, { locked: !layer.locked })}
-                          className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800"
-                          title={layer.locked ? 'Desbloquear capa' : 'Bloquear capa'}
-                        >
-                          {layer.locked ? (
-                            <Lock className="w-3.5 h-3.5 text-amber-600" />
-                          ) : (
-                            <Unlock className="w-3.5 h-3.5 text-slate-400" />
-                          )}
-                        </button>
-                        {props.board.layers.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => props.onLayerDelete(layer.id)}
-                            className="p-1 rounded hover:bg-red-100 text-red-500"
-                            title="Eliminar capa"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {layerObjects.length > 0 && (
-                      <div className="mt-1.5 pl-2 space-y-0.5 max-h-32 overflow-y-auto panel-scroll">
-                        {layerObjects.map((o) => {
-                          const isSel = selectedIds.includes(o.id);
-                          return (
-                            <button
-                              key={o.id}
-                              type="button"
-                              onClick={() => props.onSelectIds([o.id])}
-                              className={`w-full text-left px-2 py-1 rounded text-[11px] truncate flex items-center justify-between ${
-                                isSel
-                                  ? 'bg-blue-600 text-white'
-                                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                              }`}
-                            >
-                              <span className="truncate">{objectTypeLabel(o)}</span>
-                              {o.locked && <Lock className="w-2.5 h-2.5 shrink-0 ml-1" />}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+            <div className="flex-1 min-h-[340px] flex flex-col">
+              <LayerManagerPanel
+                layers={props.board.layers}
+                layerGroups={props.board.layerGroups}
+                activeLayerId={props.board.activeLayerId}
+                isolatedLayerState={props.board.isolatedLayerState}
+                objects={props.board.objects}
+                selectedObjectIds={selectedIds}
+                defaultInk={defaultInk}
+                variant="sidebar"
+                onOpenModal={props.onOpenLayerManager}
+                onLayerSelect={props.onLayerSelect}
+                onLayerAdd={props.onLayerAdd}
+                onLayerUpdate={props.onLayerUpdate}
+                onLayerDelete={props.onLayerDelete}
+                onDuplicateLayer={
+                  props.onDuplicateLayer ?? (() => undefined)
+                }
+                onReorderLayer={
+                  props.onReorderLayer ?? (() => undefined)
+                }
+                onMoveLayerToIndex={props.onMoveLayerToIndex}
+                onBatchLayerUpdate={
+                  props.onBatchLayerUpdate ?? (() => undefined)
+                }
+                onBatchLayerDelete={
+                  props.onBatchLayerDelete ?? (() => undefined)
+                }
+                onBatchDuplicateLayers={
+                  props.onBatchDuplicateLayers ?? (() => undefined)
+                }
+                onIsolateLayer={
+                  props.onIsolateLayer ?? (() => undefined)
+                }
+                onRestoreIsolation={
+                  props.onRestoreIsolation ?? (() => undefined)
+                }
+                onShowAllLayers={
+                  props.onShowAllLayers ?? (() => undefined)
+                }
+                onSetAllLayersLocked={
+                  props.onSetAllLayersLocked ?? (() => undefined)
+                }
+                onSelectLayerObjects={
+                  props.onSelectLayerObjects ?? (() => undefined)
+                }
+                onAssignObjectsToLayer={props.onAssignToLayer}
+                onGroupCreate={
+                  props.onGroupCreate ?? (() => undefined)
+                }
+                onGroupUpdate={
+                  props.onGroupUpdate ?? (() => undefined)
+                }
+                onGroupDelete={
+                  props.onGroupDelete ?? (() => undefined)
+                }
+                onMoveLayersToGroup={
+                  props.onMoveLayersToGroup ?? (() => undefined)
+                }
+              />
             </div>
 
             {/* Administración de grupos (incluye grupos anidados) */}
-            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="pt-3 border-t space-y-2" style={{ borderColor: 'var(--ui-border)' }}>
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <span
+                  className="text-[11px] font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--ui-text-muted)' }}
+                >
                   Grupos de objetos
                 </span>
                 {selectedIds.length >= 2 && (

@@ -15,6 +15,7 @@ import type {
 } from '../types/whiteboard';
 import { isFixedSizeBoard, normalizarAjustesHoja, normalizarHojas } from './boardSizes';
 import { getTableDefaultRunStyle, normalizarTabla } from './tableUtils';
+import { normalizeBoardLayers } from './layerUtils';
 // OPT: 1.6 — Caché WeakMap/LRU para normalización repetida de párrafos
 import { getOrComputeNormalizedParagraphs } from './textMeasureCache';
 
@@ -32,6 +33,7 @@ export interface SelectionStyleSummary {
   bold: MixedOr<boolean>;
   italic: MixedOr<boolean>;
   underline: MixedOr<boolean>;
+  strikethrough: MixedOr<boolean>;
   fontSize: MixedOr<number>;
   color: MixedOr<string>;
   fontFamily: MixedOr<TextFontFamily>;
@@ -45,6 +47,7 @@ export interface ResolvedTextRunStyle {
   bold: boolean;
   italic: boolean;
   underline: boolean;
+  strikethrough: boolean;
   fontSize: number;
   color: string;
   fontFamily: TextFontFamily;
@@ -145,6 +148,7 @@ const FALLBACK_DEFAULTS: ResolvedTextRunStyle = {
   bold: false,
   italic: false,
   underline: false,
+  strikethrough: false,
   fontSize: 18,
   color: '#0f172a',
   fontFamily: 'sans',
@@ -156,7 +160,7 @@ export function getDefaultRunStyle(
     | Partial<
         Pick<
           TextObject,
-          'bold' | 'italic' | 'underline' | 'fontSize' | 'color' | 'fontFamily'
+          'bold' | 'italic' | 'underline' | 'strikethrough' | 'fontSize' | 'color' | 'fontFamily'
         >
       >
     | null
@@ -169,6 +173,7 @@ export function getDefaultRunStyle(
     bold: Boolean(obj.bold),
     italic: Boolean(obj.italic),
     underline: Boolean(obj.underline),
+    strikethrough: Boolean(obj.strikethrough),
     fontSize: sanitizeStoredFontSize(
       typeof obj.fontSize === 'number' ? obj.fontSize : Number(obj.fontSize) || 18
     ),
@@ -194,6 +199,7 @@ export function resolveRunStyle(
     bold: run.bold ?? safeDefaults.bold,
     italic: run.italic ?? safeDefaults.italic,
     underline: run.underline ?? safeDefaults.underline,
+    strikethrough: run.strikethrough ?? safeDefaults.strikethrough,
     fontSize:
       run.fontSize !== undefined && run.fontSize !== null
         ? sanitizeStoredFontSize(Number(run.fontSize), safeDefaults.fontSize)
@@ -240,6 +246,7 @@ export function runStylesEqual(
     ra.bold === rb.bold &&
     ra.italic === rb.italic &&
     ra.underline === rb.underline &&
+    ra.strikethrough === rb.strikethrough &&
     ra.fontSize === rb.fontSize &&
     ra.color.toLowerCase() === rb.color.toLowerCase() &&
     ra.fontFamily === rb.fontFamily
@@ -254,6 +261,7 @@ function makeRun(text: string, style: ResolvedTextRunStyle, math?: TextRunMath):
     bold: Boolean(style.bold),
     italic: Boolean(style.italic),
     underline: Boolean(style.underline),
+    ...(style.strikethrough ? { strikethrough: true } : {}),
     fontSize: sanitizeStoredFontSize(style.fontSize),
     color: typeof style.color === 'string' && style.color.trim() ? style.color : '#0f172a',
     fontFamily: VALID_FONTS.has(style.fontFamily) ? style.fontFamily : 'sans',
@@ -358,7 +366,7 @@ export function createParagraphsFromPlainText(
 
 // Detecta si una cadena contiene etiquetas HTML de texto enriquecido permitidas
 function looksLikeRichHtml(value: string): boolean {
-  return /<\/?(b|strong|i|em|u|ins|span|p|div|br|ul|ol|li)\b[^>]*>/i.test(value);
+  return /<\/?(b|strong|i|em|u|ins|s|strike|del|span|p|div|br|ul|ol|li)\b[^>]*>/i.test(value);
 }
 
 // Normalizador universal a prueba de fallos: acepta string plano, HTML, arreglo de tramos, párrafos, null, undefined o cualquier objeto inválido
@@ -571,6 +579,7 @@ export function migrateTextObject(obj: TextObject): TextObject {
     bold: firstRun.bold,
     italic: firstRun.italic,
     underline: firstRun.underline,
+    ...(firstRun.strikethrough ? { strikethrough: true } : {}),
     backgroundColor:
       typeof obj?.backgroundColor === 'string' && obj.backgroundColor.trim()
         ? obj.backgroundColor
@@ -659,6 +668,7 @@ export function repairCorruptedTextObject(obj: Partial<TextObject> & { id: strin
     bold: defaults.bold,
     italic: defaults.italic,
     underline: defaults.underline,
+    ...(defaults.strikethrough ? { strikethrough: true } : {}),
     align: safeAlign,
     color: defaults.color,
     backgroundColor:
@@ -795,22 +805,29 @@ export function validateAndNormalizeProject(
 
     let repairedTextCount = 0;
     const nextBoards = project.boards.map((board) => {
-      const safeLayers =
-        Array.isArray(board.layers) && board.layers.length > 0
-          ? board.layers
-          : [{ id: 'layer_main', name: 'Capa Principal', visible: true, locked: false }];
-      const fallbackLayerId = safeLayers[0].id;
-      const safeObjects = Array.isArray(board.objects)
-        ? board.objects
+      const normalizedLayerBoard = normalizeBoardLayers(board);
+      const fallbackLayerId =
+        normalizedLayerBoard.layers.find((l) => l.isDefault)?.id ||
+        normalizedLayerBoard.layers[0].id;
+      const validLayerIdSet = new Set(normalizedLayerBoard.layers.map((l) => l.id));
+      const safeObjects = Array.isArray(normalizedLayerBoard.objects)
+        ? normalizedLayerBoard.objects
             .filter((o): o is CanvasObject => Boolean(o && typeof o === 'object' && o.type))
             .map((obj) => {
+              const assignedLayerId =
+                typeof obj.layerId === 'string' && validLayerIdSet.has(obj.layerId)
+                  ? obj.layerId
+                  : fallbackLayerId;
               if (obj.type === 'table') {
                 // Normaliza tablas al cargar o restaurar proyectos manteniendo compatibilidad retroactiva
-                return normalizarTabla(obj as TableObject, {
-                  layerId: fallbackLayerId,
-                });
+                return normalizarTabla(
+                  { ...(obj as TableObject), layerId: assignedLayerId },
+                  { layerId: fallbackLayerId }
+                );
               }
-              if (obj.type !== 'text') return obj;
+              if (obj.type !== 'text') {
+                return obj.layerId === assignedLayerId ? obj : { ...obj, layerId: assignedLayerId };
+              }
               const t = obj as Partial<TextObject>;
               const validContent = typeof t.content === 'string';
               const validParagraphs =
@@ -828,27 +845,30 @@ export function validateAndNormalizeProject(
                 return repairCorruptedTextObject({
                   ...t,
                   id: typeof t.id === 'string' && t.id ? t.id : `txt_${Date.now()}`,
-                  layerId:
-                    typeof t.layerId === 'string' && t.layerId ? t.layerId : fallbackLayerId,
+                  layerId: assignedLayerId,
                 });
               }
-              return migrateTextObject(obj as TextObject);
+              const migrated = migrateTextObject(obj as TextObject);
+              return migrated.layerId === assignedLayerId
+                ? migrated
+                : { ...migrated, layerId: assignedLayerId };
             })
         : [];
-      const sheetSettings = normalizarAjustesHoja(board);
-      const sheets = isFixedSizeBoard(board) ? normalizarHojas(board) : undefined;
+      const sheetSettings = normalizarAjustesHoja(normalizedLayerBoard);
+      const sheets = isFixedSizeBoard(normalizedLayerBoard)
+        ? normalizarHojas(normalizedLayerBoard)
+        : undefined;
       // V1.11.8-15: Normaliza gridSize en un rango seguro de 8 a 100 px conservando 28 px por defecto
       const safeGridSize =
-        typeof board.gridSize === 'number' && Number.isFinite(board.gridSize)
-          ? Math.max(8, Math.min(100, Math.round(board.gridSize)))
+        typeof normalizedLayerBoard.gridSize === 'number' &&
+        Number.isFinite(normalizedLayerBoard.gridSize)
+          ? Math.max(8, Math.min(100, Math.round(normalizedLayerBoard.gridSize)))
           : 28;
       return {
-        ...board,
+        ...normalizedLayerBoard,
         ...sheetSettings,
         gridSize: safeGridSize,
         ...(sheets ? { sheets } : {}),
-        layers: safeLayers,
-        activeLayerId: board.activeLayerId || fallbackLayerId,
         objects: safeObjects,
       };
     });
@@ -992,6 +1012,7 @@ export function getSelectionStyleSummary(
       bold: merged.bold,
       italic: merged.italic,
       underline: merged.underline,
+      strikethrough: merged.strikethrough,
       fontSize: merged.fontSize,
       color: merged.color,
       fontFamily: merged.fontFamily,
@@ -1033,6 +1054,7 @@ export function getSelectionStyleSummary(
   let bold: MixedOr<boolean> = first.bold;
   let italic: MixedOr<boolean> = first.italic;
   let underline: MixedOr<boolean> = first.underline;
+  let strikethrough: MixedOr<boolean> = first.strikethrough;
   let fontSize: MixedOr<number> = first.fontSize;
   let color: MixedOr<string> = first.color;
   let fontFamily: MixedOr<TextFontFamily> = first.fontFamily;
@@ -1042,6 +1064,7 @@ export function getSelectionStyleSummary(
     if (st.bold !== bold) bold = 'mixed';
     if (st.italic !== italic) italic = 'mixed';
     if (st.underline !== underline) underline = 'mixed';
+    if (st.strikethrough !== strikethrough) strikethrough = 'mixed';
     if (st.fontSize !== fontSize) fontSize = 'mixed';
     if (st.color.toLowerCase() !== String(color).toLowerCase()) color = 'mixed';
     if (st.fontFamily !== fontFamily) fontFamily = 'mixed';
@@ -1072,6 +1095,7 @@ export function getSelectionStyleSummary(
     bold,
     italic,
     underline,
+    strikethrough,
     fontSize,
     color,
     fontFamily,
@@ -1696,6 +1720,7 @@ interface PasteInlineStyleState {
   bold: boolean;
   italic: boolean;
   underline: boolean;
+  strikethrough: boolean;
   fontSize: number;
   color: string;
   fontFamily: TextFontFamily;
@@ -1746,6 +1771,7 @@ function extractInlineStylePatch(
     (!Number.isNaN(numericWeight) && numericWeight >= 600);
   const isStyleItalic = /font-style\s*:\s*(italic|oblique)/i.test(inlineStyle);
   const isStyleUnderline = /text-decoration(?:-line)?\s*:[^;]*underline/i.test(inlineStyle);
+  const isStyleStrike = /text-decoration(?:-line)?\s*:[^;]*line-through/i.test(inlineStyle);
 
   let nextFontSize = prev.fontSize;
   let nextColor = prev.color;
@@ -1772,6 +1798,8 @@ function extractInlineStylePatch(
     bold: prev.bold || tag === 'B' || tag === 'STRONG' || isStyleBold,
     italic: prev.italic || tag === 'I' || tag === 'EM' || tag === 'CITE' || isStyleItalic,
     underline: prev.underline || tag === 'U' || tag === 'INS' || isStyleUnderline,
+    strikethrough:
+      prev.strikethrough || tag === 'S' || tag === 'STRIKE' || tag === 'DEL' || isStyleStrike,
     fontSize: nextFontSize,
     color: nextColor,
     fontFamily: nextFontFamily,
@@ -1826,6 +1854,7 @@ export function parseSanitizedHtmlToParagraphs(
               bold: st.bold,
               italic: st.italic,
               underline: st.underline,
+              ...(st.strikethrough ? { strikethrough: true } : {}),
               fontSize: st.fontSize,
               color: st.color,
               fontFamily: st.fontFamily,
@@ -1918,6 +1947,7 @@ export function parseSanitizedHtmlToParagraphs(
           bold: safeBase.bold,
           italic: safeBase.italic,
           underline: safeBase.underline,
+          strikethrough: safeBase.strikethrough,
           fontSize: safeBase.fontSize,
           color: safeBase.color,
           fontFamily: safeBase.fontFamily,
@@ -1963,6 +1993,7 @@ function parseSanitizedHtmlLightweight(
       bold: baseStyle.bold,
       italic: baseStyle.italic,
       underline: baseStyle.underline,
+      strikethrough: baseStyle.strikethrough,
       fontSize: baseStyle.fontSize,
       color: baseStyle.color,
       fontFamily: baseStyle.fontFamily,
@@ -1996,6 +2027,7 @@ function parseSanitizedHtmlLightweight(
             bold: cur.bold,
             italic: cur.italic,
             underline: cur.underline,
+            ...(cur.strikethrough ? { strikethrough: true } : {}),
             fontSize: cur.fontSize,
             color: cur.color,
             fontFamily: cur.fontFamily,
@@ -2102,6 +2134,7 @@ export function syncTextObjectFromParagraphs(
     bold: firstRun.bold,
     italic: firstRun.italic,
     underline: firstRun.underline,
+    ...(firstRun.strikethrough ? { strikethrough: true } : {}),
     fontSize: firstRun.fontSize,
     color: firstRun.color,
     fontFamily: firstRun.fontFamily,

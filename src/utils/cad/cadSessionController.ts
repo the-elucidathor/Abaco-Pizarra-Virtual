@@ -38,8 +38,8 @@ import {
   mirrorObjectsAcrossLine,
 } from './cadTransform';
 import {
+  createParametricMatrix,
   extractWorldPathPoints,
-  generatePathArray,
   resolvePathArrayBasePoint,
 } from './cadArrays';
 
@@ -663,7 +663,7 @@ export function startCadCommandSession(
       mode: 'count',
       count: 6,
       spacingWorld: 80,
-      alignToPath: false,
+      alignToPath: true,
       includeOriginalAtStart: false,
     },
     lastLineIds: [],
@@ -1445,25 +1445,29 @@ function commitPathArraySession(
     };
   }
 
-  const res = generatePathArray(
+  const res = createParametricMatrix(
     selObjs,
+    objects,
     ensureGroupsArray(groups),
-    pathObj,
     {
-      mode: session.pathArray.mode,
-      count: session.pathArray.count,
-      spacingWorld: session.pathArray.spacingWorld,
-      alignToPath: session.pathArray.alignToPath,
-      basePointMode: session.pathArray.basePointMode,
-      basePointWorld: session.pathArray.customBasePointWorld,
-      includeOriginalAtStart: session.pathArray.includeOriginalAtStart,
+      kind: 'path',
+      path: {
+        pathObjectId: pathObj.id,
+        mode: session.pathArray.mode,
+        count: session.pathArray.count,
+        spacingWorld: session.pathArray.spacingWorld,
+        alignToPath: session.pathArray.alignToPath,
+        basePointMode: session.pathArray.basePointMode,
+        customBasePointWorld: session.pathArray.customBasePointWorld,
+        includeOriginalAtStart: session.pathArray.includeOriginalAtStart,
+      },
     },
     config,
     ctx.layerId,
     ctx.zIndex
   );
 
-  if (res.error || res.createdIds.length === 0) {
+  if (res.error || res.selectIds.length === 0) {
     return {
       switchToSelect: true,
       errorNotice: res.error ?? 'No se pudieron generar copias sobre el camino.',
@@ -1479,9 +1483,9 @@ function commitPathArraySession(
   }
 
   return {
-    addObjects: res.addObjects,
-    updateGroups: [...ensureGroupsArray(groups), ...res.addGroups],
-    selectIds: res.createdIds,
+    replaceObjects: res.objects,
+    updateGroups: res.groups,
+    selectIds: res.selectIds,
     switchToSelect: true,
     nextSession: {
       ...session,
@@ -1489,7 +1493,7 @@ function commitPathArraySession(
       step: 0,
       points: [],
       pickedObjectIds: [],
-      statusMessage: `Matriz por camino aplicada (${res.createdIds.length} copia(s))`,
+      statusMessage: `Matriz por camino aplicada (${res.selectIds.length} elem.)`,
     },
   };
 }
@@ -1658,18 +1662,9 @@ export function executeCadCommandText(
       return { openArrayModal: 'polar', nextSession: session };
     }
     if (cmd === 'array-path') {
-      if (selectedIds.length === 0) {
-        return {
-          errorNotice: 'Selecciona al menos un objeto antes de generar una matriz por camino.',
-          nextSession: {
-            ...session,
-            statusMessage: 'Selecciona al menos un objeto antes de generar una matriz.',
-          },
-        };
-      }
       return {
-        startCommand: 'array-path',
-        nextSession: startCadCommandSession('array-path', session.polygonSides),
+        openArrayModal: 'path',
+        nextSession: session,
       };
     }
     if (cmd === 'group') {

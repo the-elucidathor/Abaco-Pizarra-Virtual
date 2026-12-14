@@ -219,15 +219,15 @@ class ManualPdfBuilder {
     // Cuerpo de la portada: Inicio rápido + Qué incluye esta edición
     this.y = 97;
     this.drawCallout('shortcut', 'Inicio rápido en 60 segundos', [
-      '1. Abre Proyectos para crear o cargar un pizarrón (Espacio infinito, Carta, Oficio, Doble Carta, Media Carta o Personalizado).',
-      '2. Selecciona herramientas en la barra izquierda ([V] Selección, [P] Lápiz, [E] Borrador, [T] Texto, [S] Figuras, [L] Líneas, [C] Cortar).',
-      '3. Activa las ayudas de precisión en la barra inferior: [F7] GRID, [F9] SNAP, [F8] ORT, [F10] SP, [F3] RG y [F12] DIN.',
-      '4. Pulsa [;] sobre el lienzo o escribe en la barra inferior para trazar por coordenadas exactas (X,Y, @dX,dY o @dist<ang).',
+      '1. Abre Proyectos ([Ctrl+K] en el gestor) para crear o cargar un pizarrón (Espacio infinito, Carta, Oficio, Doble Carta, Media Carta o Personalizado).',
+      '2. Selecciona herramientas a la izquierda ([V] Selección, [P] Lápiz, [E] Borrador, [T] Texto, [S] Figuras, [L] Líneas, [C] Cortar, [F] Relleno, [M] Ecuación y Bloques).',
+      '3. Activa las ayudas de precisión abajo: [F7] GRID, [F9] SNAP, [F8] ORT, [F10] SP, [F3] RG, [Shift+F11] RAS y [F12] DIN.',
+      '4. Pulsa [;] sobre el lienzo para comandos CAD, o usa [Insertar -> Tabla] y escribe "=" para calcular fórmulas seleccionando casillas con un clic.',
     ]);
 
     this.y += 3;
 
-    // Tarjetas de pilares de la versión 1.11.2 en portada
+    // Tarjetas de pilares de la versión actual en portada
     this.doc.setFont('helvetica', 'bold');
     this.doc.setFontSize(11.5);
     this.doc.setTextColor(...COLOR_DARK);
@@ -236,20 +236,20 @@ class ManualPdfBuilder {
 
     const cards: { title: string; body: string }[] = [
       {
-        title: 'Dibujo libre y borrado parcial',
-        body: 'Lápiz suave, texto enriquecido por tramos con justificado y corrector ortográfico ES/EN, borrador continuo y cuchilla de corte por intersecciones.',
+        title: 'Dibujo libre, texto y corte CAD',
+        body: 'Lápiz suave, texto con listas/justificado, selección completa al doble clic, pegado directo en lienzo, borrador parcial (E) y Cortar/Alargar CAD (C).',
       },
       {
-        title: 'Motor CAD y precisión real',
-        body: 'Coordenadas absolutas, relativas y polares; referencias geométricas RG (OSNAP), seguimiento polar SP, ORT inteligente y cotas técnicas editables.',
+        title: 'Precisión CAD y relleno Hatch',
+        body: 'Coordenadas exactas, referencias RG (OSNAP) y rastreo RAS con intersecciones en vivo, cotas de estilo dual y relleno sólido, degradado o achurado (F).',
       },
       {
-        title: 'Contenido STEM y tablas',
-        body: 'Ecuaciones KaTeX con soporte de espacios y unidades rectas, gráficas cartesianas, tablas editables con Tab e importación de imágenes y PDF.',
+        title: 'Tablas con fórmulas, KaTeX y bloques',
+        body: 'Celdas tipo hoja de cálculo con "=" y selección de casillas por clic, importación Excel/CSV, ecuaciones KaTeX en línea y hasta 50 bloques reutilizables.',
       },
       {
-        title: 'Hojas con marco y exportación limpia',
-        body: 'Márgenes configurables en mm, recorte opcional al marco, 9 temas de interfaz, 6 colores de lienzo y exportación PNG/PDF transparente.',
+        title: 'Cuadernos, temas y PDF vectorial',
+        body: 'Gestor tipo cuaderno de 3 paneles, 9 temas incluido Personalizado (WCAG AA), cuadrícula de 8 a 100 px y PDF vectorial con texto buscable.',
       },
     ];
 
@@ -765,51 +765,47 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   b.drawCoverAndReserveToc();
 
   // =========================================================================
-  // NOVEDADES DE LA VERSIÓN 1.11.6
+  // NOVEDADES DE LA VERSIÓN 1.11.17
   // =========================================================================
   b.addPage();
   b.drawSectionTitle(
     APP_VERSION,
     `Novedades de la versión ${APP_VERSION}`,
-    'Agrupación geométrica real, ecuaciones en vivo dentro del texto, actualización automática y modo sin internet.'
+    'Barra contextual Hatch (F), capas avanzadas, matrices paramétricas, editor tabular y RAS.'
   );
   b.drawParagraph(
-    `La versión ${APP_VERSION} consolida la edición nativa en PC con actualizaciones automáticas opcionales desde GitHub Releases (cuando hay conexión) y mantiene las mejoras recientes:`
+    `La edición ${APP_VERSION} reúne las mejoras acumuladas desde v1.11.8 hasta v1.11.17 para dibujo técnico, cálculo tabular, edición matemática y flujo diario sin conexión:`
   );
   b.drawBullets([
     {
-      lead: 'Actualizaciones automáticas en escritorio (v1.11.6)',
-      body: 'La aplicación nativa para Windows verifica nuevas versiones publicadas en GitHub, las descarga silenciosamente en segundo plano y avisa al usuario para reiniciar e instalarlas ahora o al cerrar (sin bloquear el trabajo sin internet).',
+      lead: 'Relleno y Sombreado Técnico / Hatch con barra contextual (tecla F)',
+      body: 'Barra superior contextual compacta para aplicar relleno Sólido, Degradado o Achurado técnico (45°, cruzado, horizontal, vertical, punteado y estructural) con vista previa en vivo, modo de punto interno o selección de contorno, herencia "Por capa", opacidad y orden detrás de contornos.',
     },
     {
-      lead: 'Agrupación real y transformación conjunta (v1.11.4)',
-      body: 'Al agrupar trazos, figuras, texto o ecuaciones (Ctrl+G), el bloque actúa como una sola unidad geométrica: al mover, escalar o rotar el grupo, todos los hijos se transforman de forma proporcional respecto al pivote del grupo.',
+      lead: 'Tablas estilo hoja de cálculo con fórmulas por clic',
+      body: 'Calcula con "=" y funciones (SUMA, PROMEDIO, MAX, MIN, CONTAR, SI, REDONDEAR), inserta referencias haciendo clic o arrastrando sobre celdas y cabeceras mientras escribes la fórmula, usa autorrelleno ($A$1), filtros, orden A-Z/Z-A, 11 preajustes de bordes SVG, buscar/reemplazar (Ctrl+F/H) e importa o pega desde Excel, CSV y XLSX.',
     },
     {
-      lead: 'Ecuaciones en tiempo real dentro del texto (v1.11.4)',
-      body: 'Inserta y edita expresiones matemáticas en vivo (en línea o en bloque) directamente dentro de cuadros de texto enriquecido usando la cinta visual de símbolos y estructuras, manteniendo también el editor independiente.',
+      lead: 'Bloques personalizados reutilizables (hasta 50)',
+      body: 'Guarda agrupaciones, selecciones múltiples o polilíneas individuales como bloques desde el menú contextual o el panel Bloques, compártelos localmente entre proyectos e insértalos con clic o arrastre conservando grupos y cotas asociativas.',
     },
     {
-      lead: 'Fondo transparente en el editor de texto (v1.11.4)',
-      body: 'Al redactar sobre el lienzo, el área de edición permanece transparente para ver la cuadrícula, renglones o diagramas subyacentes y alinear el texto con precisión.',
+      lead: 'Cortar / Alargar CAD (C), arcos, líneas y RAS (Shift+F11)',
+      body: 'La herramienta Cortar usa todos los objetos visibles como fronteras, soporta clic, barrido continuo y Shift+clic para alargar líneas, polilíneas y arcos. Además: Línea simple al abrir, 7 tipos de puntas, auto-cierre limpio en polilíneas, manejador de curvatura en arcos, tipo de línea común en selección múltiple e intersecciones dinámicas con RG y RAS.',
     },
     {
-      lead: 'Portapapeles consistente tras capturas y menú por clic derecho (v1.11.4)',
-      body: 'Copiar objetos de la pizarra tras tomar una captura prioriza correctamente el último elemento copiado, y el menú contextual de acciones aparece únicamente al hacer clic derecho sobre elementos seleccionados.',
+      lead: 'Texto enriquecido sincronizado y KaTeX avanzado',
+      body: 'Listas con viñetas y numeración 1:1 en PDF, altura y manejadores sincronizados en tiempo real, doble clic para seleccionar todo, pegado directo al lienzo (Ctrl+V o clic derecho) preservando símbolos técnicos, navegación por teclado fluida en fórmulas inline, selección bidireccional, delimitadores adaptables, evaluación en límites y unidades de ingeniería.',
     },
     {
-      lead: 'Navegación con rueda y gestión multihoja (v1.11.2–1.11.3)',
-      body: 'En formatos Carta, Oficio, Doble Carta, Media Carta y Personalizado puedes agregar, duplicar o eliminar hojas (hasta 30), desplazarte con la rueda (Ctrl + rueda para zoom) y configurar marco y márgenes en mm.',
-    },
-    {
-      lead: 'Funcionamiento nativo en PC 100% sin internet',
-      body: 'Fuentes, renderizado matemático KaTeX, graficador mathjs, importadores PDF/DOCX/XLSX, corrector ortográfico integrado y respaldo local funcionan sin depender de conexión a internet.',
+      lead: 'Cuadernos de proyectos (Ctrl+K), tema Personalizado y PDF nítido',
+      body: 'Ventana de Proyectos de 3 paneles con carpetas, favoritos, miniaturas reordenables e historial de 5 versiones; tema Personalizado con validación WCAG AA, cuadrícula ajustable de 8 a 100 px y PDF híbrido vectorial con texto buscable en ecuaciones y tablas.',
     },
   ]);
 
   b.drawIllustration(
     'novedades-1-11-1',
-    'Figura 12 · Tabla editable, formato por tramos, justificado, corrector ES/EN y ecuación con espacio.',
+    'Figura 12 · Editor tabular, formato mixto por tramos, justificado [Ctrl+J] y corrector ortográfico ES/EN.',
     49
   );
 
@@ -819,7 +815,7 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   b.drawSectionTitle(
     '1',
     'Entorno de trabajo y navegación',
-    'Zonas de la interfaz, pestañas de pizarrones, barra lateral, zoom y modo limpio.'
+    'Zonas de la interfaz, pestañas de pizarrones, 12 herramientas laterales, zoom y modo limpio.'
   );
   b.drawParagraph(
     'Ábaco Pizarra Virtual combina la agilidad de una pizarra interactiva para clases y diagramas con un motor de dibujo técnico de precisión basado en coordenadas. Su espacio de trabajo se divide en seis zonas coordinadas:'
@@ -842,25 +838,25 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
     },
     {
       lead: '3. Barra lateral izquierda',
-      body: 'Acceso rápido a Selección, Mano, Lápiz, Borrador, Texto, Figuras 2D/3D, Líneas, Cortar, Ecuaciones, Gráficas, Notas, Tablas e Importar archivos. Puede contraerse para ganar espacio.',
+      body: 'Acceso rápido a Selección, Mano, Lápiz, Borrador, Texto, Figuras 2D/3D, Líneas, Cortar, Relleno (Hatch), Ecuaciones, Insertar (Gráficas, Notas, Tablas e Importar) y Bloques personalizados. Puede contraerse para ganar espacio.',
     },
     {
       lead: '4. Lienzo central',
-      body: 'Área principal de trabajo con soporte para espacio infinito o tamaño de hoja fija con marco, cuadrículas, ejes de coordenadas, previsualización en vivo y menús contextuales.',
+      body: 'Área principal de trabajo con soporte para espacio infinito o tamaño de hoja fija con marco, cuadrículas (8–100 px), ejes de coordenadas, previsualización en vivo y menús contextuales.',
     },
     {
       lead: '5. Inspector derecho',
-      body: 'Tres pestañas: Propiedades (trazo, relleno, tamaño, rotación, fondo, marco de hoja y color del lienzo), Capas (visibilidad, bloqueo y orden) y Orden (apilamiento Z, ecuaciones, gráficas e historial).',
+      body: 'Tres pestañas: Propiedades (trazo, relleno/achurado, tamaño, rotación, propiedades comunes en selección múltiple, fondo, cuadrícula, marco y color del lienzo), Capas (visibilidad, bloqueo y color por capa) y Orden (apilamiento Z e historial).',
     },
     {
       lead: '6. Barra técnica CAD y barra de estado',
-      body: 'En la parte inferior: entrada de comandos y coordenadas, botones rápidos (LIN, PL, REC, CIR, ARC, POL, ACL, SIM, CP), ayudas (GRID, SNAP, ORT, SP, RG, DIN) y controles de zoom.',
+      body: 'En la parte inferior: entrada de comandos y coordenadas, botones rápidos (LIN, PL, REC, CIR, ARC, POL, ACL, ACA, SIM, CP), ayudas (GRID, SNAP, ORT, SP, RG, RAS, DIN), zoom y pantalla completa (F11).',
     },
   ]);
 
   b.drawIllustration(
     'barra-lateral',
-    'Figura 2 · Herramientas de la barra lateral izquierda y sus atajos de teclado.',
+    'Figura 2 · Las 12 herramientas de la barra lateral izquierda y sus atajos de teclado.',
     30
   );
 
@@ -871,8 +867,8 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
       body: 'Usa la herramienta Mano (H), mantén presionada la barra espaciadora mientras arrastras o arrastra con el botón central del ratón.',
     },
     {
-      lead: 'Zoom preciso',
-      body: 'Gira la rueda del ratón para acercar o alejar centrado en el cursor (sobre PDFs o archivos desplazables usa Ctrl + rueda), o utiliza Ctrl++ / Ctrl+- / Ctrl+0 (100%).',
+      lead: 'Zoom preciso y Pantalla completa (F11)',
+      body: 'Gira la rueda del ratón para acercar o alejar centrado en el cursor (sobre PDFs o archivos desplazables usa Ctrl + rueda), o utiliza Ctrl++ / Ctrl+- / Ctrl+0 (100%) y F11 para alternar pantalla completa.',
     },
     {
       lead: 'Modo de trabajo limpio (Ctrl+.)',
@@ -885,34 +881,41 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   ]);
 
   // =========================================================================
-  // SECCIÓN 2: PROYECTOS, ARCHIVOS Y TAMAÑOS DE PIZARRÓN
+  // SECCIÓN 2: PROYECTOS, BLOQUES, ARCHIVOS Y TAMAÑOS DE PIZARRÓN
   // =========================================================================
   b.drawSectionTitle(
     '2',
-    'Proyectos, archivos y tamaños de pizarrón',
-    'Guardado automático, historial de 5 versiones, archivos .pizarra y marco de hoja.'
+    'Proyectos, bloques, archivos y tamaños de pizarrón',
+    'Gestor tipo cuaderno (Ctrl+K), bloques reutilizables (50 máx.), versiones y hojas.'
   );
   b.drawParagraph(
-    'Todos tus avances se guardan automáticamente en almacenamiento local y puedes organizar proyectos por carpetas, conservar versiones instantáneas o respaldar archivos portables.'
+    'Todos tus avances se guardan automáticamente en almacenamiento local. El gestor de Proyectos organiza tu biblioteca con una estructura tipo cuaderno de 3 paneles y la biblioteca de Bloques comparte componentes reutilizables entre todos tus proyectos:'
   );
+
+  b.drawIllustration(
+    'bloques-proyectos',
+    'Figura 3 · Biblioteca de Bloques personalizados (N / 50) y gestor de Proyectos tipo cuaderno en 3 paneles.',
+    44
+  );
+
   b.drawBullets([
     {
-      lead: 'Gestor de proyectos locales',
-      body: 'Desde el botón Proyectos crea carpetas, busca tableros guardados, restaura instantáneas anteriores (snapshots) o descarga respaldos completos.',
+      lead: 'Ventana Proyectos locales y recuperación (3 paneles)',
+      body: 'Panel izquierdo con buscador instantáneo (Ctrl+K), Favoritos, Recientes, carpetas tipo cuaderno y pestañas de color; panel central con miniaturas vivas de cada tablero reordenables por arrastre; panel derecho con Vista previa multipágina e Historial de versiones (hasta 5 por proyecto) además de respaldos .pizarra.',
     },
     {
-      lead: 'Guardar versiones y archivos .pizarra',
-      body: 'Pulsa Ctrl+S para guardar una versión en el historial local (se conservan las últimas 5 versiones por proyecto; la más antigua se reemplaza solo tras confirmar el nuevo guardado). Desde Archivo puedes exportar o abrir archivos portables .pizarra.',
+      lead: 'Bloques personalizados reutilizables (hasta 50)',
+      body: 'Selecciona una agrupación, 2 o más elementos o una polilínea individual y elige "Guardar como bloque..." (clic derecho) o "+ Guardar selección" en el panel Bloques. Insértalos por clic o arrastrando al lienzo: conservan grupo, cotas asociativas y se comparten localmente entre proyectos.',
     },
     {
       lead: 'Selector de tamaño y marco configurable',
-      body: 'Al crear un proyecto o agregar una nueva pestaña (+) elige entre seis formatos con orientación Vertical u Horizontal. En hojas de tamaño definido puedes activar "Mostrar marco", ajustar "Margen (mm)" y habilitar "Recortar dibujo al marco".',
+      body: 'Al crear un proyecto o agregar una nueva pestaña (+) elige entre seis formatos con orientación Vertical u Horizontal. En hojas definidas activa "Mostrar marco", ajusta "Margen (mm)" y habilita "Recortar dibujo al marco".',
     },
   ]);
 
   b.drawIllustration(
     'tamanos-hoja',
-    'Figura 3 · Formatos Carta, Oficio, Doble Carta y Media Carta con su marco, margen, cuadrícula y medidas reales.',
+    'Figura 4 · Formatos Carta, Oficio, Doble Carta y Media Carta con su marco, margen, cuadrícula y medidas reales.',
     52
   );
 
@@ -930,86 +933,130 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   );
 
   // =========================================================================
-  // SECCIÓN 3: DIBUJO LIBRE, BORRADOR PARCIAL, TEXTO Y TABLAS
+  // SECCIÓN 3: DIBUJO LIBRE, TEXTO, TABLAS CON FÓRMULAS Y CORTAR CAD
   // =========================================================================
   b.drawSectionTitle(
     '3',
-    'Dibujo libre, borrador parcial, texto y tablas',
-    'Lápiz, texto enriquecido, corrector ES/EN, tablas, borrador parcial y Cortar.'
+    'Dibujo libre, texto, tablas con fórmulas y Cortar',
+    'Lápiz, texto con listas y pegado directo, tablas con fórmulas por clic y Cortar/Alargar CAD.'
   );
 
-  b.drawSubTitle('Lápiz, texto enriquecido, notas y tablas');
+  b.drawSubTitle('Lápiz (P), texto enriquecido (T) y notas adhesivas (N)');
   b.drawBullets([
     {
       lead: 'Lápiz a mano alzada (P)',
-      body: 'Trazos suavizados con ajuste de color, grosor, estilo (sólido, discontinuo, punteado), opacidad, modo resaltador y soporte opcional para sensibilidad a la presión.',
+      body: 'Trazos suavizados con ajuste de color, grosor, estilo (sólido, discontinuo, punteado), opacidad, modo resaltador y sensibilidad a la presión opcional.',
     },
     {
-      lead: 'Cuadros de texto enriquecido (T) y Notas adhesivas (N)',
-      body: 'Arrastra para crear un cuadro de ancho fijo con salto automático de línea o haz clic simple para ancho automático en una línea. Aplica negrita, cursiva, subrayado, color, tamaño por tramo, alineación (incluyendo justificado Ctrl+J) y corrector ortográfico ES/EN.',
+      lead: 'Cuadros de texto enriquecido (T)',
+      body: 'Inician en Times New Roman 12 con fondo transparente. Al hacer doble clic se selecciona todo el texto automáticamente y la caja junto con sus 8 manejadores ajustan su altura en tiempo real al contenido. Soporta listas con viñetas/numeración, justificado (Ctrl+J), ecuaciones inline, paleta de 18+4 colores y corrector ES/EN.',
     },
     {
-      lead: 'Tablas integradas (Insertar → Tabla)',
-      body: 'Elige filas y columnas desde la rejilla rápida, navega entre celdas con Tab, edita el contenido con formato enriquecido y utiliza la barra propia de tabla para añadir o quitar filas y columnas.',
+      lead: 'Pegado directo inteligente sobre el lienzo',
+      body: 'Presiona Ctrl+V sobre la pizarra (o clic derecho "Pegar texto" / "Pegar sin formato") para crear un cuadro de texto justo donde apuntaste, limpiando estilos externos y conservando saltos de línea, listas y símbolos técnicos (Delta, grados, m2, kN).',
     },
   ]);
 
-  b.drawSubTitle('Borrador parcial continuo (E) y Cortar (C)');
+  b.drawSubTitle('Tablas avanzadas con fórmulas (=) y referencias por clic');
   b.drawParagraph(
-    'A diferencia de un borrador que elimina el objeto entero, el borrador de Ábaco trabaja de forma parcial y continua en coordenadas del mundo sobre trazos a mano alzada, líneas, rectángulos y círculos, mientras la herramienta Cortar divide objetos por intersecciones exactas:'
+    'Desde Insertar -> Tabla (o arrastrando/pegando desde Excel, LibreOffice Calc, Google Sheets, .csv, .tsv o .xlsx) creas tablas editables con motor de hoja de cálculo integrado:'
+  );
+
+  b.drawIllustration(
+    'tablas-formulas',
+    'Figura 5 · Barra de fórmulas (fx), selección de celdas/rangos con clic o arrastre (=) y análisis de datos.',
+    48
+  );
+
+  b.drawBullets([
+    {
+      lead: 'Fórmulas (=) y selección de casillas con clic o arrastre',
+      body: 'Escribe "=" en una celda o en la barra superior fx (SUMA, PROMEDIO, MAXIMO, MINIMO, CONTAR, SI, REDONDEAR). Tras "=" o un operador (+, -, *, /, (, ;), haz clic o arrastra sobre otras celdas o cabeceras (A..D / 1..N) para insertar A1 o A1:B4 automáticamente con resaltado de color sin perder el foco; Enter o Tab confirman.',
+    },
+    {
+      lead: 'Autorrelleno, formato, filtros y búsqueda',
+      body: 'Arrastra la esquina de la celda para autorrellenar adaptando referencias relativas o manteniendo fijas con $A$1. Incluye selección múltiple (arrastre, Shift, Ctrl), combinar celdas, ocultar/inmovilizar, ordenar A-Z/Z-A, filtros, formato condicional y numérico, Buscar y Reemplazar (Ctrl+F / Ctrl+H) y redimensionamiento compacto hasta 40 px.',
+    },
+    {
+      lead: 'Cinta unificada, ecuaciones en celda y 11 bordes SVG',
+      body: 'Al editar una celda se usa la cinta superior con listas y ecuaciones KaTeX inline. Desde el inspector configura relleno por celda y 11 preajustes de bordes vectoriales (grosor 1–3 px, sólido, discontinuo o punteado).',
+    },
+  ]);
+
+  b.drawSubTitle('Borrador parcial continuo (E) y Cortar / Alargar CAD (C)');
+  b.drawParagraph(
+    'El borrador (E) elimina solo la porción barrida en líneas, círculos y trazos libres, mientras que la herramienta Cortar (C) funciona como Recortar y Alargar tipo CAD tomando todos los objetos geométricos visibles y desbloqueados como fronteras:'
   );
 
   b.drawIllustration(
     'borrador-cortar',
-    'Figura 4 · Antes y después del Borrador parcial (E) sobre línea/círculo y cuchilla de la herramienta Cortar (C).',
+    'Figura 6 · Borrador parcial (E) sobre línea/círculo y cuchilla/recorte por cruces de la herramienta Cortar (C).',
     43
   );
 
   b.drawBullets([
     {
-      lead: 'Recorte exacto y subdivisión automática',
-      body: 'Al arrastrar el borrador (E) solo desaparece la porción barrida; una línea o círculo se divide en fragmentos o arcos independientes conservando su estilo y registrándose como un solo paso en Ctrl+Z.',
+      lead: 'Cortar por clic o barrido continuo (C)',
+      body: 'Haz clic sobre un tramo entre dos cruces o arrastra en barrido continuo para dividir líneas, arcos, círculos (abiertos en arco exacto), polilíneas y polígonos sin alterar entidades sin cruce ni elementos no recortables (texto, ecuaciones, tablas, gráficas o cotas). Permanece activa hasta pulsar Esc o clic derecho.',
     },
     {
-      lead: 'Cuchilla por arrastre e intersecciones (C)',
-      body: 'Arrastra una línea roja sobre figuras, polilíneas o segmentos para dividirlos por sus cruces calculados, o pasa el cursor sobre un segmento entre dos cruces y haz clic para recortar únicamente esa sección.',
+      lead: 'Alargar hasta frontera con Shift + clic',
+      body: 'Mantén Shift + clic sobre un extremo de línea, polilínea o arco (o usa el selector "Extender / No extender" en el inspector y barra inferior) para prolongarlo exactamente hasta el siguiente borde visible.',
     },
   ]);
 
   // =========================================================================
-  // SECCIÓN 4: FIGURAS GEOMÉTRICAS 2D, SÓLIDOS 3D Y LÍNEAS
+  // SECCIÓN 4: FIGURAS 2D/3D, LÍNEAS Y RELLENO / HATCH (F)
   // =========================================================================
   b.drawSectionTitle(
     '4',
-    'Figuras geométricas 2D, sólidos 3D y líneas',
-    'Catálogo completo 2D/3D, proporción 1:1 con Shift, líneas y edición de vértices.'
+    'Figuras 2D, sólidos 3D, líneas y Relleno Hatch',
+    'Catálogo 2D/3D, líneas y puntas, curvatura en arcos y sombreado técnico por contorno cerrado.'
   );
   b.drawParagraph(
-    'Pulsa S o abre la ventana flotante de Figuras en la barra izquierda para elegir entre formas básicas 2D (rectángulo, cuadrado, círculo, elipse, triángulo, triángulo rectángulo, trapecios, rombo, pentágono, hexágono, octágono, polígono de N lados, estrella, arco, polilínea) y sólidos 3D (cubo, cilindro, cono, pirámide, prisma, esfera).'
+    'Pulsa S para abrir el catálogo de formas 2D, sólidos 3D y marcadores rápidos de un clic. Para trazos rectos y flechas pulsa L o elige en la barra lateral:'
   );
 
   b.drawIllustration(
     'figuras-2d-3d',
-    'Figura 5 · Catálogo visual de figuras geométricas 2D y sólidos 3D disponibles en Ábaco.',
+    'Figura 7 · Catálogo visual de figuras geométricas 2D y sólidos 3D disponibles en Ábaco.',
     65
   );
 
   b.drawBullets([
     {
-      lead: 'Arrastre limpio y proporción 1:1',
-      body: 'Arrastra de una esquina a la opuesta con vista previa vectorial en vivo. Mantén Shift (o activa ORT) para conservar proporción 1:1 exacta (cuadrado, círculo, triángulo/polígono regular).',
+      lead: 'Líneas (L), 7 puntas y memoria de sesión',
+      body: 'Al iniciar la aplicación, la herramienta de líneas arranca siempre en "Línea simple"; durante la sesión activa conserva la última variante elegida. Configura de forma independiente "Punta inicial" y "Punta final" (7 estilos), y cambia el Tipo de línea simultáneamente en selecciones múltiples o grupos desde Propiedades comunes.',
     },
     {
-      lead: 'Protección contra clics accidentales',
-      body: 'Si haces clic sin arrastrar con Rectángulo, Triángulo u otras figuras de caja, el trazo degenerado se descarta automáticamente sin generar figuras vacías.',
+      lead: 'Uniones exactas, auto-cierre de polilíneas y curvatura en arcos',
+      body: 'Los vértices se calculan con 4 decimales de precisión y remates redondeados. Al trazar polilíneas se detectan vértices previos e intersecciones propias; al volver al punto inicial (3+ vértices) el contorno cierra limpio (closed = true). En arcos seleccionados, arrastra el manejador central para ajustar sagita/radio manteniendo fijos sus extremos.',
     },
     {
-      lead: 'Líneas y conectores (L)',
-      body: 'Incluye línea continua, segmento con remates, línea discontinua, flecha simple, flecha doble y conector curvo con punto de control editable.',
+      lead: 'Arrastre 1:1 y edición de vértices',
+      body: 'Mantén Shift (o activa ORT) para proporción 1:1 exacta en figuras 2D. Con Selección (V) arrastra vértices individuales de polígonos, polilíneas o sólidos 3D.',
+    },
+  ]);
+
+  b.drawSubTitle('Relleno y Sombreado Técnico / Hatch (F)');
+  b.drawParagraph(
+    'Aplica sombreados técnicos o rellenos de color a cualquier figura cerrada, polilínea cerrada o región delimitada por intersecciones de líneas, curvas y arcos visibles:'
+  );
+
+  b.drawIllustration(
+    'relleno-hatch',
+    'Figura 8 · Detección de contorno cerrado por punto interno [F], tipos Sólido, Degradado y Achurado técnico.',
+    43
+  );
+
+  b.drawBullets([
+    {
+      lead: 'Dos formas de rellenar (clic interno F o directo)',
+      body: 'Activa Relleno / Sombreado (F) y haz clic dentro de cualquier área cerrada por trazos visibles (muestra vista previa al pasar el cursor y detecta islas interiores; si hay fuga avisa "Contorno abierto"). También puedes asignar relleno directo a figuras/polilíneas cerradas o usar "Rellenar contorno cerrado" sobre selecciones y grupos.',
     },
     {
-      lead: 'Edición de vértices y manejadores',
-      body: 'Con Selección (V) selecciona polígonos, polilíneas, líneas o sólidos 3D para arrastrar vértices individuales, cambiar número de lados o rotar.',
+      lead: 'Estilos Sólido, Degradado y Achurado (Hatch)',
+      body: 'Elige Sólido (opacidad 5%–100%, 30% por defecto), Degradado (lineal 0°–360° o radial) o Achurado técnico (45°, -45°, cruzado, horizontal, vertical o punteado con ángulo, paso en px y grosor ajustables), con color libre o "Por capa". Se ubica detrás de los trazos de borde y exporta vectorialmente a PDF.',
     },
   ]);
 
@@ -1027,7 +1074,7 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
 
   b.drawIllustration(
     'coordenadas',
-    'Figura 6 · Trazado secuencial en el plano cartesiano: 100,50 → @80,-25 → @120<45 (ángulo antihorario).',
+    'Figura 9 · Trazado secuencial en el plano cartesiano: 100,50 -> @80,-25 -> @120<45 (ángulo antihorario).',
     58
   );
 
@@ -1091,33 +1138,33 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   );
 
   // =========================================================================
-  // SECCIÓN 6: AYUDAS DE PRECISIÓN (GRID, SNAP, ORT, SP, RG, DIN)
+  // SECCIÓN 6: AYUDAS DE PRECISIÓN (GRID, SNAP, ORT, SP, RG, RAS, DIN)
   // =========================================================================
   b.drawSectionTitle(
     '6',
-    'Ayudas de precisión (GRID, SNAP, ORT, SP, RG, DIN)',
-    'Restricción ortogonal en líneas vs. 1:1 en figuras, SNAP, seguimiento polar y OSNAP.'
+    'Ayudas de precisión (GRID, SNAP, ORT, SP, RG, RAS, DIN)',
+    'Restricción ortogonal, SNAP sincronizado (8–100 px), SP, OSNAP RG y rastreo RAS.'
   );
   b.drawParagraph(
-    'Todas las ayudas trabajan de manera coordinada desde la barra inferior y el teclado (F3, F7, F8, F9, F10, F12). El cálculo de coordenadas aplica primero la restricción geométrica y después el ajuste a cuadrícula (SNAP) respetando dicha restricción.'
+    'Todas las ayudas trabajan de manera coordinada desde la barra inferior y el teclado (F3, F7, F8, F9, F10, Shift+F11, F12). El cálculo de coordenadas aplica primero la restricción geométrica y después el ajuste a cuadrícula (SNAP) respetando dicha restricción.'
   );
 
   b.drawIllustration(
     'ort-comparacion',
-    'Figura 7 · Modo ORT (F8): restricción horizontal/vertical en líneas vs. proporción 1:1 en figuras.',
+    'Figura 10 · Modo ORT (F8): restricción horizontal/vertical en líneas vs. proporción 1:1 en figuras.',
     41
   );
 
   b.drawIllustration(
     'snap-sp-din',
-    'Figura 8 · Ayudas combinadas: salto a nodos (SNAP), rayos angulares (SP) y lectura en vivo (DIN).',
+    'Figura 11 · Ayudas combinadas: salto a nodos (SNAP), rayos angulares (SP) y lectura en vivo (DIN).',
     52
   );
 
   b.drawBullets([
     {
-      lead: 'GRID (F7) y SNAP (F9)',
-      body: 'GRID muestra u oculta la cuadrícula del lienzo sin afectar la exportación transparente. SNAP ajusta el cursor en pasos configurables con histéresis inteligente para evitar temblores al cruzar puntos medios.',
+      lead: 'GRID (F7) y SNAP (F9) sincronizados (8–100 px)',
+      body: 'GRID muestra u oculta la cuadrícula sin afectar la exportación transparente. En Propiedades puedes ajustar el "Tamaño de cuadrícula" de 8 a 100 px (28 px por defecto), sincronizado automáticamente con los patrones de fondo, los ejes y el salto SNAP.',
     },
     {
       lead: 'ORT (F8) — Comportamiento inteligente por herramienta',
@@ -1128,8 +1175,12 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
       body: 'Guía angular configurable cada 15°, 30°, 45° o 90° con captura estable y cuantización de distancia con SNAP sobre el rayo polar.',
     },
     {
-      lead: 'RG (F3) — Referencias geométricas (OSNAP)',
-      body: 'Muestra marcadores de color sobre puntos exactos de objetos existentes: Extremo, Punto medio, Centro, Cuadrante, Intersección, Perpendicular y Paralelo.',
+      lead: 'RG (F3) — Referencias geométricas e intersección dinámica (INT)',
+      body: 'Muestra marcadores de color sobre puntos exactos: Extremo, Punto medio, Centro, Cuadrante, Intersección (incluyendo cruces en tiempo real entre trazos, arcos y curvas), Perpendicular y Paralelo.',
+    },
+    {
+      lead: 'RAS (Shift+F11) — Rastreo de referencia a objetos',
+      body: 'Proyecta líneas guía temporales desde puntos notables capturados para alinear vértices nuevos y calcular intersecciones dinámicas entre proyecciones RAS y geometrías del tablero.',
     },
     {
       lead: 'DIN (F12) y ORIGEN',
@@ -1139,7 +1190,7 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
 
   b.drawIllustration(
     'osnap-rg',
-    'Figura 9 · Marcadores reales de Referencias Geométricas RG (OSNAP) sobre un objeto de muestra.',
+    'Figura 13 · Marcadores reales de Referencias Geométricas RG (OSNAP) sobre un objeto de muestra.',
     49
   );
 
@@ -1153,24 +1204,24 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   b.drawSectionTitle(
     '7',
     'Acotación técnica, coincidir puntos y menús rápidos',
-    'Tipos de cota, edición de etiquetas, coincidir puntos (CP), unir (UNI) y menús.'
+    'Tipos de cota, estilos separados, símbolos Delta, coincidir puntos (CP) y menú contextual.'
   );
 
-  b.drawSubTitle('Acotación técnica');
+  b.drawSubTitle('Acotación técnica y estilos independientes');
   b.drawBullets([
     {
       lead: 'Tipos de cota disponibles',
-      body: 'Lineal (ACL), Alineada (ACA), Angular (ANG), Radial (RAD), Diametral (DIA) y Por coordenadas (COR), accesibles desde Herramientas, el buscador (;) o la barra de comandos.',
+      body: 'Lineal (ACL), Alineada (ACA con selector Automático / Horizontal / Vertical / Alineada), Angular (ANG), Radial (RAD), Diametral (DIA) y Por coordenadas (COR).',
     },
     {
-      lead: 'Edición directa de cotas',
-      body: 'Haz doble clic sobre el texto de cualquier cota para sobrescribir su etiqueta o personalizar unidades y decimales.',
+      lead: 'Estilos separados, desplazamiento y símbolos técnicos',
+      body: 'En el inspector configura color, grosor y patrón (sólido, discontinuo, punteado) de forma independiente para "Línea de cota y flechas" y "Líneas auxiliares". Arrastra el texto horizontalmente (Shift en pasos de 10 px) o ajusta "Posición H texto (px)". Al hacer doble clic para editar, usa el selector Delta de símbolos técnicos. Al escalar grupos, las cotas asociativas conservan sus anclajes.',
     },
   ]);
 
   b.drawIllustration(
     'acotacion',
-    'Figura 10 · Ejemplos de acotación lineal, alineada, angular, radial, diametral y por coordenadas.',
+    'Figura 14 · Ejemplos de acotación lineal, alineada, angular, radial, diametral y por coordenadas.',
     46
   );
 
@@ -1189,12 +1240,12 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   b.drawSubTitle('Menús contextuales rápidos');
   b.drawBullets([
     {
-      lead: 'Menú de acciones con clic derecho sobre la selección',
-      body: 'Cuando tengas uno o varios elementos seleccionados y hagas clic derecho sobre ellos, aparecerá el menú contextual de acciones (Copiar, Duplicar, Girar, Simetría, Propiedades, Bloquear, Agrupar, Alinear o Acotar) sin estorbar durante el trabajo normal.',
+      lead: 'Menú de selección única, múltiple y grupos',
+      body: 'Haz clic derecho sobre uno o varios elementos seleccionados (agrupados o sin agrupar) para acceder a Copiar, Duplicar, Alinear, Distribuir, Girar, Simetría, Matriz, Agrupar/Desagrupar, Bloquear, Guardar como bloque..., Rellenar contorno cerrado o cambiar propiedades comunes en un solo paso de deshacer.',
     },
     {
       lead: 'Menú rápido en lienzo vacío',
-      body: 'Con clic derecho o el botón contextual sobre el fondo puedes pegar, alternar ayudas (GRID, SNAP, ORT), centrar vista o lanzar herramientas de dibujo.',
+      body: 'Con clic derecho sobre el fondo accede a Pegar texto, Pegar sin formato, alternar ayudas (GRID, SNAP, ORT), centrar vista o insertar elementos justo en la coordenada del puntero.',
     },
   ]);
 
@@ -1204,12 +1255,12 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   b.drawSectionTitle(
     '8',
     'Ecuaciones, gráficas, capas y apariencia del lienzo',
-    'Ecuaciones KaTeX con espacios, gráficas, importación, capas, colores y 9 temas.'
+    'Ecuaciones KaTeX avanzadas, gráficas, importación, capas, 9 temas y tema Personalizado.'
   );
   b.drawBullets([
     {
-      lead: 'Fórmulas matemáticas en vivo (M)',
-      body: 'Inserta ecuaciones renderizadas con KaTeX. Al editarlas se habilita una cinta visual de fracciones, raíces, potencias, sumatorias, integrales, matrices y letras griegas, con soporte para espacios explícitos (ej. "0.713 m").',
+      lead: 'Fórmulas matemáticas en vivo (M) e inline en texto/tablas',
+      body: 'Renderizado KaTeX con menús desplegables compactos (Ecuación, Griegas, Símbolos, Estructuras y Unidades rectas como kN, MPa, m/s2), navegación fluida con flechas sin perder el foco, selección bidireccional, delimitadores adaptables \\left...\\right, evaluación en límites, \\dfrac, \\boxed, \\cancel/\\sout y alineación multipaso.',
     },
     {
       lead: 'Plano cartesiano y gráficas (G)',
@@ -1217,35 +1268,31 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
     },
     {
       lead: 'Importar imágenes y documentos',
-      body: 'Arrastra archivos al lienzo o usa Importar para insertar imágenes (PNG, JPG, SVG) y documentos (PDF, DOCX, XLSX, TXT), con opción de fijarlos como fondo bloqueado o recorrerlos con la rueda del ratón.',
+      body: 'Arrastra archivos al lienzo o usa Importar para insertar imágenes (PNG, JPG, SVG) y documentos (PDF, DOCX, XLSX, CSV, TSV, TXT), convertir hojas XLSX en tablas editables o fijarlos como fondo bloqueado.',
     },
     {
       lead: 'Capas y pestaña Orden',
-      body: 'Desde Capas en el inspector derecho crea capas independientes, controla su visibilidad y bloquéalas; en la pestaña Orden gestiona el apilamiento al frente/atrás de los elementos.',
+      body: 'Desde Capas en el inspector derecho crea capas independientes, asigna color de capa (heredable en trazos y rellenos "Por capa"), controla visibilidad/bloqueo y ordena el apilamiento Z en Orden.',
     },
     {
-      lead: 'Fondo y Color del lienzo',
-      body: 'En Propiedades combina cualquier patrón de fondo (Blanco liso, Cuadriculado, Rayado, Punteado, Isométrico) con el Color del lienzo (Automático, Blanco, Grafito, Verde pizarra, Crema o Personalizado).',
-    },
-    {
-      lead: '9 temas y cursor de alto contraste',
-      body: 'En Configuración elige entre Claro, Oscuro, Cálida, Fría, Natura, Plano, Sepia, Neón y Aurora, tamaño de cursor (22 a 44 px) y color de alto contraste.',
+      lead: 'Fondo, Color del lienzo y 9 temas (con Personalizado WCAG AA)',
+      body: 'Combina 5 patrones de fondo (cuadrícula de 8 a 100 px) con 6 colores de lienzo. En Configuración elige entre Claro, Oscuro, Cálida, Fría, Natura, Plano, Sepia, Neón y Personalizado (3 paletas de 12 colores para Fondo, Acento y Texto con validación automática de contraste WCAG 2.1 AA).',
     },
   ]);
 
   b.drawIllustration(
     'apariencia',
-    'Figura 11 · Colores de lienzo (6 muestras), patrones de fondo (5 estilos) y los 9 temas de interfaz.',
-    58
+    'Figura 15 · Colores de lienzo (6 muestras), patrones ajustables (5 estilos) y los 9 temas con Personalizado.',
+    66
   );
 
   // =========================================================================
-  // SECCIÓN 9: EXPORTACIÓN, IMPRESIÓN Y ATAJOS DE TECLADO
+  // SECCIÓN 9: EXPORTACIÓN, IMPRESIÓN Y MODOS DE SALIDA
   // =========================================================================
   b.drawSectionTitle(
     '9',
     'Exportación, impresión y modos de salida',
-    'Alcance de exportación, fondo actual/blanco/transparente, marco y nitidez.'
+    'PDF vectorial híbrido con texto buscable, cuadrícula fina, PNG y portapapeles.'
   );
 
   b.drawSubTitle('Opciones de exportación (PDF, PNG, Portapapeles e Impresión)');
@@ -1255,55 +1302,63 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
       body: 'Elige entre Pizarrón completo (o página fija exacta), Área recortada (seleccionada en el lienzo con Exportar área) o Solo objetos seleccionados.',
     },
     {
-      lead: 'Modos de fondo',
-      body: 'Exporta con el diseño y marco actual del pizarrón, sobre fondo blanco sólido o con fondo transparente (en modo transparente se conservan únicamente los elementos dibujados por el usuario, sin cuadrícula ni marco de hoja).',
+      lead: 'PDF vectorial híbrido con texto buscable y cuadrícula nítida',
+      body: 'Trazos, polígonos, líneas con puntas, rellenos sólidos/degradados/achurados, cotas y patrones de fondo (~0.27 pt) se exportan en vectores puros, mientras que ecuaciones KaTeX, tablas y texto con fórmulas se incluyen en alta densidad con capa invisible de texto seleccionable y buscable.',
     },
     {
-      lead: 'Resolución e impresión',
-      body: 'Escala 1x, 2x o 3x para PNG y PDF vectorial nítido, copia directa al portapapeles o impresión directa desde el navegador.',
+      lead: 'Modos de fondo y resolución',
+      body: 'Exporta con Diseño de pizarra, Fondo blanco sólido o Fondo transparente (sin cuadrícula ni marco), a escala 1x, 2x o 3x en PNG, copia al portapapeles o imprime directamente.',
     },
   ]);
 
   b.drawIllustration(
     'exportacion-modos',
-    'Modos de fondo al exportar: Diseño actual (con marco/cuadrícula), Blanco sólido o Transparente (solo dibujo).',
+    'Figura 16 · Modos de fondo al exportar: Diseño actual (con marco/cuadrícula), Blanco sólido o Transparente.',
     33
   );
 
   // =========================================================================
-  // SOLUCIÓN DE PROBLEMAS (6 CASOS PRÁCTICOS)
+  // SOLUCIÓN DE PROBLEMAS (8 CASOS PRÁCTICOS)
   // =========================================================================
   b.drawSectionTitle(
     'S',
     'Solución de problemas frecuentes',
-    'Guía rápida para resolver los 6 incidentes más habituales en clase o dibujo CAD.'
+    'Guía rápida para resolver las dudas más habituales en tablas, relleno Hatch, Cortar y PDF.'
   );
   b.drawTable(
     ['Situación', 'Causa y solución recomendada'],
     [
       [
-        '1. Cuadro de texto o tabla muestra "Reparar"',
-        'Un contenido antiguo o corrupto activó el aislamiento por Error Boundary para proteger el resto de la pizarra. Pulsa "Reparar" para normalizar automáticamente el objeto sin perder tu proyecto.',
+        '1. Relleno (F) muestra "Contorno abierto"',
+        'El área donde hiciste clic tiene una separación entre extremos o una capa oculta. Usa RG ([F3]) para unir vértices exactos o cierra la polilínea haciendo clic sobre el nodo inicial.',
       ],
       [
-        '2. La rueda mueve el PDF en vez del lienzo',
-        'Cuando el cursor está sobre un PDF o archivo desplazable importado, la rueda recorre el archivo. Mantén [Ctrl] + [Rueda] para hacer zoom sobre el lienzo o mueve el puntero fuera del archivo.',
+        '2. Clic en celda de tabla no inserta referencia',
+        'Asegúrate de estar editando una celda cuyo texto comience con "=" y que el cursor esté tras "=" o un operador (+, -, *, /, (, ;). Luego haz clic o arrastra sobre la celda o cabecera deseada.',
       ],
       [
-        '3. No aparece el marco de hoja o recorte',
-        'En "Espacio infinito" no existe marco de hoja. Cambia a Carta, Oficio, Doble Carta, Media Carta o Personalizado y verifica en Propiedades que "Mostrar marco" esté activado.',
+        '3. Cortar (C) no divide texto o un segmento',
+        'Cortar (C) opera solo sobre geometría vectorial visible (líneas, arcos, círculos, polilíneas y polígonos) que tenga cruces reales o proyectados. No corta texto, ecuaciones, cotas ni tablas.',
       ],
       [
-        '4. Las líneas no salen a 0°/90° o no empatan',
-        'Activa ORT ([F8]) para líneas ortogonales o RG / OSNAP ([F3]) para enganchar vértices exactos. Si ya existen holguras entre segmentos, usa el comando CP (Coincidir puntos).',
+        '4. Cuadro de texto o tabla muestra "Reparar"',
+        'Un contenido antiguo o corrupto activó el aislamiento por Error Boundary para proteger la pizarra. Pulsa "Reparar" para normalizar automáticamente el objeto sin perder tu proyecto.',
       ],
       [
-        '5. El historial conserva máximo 5 versiones',
-        'Cada proyecto almacena hasta 5 versiones locales para cuidar el espacio del navegador. Al guardar una sexta versión, la más antigua se reemplaza tras confirmar el guardado; usa Exportar .pizarra para respaldos permanentes.',
+        '5. La rueda mueve el PDF en vez del lienzo',
+        'Cuando el puntero está sobre un PDF o documento desplazable, la rueda recorre el archivo. Mantén [Ctrl] + [Rueda] para hacer zoom sobre el lienzo o mueve el puntero fuera.',
       ],
       [
-        '6. Al exportar transparente no sale la cuadrícula',
-        'El modo Transparente excluye intencionalmente cuadrícula, color de fondo y marco de hoja para entregar solo tus trazos. Si necesitas marco o fondo, elige "Diseño actual" o "Blanco sólido".',
+        '6. No aparece el marco o las líneas no empatan',
+        'En "Espacio infinito" no hay marco de hoja; elige Carta, Oficio, Doble Carta, Media Carta o Personalizado. Para líneas exactas usa ORT ([F8]), RG ([F3]), RAS ([Shift+F11]) o el comando CP.',
+      ],
+      [
+        '7. Límite de 50 bloques o 5 versiones locales',
+        'La biblioteca de Bloques admite hasta 50 elementos y cada proyecto guarda hasta 5 versiones locales. Elimina o reemplaza un bloque desde el panel o usa Exportar .pizarra para respaldos ilimitados.',
+      ],
+      [
+        '8. Al exportar transparente no sale la cuadrícula',
+        'El modo Transparente excluye intencionalmente cuadrícula, fondo y marco para entregar solo tus objetos. Si necesitas marco o cuadrícula, usa "Diseño actual" o "Blanco sólido".',
       ],
     ],
     [56, CONTENT_W - 56]
@@ -1315,7 +1370,7 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   b.drawSectionTitle(
     'K',
     'Tabla de atajos de teclado por categoría',
-    'Referencia rápida agrupada en Herramientas, Precisión, Edición y Vista.'
+    'Referencia rápida agrupada en Herramientas, Precisión, Edición, Tablas y Vista.'
   );
 
   b.drawSubTitle('Herramientas');
@@ -1324,9 +1379,10 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
     [
       ['[V]', 'Herramienta Selección', '[S]', 'Figuras geométricas 2D y sólidos 3D'],
       ['[H] / [Espacio]', 'Mano / desplazar lienzo', '[L]', 'Líneas, flechas y conectores'],
-      ['[P]', 'Lápiz a mano alzada', '[C]', 'Cortar / Recortar por intersecciones'],
-      ['[E]', 'Borrador parcial continuo', '[M] / [G] / [N]', 'Ecuación / Gráfica / Nota adhesiva'],
-      ['[T]', 'Cuadro de texto enriquecido', '[;] o [/]', 'Buscador directo de comandos CAD'],
+      ['[P]', 'Lápiz a mano alzada', '[C]', 'Cortar CAD (Shift+clic para alargar)'],
+      ['[E]', 'Borrador parcial continuo', '[F]', 'Relleno y sombreado técnico (Hatch)'],
+      ['[T]', 'Cuadro de texto enriquecido', '[M] / [G] / [N]', 'Ecuación / Gráfica / Nota adhesiva'],
+      ['[;] o [/]', 'Buscador directo de comandos CAD', '[Ctrl]+[K]', 'Buscar en gestor de Proyectos'],
     ],
     [39, 51, 38, CONTENT_W - 128],
     { keyBadgesInCols: [0, 2] }
@@ -1336,23 +1392,24 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
   b.drawTable(
     ['Atajo', 'Acción', 'Atajo', 'Acción'],
     [
-      ['[F3]', 'Activar / desactivar RG (OSNAP)', '[F10]', 'Seguimiento polar SP (15°/30°/45°/90°)'],
-      ['[F7]', 'Mostrar / ocultar cuadrícula (GRID)', '[F12]', 'Entrada dinámica junto al cursor (DIN)'],
-      ['[F8]', 'Modo ORT (0°/90° líneas · 1:1 figuras)', '[Shift] + arrastre', 'Proporción 1:1 temporal en figuras'],
-      ['[F9]', 'Ajuste a pasos de cuadrícula (SNAP)', '[Enter] / [Esc]', 'Confirmar coordenada / Cancelar comando'],
+      ['[F3]', 'Activar / desactivar RG (OSNAP)', '[Shift]+[F11]', 'Rastreo de referencia RAS'],
+      ['[F7]', 'Mostrar / ocultar cuadrícula (GRID)', '[F10]', 'Seguimiento polar SP (15°/30°/45°/90°)'],
+      ['[F8]', 'Modo ORT (0°/90° líneas · 1:1 figuras)', '[F12]', 'Entrada dinámica junto al cursor (DIN)'],
+      ['[F9]', 'Ajuste a pasos de cuadrícula (SNAP)', '[Shift]+arrastre', 'Proporción 1:1 temporal en figuras'],
     ],
     [39, 51, 38, CONTENT_W - 128],
     { keyBadgesInCols: [0, 2] }
   );
 
-  b.drawSubTitle('Edición');
+  b.drawSubTitle('Edición y tablas');
   b.drawTable(
     ['Atajo', 'Acción', 'Atajo', 'Acción'],
     [
       ['[Ctrl]+[Z] / [Y]', 'Deshacer / Rehacer', '[Ctrl]+[J]', 'Justificar párrafo en editor de texto'],
-      ['[Ctrl]+[C]/[X]/[V]', 'Copiar / Cortar / Pegar', '[Ctrl]+[G]', 'Agrupar / desagrupar (Shift+G)'],
-      ['[Ctrl]+[D] / [A]', 'Duplicar / Seleccionar todo', '[Tab]', 'Avanzar entre celdas de tabla'],
-      ['[Ctrl]+[S]', 'Guardar versión local (máx. 5)', '[Supr]', 'Eliminar selección actual'],
+      ['[Ctrl]+[C]/[X]/[V]', 'Copiar / Cortar / Pegar (en lienzo)', '[Ctrl]+[G]', 'Agrupar / desagrupar (Shift+G)'],
+      ['[Ctrl]+[D] / [A]', 'Duplicar / Seleccionar todo', '[Ctrl]+[F] / [H]', 'Buscar / Reemplazar dentro de tabla'],
+      ['[Ctrl]+[S]', 'Guardar versión local (máx. 5)', '[Tab] / [Enter]', 'Avanzar celda / Confirmar fórmula (=)'],
+      ['[Supr]', 'Eliminar selección actual', '[Esc]', 'Cancelar herramienta o limpiar selección'],
     ],
     [39, 51, 38, CONTENT_W - 128],
     { keyBadgesInCols: [0, 2] }
@@ -1365,6 +1422,7 @@ export function buildUserManualPdf(options?: BuildUserManualOptions): jsPDF {
       ['[Ctrl]+[+]', 'Acercar zoom sobre el lienzo', '[Ctrl]+[0]', 'Restablecer zoom al 100%'],
       ['[Ctrl]+[-]', 'Alejar zoom sobre el lienzo', '[Ctrl]+[.]', 'Alternar Modo de trabajo limpio'],
       ['[Rueda]', 'Zoom libre (desplaza en PDFs)', '[Ctrl]+[Rueda]', 'Zoom sobre archivos/PDFs importados'],
+      ['[F11]', 'Alternar pantalla completa', '[Enter] / [Esc]', 'Confirmar o cancelar en barra CAD'],
     ],
     [39, 51, 38, CONTENT_W - 128],
     { keyBadgesInCols: [0, 2] }

@@ -1,0 +1,55 @@
+Ábaco Pizarra Virtual — Notas de parche v1.11.17
+================================================
+
+Bloque 1: Administración avanzada de capas, grupos organizativos y apilamiento visual
+-------------------------------------------------------------------------------------
+1. Administrador completo de capas y grupos organizativos:
+   - Gestión de capas y carpetas/grupos de capas desde el panel lateral y modal dedicado (`LayerManagerModal`), con selección rápida de capa activa directamente en la barra superior (`TopBar`), filtrado por estado (todas, visibles, ocultas, bloqueadas) y acciones por lotes (actualizar, duplicar, eliminar, mover entre grupos).
+   - Soporte de propiedades heredables "Por capa" en color, opacidad, estilo y grosor de trazo, con cambio masivo y resolución coherente en lienzo, vistas previas y exportación vectorial PDF.
+
+2. Apilamiento por capas y aislamiento temporal:
+   - Ordenación y reubicación directa de capas arriba/abajo o por índice exacto, junto con aislamiento temporal de capa (`Isolate`) con restauración segura del estado previo de visibilidad.
+   - Bloqueo/desbloqueo global o por capa y selección directa de todos los objetos pertenecientes a una capa.
+
+Bloque 2: Matrices paramétricas agrupadas y seguimiento angular en matrices por camino
+------------------------------------------------------------------------------------
+3. Matrices paramétricas editables en tiempo real:
+   - Creación y edición paramétrica de matrices rectangulares, polares y por camino agrupadas (`MatrixGroupMetadata`), permitiendo ajustar filas, columnas, espaciados, cantidad, ángulo total y rotación de elementos sobre el grupo existente con soporte completo de Deshacer/Rehacer.
+   - Selector interactivo directo en lienzo para fijar centro polar, punto base o trazar/elegir el camino desde el modal o inspector derecho (`RightInspector`).
+
+4. Alineación angular automática en matrices por camino:
+   - Rotación automática exacta de cada instancia siguiendo la tangente del segmento o trayectoria en cualquier dirección (horizontal, vertical o diagonal), manteniendo coherencia geométrica alrededor del punto base elegido.
+
+Bloque 3: Editor tabular compacto de 4 zonas, estabilidad KaTeX y corrector de hooks
+----------------------------------------------------------------------------------
+5. Editor de tablas compacto de 4 zonas adaptable a los 9 temas:
+   - Reorganización de `TableToolbar` y `TableStatusBar` en un editor tabular limpio y compacto estilizado íntegramente con variables CSS del tema activo, eliminando bandas horizontales innecesarias y controles redundantes (+ Fila / + Col en la cinta principal al estar integrados en Insertar).
+   - Estabilidad en colapso del inspector derecho (`RightInspector`), evitando errores de orden de hooks en React (`Rendered fewer hooks than expected`) al alternar entre modo tabla y panel colapsado.
+
+6. Precisión visual en ecuaciones KaTeX:
+   - Recálculo exacto y simétrico de contenedores en `EquationNodeView` entre modo vista y modo edición para eliminar saltos visuales o recortes en subíndices y delimitadores.
+
+Bloque 4: Barra de herramientas contextual para Relleno y Sombreado Técnico / Hatch (F)
+-------------------------------------------------------------------------------------
+7. Activación automática y vista previa en vivo (`FillRibbonBar`):
+   - Aparición automática en la parte superior del lienzo al activar la herramienta Relleno / Sombreado Técnico (`F`, barra lateral, menú Herramientas o comando CAD `F` / `HATCH` / `RELLENO`) o al seleccionar en el lienzo un objeto de relleno/sombreado existente para editarlo en tiempo real.
+   - Vista previa instantánea del relleno, degradado o patrón técnico tanto al pasar el cursor sobre áreas cerradas (con indicador discreto junto al puntero `"Clic para rellenar"` / `"Contorno abierto"`) como al preseleccionar contornos en modo Selección o editar rellenos existentes, con soporte atómico completo para `Ctrl+Z` / `Ctrl+Y`.
+   - Cierre limpio con `Enter` (confirmar / aplicar), `Esc` (cancelar y restaurar sesión al editar un relleno) o clic derecho / cambio de herramienta.
+
+8. Controles completos en una sola fila compacta:
+   - Modo de aplicación: **Detectar punto interno** vs **Rellenar selección / contorno cerrado** (con selección por clic o caja/lazo en el lienzo).
+   - Tipo y catálogo visual de patrones: **Sólido**, **Degradado** (lineal/radial con color secundario y opción transparente) y **Achurado (`Hatch`)** con selector visual en miniatura de 6 estilos técnicos (*Líneas 45°*, *Crosshatch*, *Horizontales*, *Verticales*, *Punteado técnico* y nuevo patrón *Estructural* triangulado, con soporte completo en lienzo, miniaturas y exportación vectorial PDF).
+   - Color principal con acceso rápido **"Por capa"**, opacidad configurable (`5%–100%` + pasos rápidos `15%`, `25%`, `50%`, `75%`, `100%`), ángulo (`°` + accesos rápidos `0°`, `45°`, `-45°`, `90°`), espaciado (`4–80 px`), grosor de patrón (`0.5–8 px`) y control **"Detrás de contornos"** activado por defecto.
+
+9. Estética unificada en los 9 temas y cierre oficial v1.11.17:
+   - Estilizado exclusivamente mediante variables CSS del tema activo (`--ui-surface`, `--ui-surface-alt`, `--ui-border`, `--ui-text`, `--ui-accent`, `--ui-accent-btn-text`) garantizando contraste legible en Claro, Oscuro, Cálido, Frío, Naturaleza, Plano Técnico, Sepia, Neón y Personalizado.
+   - Compatibilidad retroactiva total con archivos `.pizarra`, bloques personalizados, miniaturas de tablero y exportación vectorial PDF.
+
+Lista de verificación final de cierre (v1.11.17)
+------------------------------------------------
+- [x] Bloque 1: Administración de capas, grupos organizativos, selector rápido en barra superior, apilamiento y aislamiento operativos sin regresiones.
+- [x] Bloque 2: Matrices paramétricas rectangulares, polares y por camino editables con seguimiento angular exacto.
+- [x] Bloque 3: Editor tabular compacto de 4 zonas sin banda horizontal innecesaria, sin botones redundantes y sin fallos de hooks al colapsar el inspector derecho.
+- [x] Bloque 4: Barra contextual de Relleno / Hatch (`F`) con vista previa en vivo, modo punto/selección, patrón Estructural, herencia Por capa, orden detrás de contornos y `Enter` / `Esc` / `Ctrl+Z` / `Ctrl+Y`.
+- [x] Estética coherente con variables CSS en los 9 temas y exportación vectorial PDF de todos los patrones.
+- [x] Versión oficial fijada en `1.11.17` en `package.json` (conservando `"main": "electron/main.cjs"`) y `src/version.ts`.

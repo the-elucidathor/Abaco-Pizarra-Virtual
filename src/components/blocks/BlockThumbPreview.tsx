@@ -123,6 +123,7 @@ const BlockTableThumb: React.FC<{
                   bold: rIdx === 0 && obj.hasHeaderRow,
                   italic: false,
                   underline: false,
+                  strikethrough: false,
                 };
                 const paragraphs = normalizarContenidoTexto(
                   Array.isArray(cell?.paragraphs) && cell.paragraphs.length > 0

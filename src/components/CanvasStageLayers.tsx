@@ -69,6 +69,14 @@ import {
   setCachedTextTightLocalBox,
   tightLocalBoxesEqual,
 } from '../utils/textTightBoundsCache';
+import {
+  type LayerEffectiveInfo,
+  type ResolvedObjectAppearance,
+  isObjectEffectivelyLocked,
+  resolveLayerDisplayColor,
+  resolveObjectEffectiveAppearance,
+  withTextEffectiveColor,
+} from '../utils/layerUtils';
 
 const DEFAULT_EQ_CURSOR: MathCursor = { path: [], offset: 0 };
 
@@ -309,6 +317,8 @@ interface CanvasObjectItemProps {
   tableDockBarBottom: boolean;
   cadConfigForDim: CadDraftingConfig;
   layerColor?: string;
+  appearance: ResolvedObjectAppearance;
+  stackZIndex: number;
   isDarkSurface: boolean;
   boardBg: string;
   adaptStrokeColorsToCanvasBg: boolean;
@@ -395,6 +405,8 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
     tableDockBarBottom,
     cadConfigForDim,
     layerColor,
+    appearance,
+    stackZIndex,
     isDarkSurface,
     boardBg,
     adaptStrokeColorsToCanvasBg,
@@ -511,7 +523,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
     const renderShapeSvg = (shape: ShapeObject) => {
       const w = Math.max(10, shape.width);
       const h = Math.max(10, shape.height);
-      const strokeColor = resolveDisplayStrokeColor(shape.strokeColor);
+      const strokeColor = resolveDisplayStrokeColor(appearance.strokeColor);
       const effectiveLayerColor = layerColor ? resolveDisplayStrokeColor(layerColor) : undefined;
       return (
         <svg
@@ -524,8 +536,8 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
           {renderShapeSvgElement(shape.shapeKind, w, h, {
             strokeColor,
             fillColor: shape.fillColor,
-            strokeWidth: shape.strokeWidth,
-            strokeStyle: shape.strokeStyle,
+            strokeWidth: appearance.strokeWidth,
+            strokeStyle: appearance.strokeStyle,
             cornerRadius: shape.cornerRadius,
             polygonSides: shape.polygonSides,
             arcStartAngle: shape.arcStartAngle,
@@ -551,9 +563,10 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       const w = Math.max(1, line.width);
       const h = Math.max(1, line.height);
       const { startPoint: s, endPoint: end } = line;
-      const strokeCol = resolveDisplayStrokeColor(line.strokeColor);
+      const strokeCol = resolveDisplayStrokeColor(appearance.strokeColor);
+      const sw = appearance.strokeWidth;
       // V1.11.9-10: Respeta el estilo sólido cuando el usuario lo selecciona aunque el tipo previo fuera discontinua
-      const dash = resolveLineStrokeDash(line.strokeStyle, line.lineKind);
+      const dash = resolveLineStrokeDash(appearance.strokeStyle, line.lineKind);
       // V1.11.9-11: Resuelve puntas configurables manteniendo compatibilidad total con líneas/flechas existentes
       const { startCap, endCap } = resolveLineEndpointCaps(line);
 
@@ -567,7 +580,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             x2={at.x + tick * Math.cos(ang)}
             y2={at.y + tick * Math.sin(ang)}
             stroke={strokeCol}
-            strokeWidth={line.strokeWidth}
+            strokeWidth={sw}
             strokeLinecap="round"
           />
         );
@@ -592,28 +605,28 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                   ctrl,
                   startCap,
                   'none',
-                  line.strokeWidth
+                  sw
                 );
                 const [, tend] = trimSegmentEndpointsForCaps(
                   ctrl,
                   end,
                   'none',
                   endCap,
-                  line.strokeWidth
+                  sw
                 );
                 return (
                   <path
                     d={`M ${ts.x} ${ts.y} Q ${ctrl.x} ${ctrl.y} ${tend.x} ${tend.y}`}
                     fill="none"
                     stroke={strokeCol}
-                    strokeWidth={line.strokeWidth}
+                    strokeWidth={sw}
                     strokeDasharray={dash}
                     strokeLinecap="round"
                   />
                 );
               })()}
-              {renderEndpointCapSvg(startCap, ctrl, s, strokeCol, line.strokeWidth, 'conn-s')}
-              {renderEndpointCapSvg(endCap, ctrl, end, strokeCol, line.strokeWidth, 'conn-e')}
+              {renderEndpointCapSvg(startCap, ctrl, s, strokeCol, sw, 'conn-s')}
+              {renderEndpointCapSvg(endCap, ctrl, end, strokeCol, sw, 'conn-e')}
             </>
           ) : line.lineKind === 'orthogonal' ? (
             <>
@@ -628,7 +641,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                   orthoPts,
                   startCap,
                   endCap,
-                  line.strokeWidth
+                  sw
                 );
                 const startDirTarget =
                   orthoPts.find((p, i) => i > 0 && Math.hypot(p.x - s.x, p.y - s.y) > 1e-4) ||
@@ -643,7 +656,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                       points={trimmedOrtho.map((p) => `${p.x},${p.y}`).join(' ')}
                       fill="none"
                       stroke={strokeCol}
-                      strokeWidth={line.strokeWidth}
+                      strokeWidth={sw}
                       strokeDasharray={dash}
                       strokeLinejoin="round"
                       strokeLinecap="round"
@@ -653,7 +666,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                       startDirTarget,
                       s,
                       strokeCol,
-                      line.strokeWidth,
+                      sw,
                       'ortho-s'
                     )}
                     {renderEndpointCapSvg(
@@ -661,7 +674,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                       endDirSource,
                       end,
                       strokeCol,
-                      line.strokeWidth,
+                      sw,
                       'ortho-e'
                     )}
                   </>
@@ -676,7 +689,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                   end,
                   startCap,
                   endCap,
-                  line.strokeWidth
+                  sw
                 );
                 return (
                   <line
@@ -685,14 +698,14 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                     x2={tend.x}
                     y2={tend.y}
                     stroke={strokeCol}
-                    strokeWidth={line.strokeWidth}
+                    strokeWidth={sw}
                     strokeDasharray={dash}
                     strokeLinecap="round"
                   />
                 );
               })()}
-              {renderEndpointCapSvg(startCap, end, s, strokeCol, line.strokeWidth, 'line-s')}
-              {renderEndpointCapSvg(endCap, s, end, strokeCol, line.strokeWidth, 'line-e')}
+              {renderEndpointCapSvg(startCap, end, s, strokeCol, sw, 'line-s')}
+              {renderEndpointCapSvg(endCap, s, end, strokeCol, sw, 'line-e')}
               {line.lineKind === 'segment' && (
                 <>
                   {startCap === 'none' && renderSegmentTick(s, end)}
@@ -727,19 +740,32 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             {/* V1.11.8-2: Tipografía opcional de cota */}
             <DimensionSvgContent
               metrics={metrics}
-              strokeColor={resolveDisplayStrokeColor(dim.strokeColor)}
-              textColor={resolveDisplayStrokeColor(dim.textColor)}
+              strokeColor={resolveDisplayStrokeColor(appearance.strokeColor)}
+              textColor={resolveDisplayStrokeColor(appearance.textColor)}
               fontSize={dim.fontSize}
               fontFamily={dim.fontFamily}
               originX={dim.x}
               originY={dim.y}
+              strokeWidth={appearance.strokeWidth}
               hideLabel={isEditingDimension}
-              extStrokeColor={dim.extStrokeColor ? resolveDisplayStrokeColor(dim.extStrokeColor) : undefined}
+              extStrokeColor={
+                dim.extStrokeColor && !appearance.inheritsColor
+                  ? resolveDisplayStrokeColor(dim.extStrokeColor)
+                  : undefined
+              }
               extStrokeWidth={dim.extStrokeWidth}
               extStrokeStyle={dim.extStrokeStyle}
-              dimStrokeColor={dim.dimStrokeColor ? resolveDisplayStrokeColor(dim.dimStrokeColor) : undefined}
-              dimStrokeWidth={dim.dimStrokeWidth}
-              dimStrokeStyle={dim.dimStrokeStyle}
+              dimStrokeColor={
+                dim.dimStrokeColor && !appearance.inheritsColor
+                  ? resolveDisplayStrokeColor(dim.dimStrokeColor)
+                  : undefined
+              }
+              dimStrokeWidth={
+                appearance.inheritsStrokeWidth ? appearance.strokeWidth : dim.dimStrokeWidth
+              }
+              dimStrokeStyle={
+                appearance.inheritsStrokeStyle ? appearance.strokeStyle : dim.dimStrokeStyle
+              }
             />
           </svg>
           {isEditingDimension && (
@@ -759,7 +785,8 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       );
     };
 
-    const renderTextContent = (txt: TextObject) => {
+    const renderTextContent = (txtRaw: TextObject) => {
+      const txt = appearance.inheritsColor ? withTextEffectiveColor(txtRaw, appearance.color) : txtRaw;
       const defaults = getDefaultRunStyle(txt);
       const safeAlign = normalizeTextAlign(txt?.align, 'left');
       const isAuto = resolveTextWidthMode(txt) === 'auto';
@@ -939,10 +966,10 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
           ...(obj.type === 'text'
             ? { minHeight: 28, height: 'auto' }
             : { height: obj.height }),
-          opacity: obj.opacity,
+          opacity: appearance.opacity,
           transform: obj.rotation ? `rotate(${obj.rotation}deg)` : undefined,
           transformOrigin: 'center center',
-          zIndex: obj.zIndex,
+          zIndex: stackZIndex,
           pointerEvents: disablePointerEvents || isRefBg ? 'none' : 'auto',
         }}
         className="group"
@@ -963,15 +990,15 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             <path
               d={getStrokeSvgPath(obj.points)}
               fill="none"
-              stroke={resolveDisplayStrokeColor(obj.color)}
-              strokeWidth={obj.strokeWidth}
+              stroke={resolveDisplayStrokeColor(appearance.strokeColor)}
+              strokeWidth={appearance.strokeWidth}
               strokeLinecap="round"
               strokeLinejoin="round"
               strokeDasharray={
-                obj.strokeStyle === 'dashed'
-                  ? `${obj.strokeWidth * 2.5} ${obj.strokeWidth * 2}`
-                  : obj.strokeStyle === 'dotted'
-                  ? `1 ${obj.strokeWidth * 2.2}`
+                appearance.strokeStyle === 'dashed'
+                  ? `${appearance.strokeWidth * 2.5} ${appearance.strokeWidth * 2}`
+                  : appearance.strokeStyle === 'dotted'
+                  ? `1 ${appearance.strokeWidth * 2.2}`
                   : undefined
               }
             />
@@ -991,6 +1018,9 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             ? (obj as Partial<TableObject>).cells!.length
             : 0;
           const resetKey = `${obj.rows ?? 0}x${obj.cols ?? 0}-${rawRows}-${isSelected ? '1' : '0'}`;
+          const effectiveTableObj: TableObject = appearance.inheritsColor
+            ? { ...obj, color: appearance.color, borderColor: appearance.strokeColor }
+            : obj;
           return (
             <TableErrorBoundary
               objectId={obj.id}
@@ -998,7 +1028,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
               onRepair={(tid) => onRepairTableObject?.(tid)}
             >
               <TableNodeView
-                obj={obj}
+                obj={effectiveTableObj}
                 isSelected={isSelected}
                 locked={locked}
                 zoom={tableZoom}
@@ -1052,7 +1082,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             className="w-full h-full rounded-md shadow-md border border-black/10 p-3 flex flex-col"
             style={{
               backgroundColor: obj.backgroundColor,
-              color: obj.textColor,
+              color: appearance.textColor,
             }}
           >
             {isEditingText ? (
@@ -1075,7 +1105,7 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 }}
                 onPointerDown={(e) => e.stopPropagation()}
                 className="w-full h-full p-0 m-0 border-0 resize-none bg-transparent outline-none select-text cursor-text leading-snug canvas-no-scrollbar"
-                style={{ fontFamily: 'inherit', fontSize: `${obj.fontSize}px`, color: obj.textColor }}
+                style={{ fontFamily: 'inherit', fontSize: `${obj.fontSize}px`, color: appearance.textColor }}
               />
             ) : (
               <div
@@ -1093,7 +1123,9 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
             ref={isEditingEquation ? equationEditorRef : undefined}
             obj={
               adaptStrokeColorsToCanvasBg && obj.backgroundColor === 'transparent'
-                ? { ...obj, color: resolveDisplayStrokeColor(obj.color) }
+                ? { ...obj, color: resolveDisplayStrokeColor(appearance.color) }
+                : appearance.inheritsColor
+                ? { ...obj, color: appearance.color }
                 : obj
             }
             isEditing={isEditingEquation}
@@ -1117,12 +1149,15 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
                 Boolean(recordHistory)
               )
             }
-            onAutoResize={(width, height) =>
-              onUpdateObjects(
-                [obj.id],
-                (o) => ({ ...(o as EquationObject), width, height }),
-                false
-              )
+            onAutoResize={
+              disablePointerEvents
+                ? undefined
+                : (width, height) =>
+                    onUpdateObjects(
+                      [obj.id],
+                      (o) => ({ ...(o as EquationObject), width, height }),
+                      false
+                    )
             }
             onFinishEditing={() => {
               // V1.11.10-1: El cierre confirma una sola acción de historial usando la instantánea previa en App
@@ -1180,6 +1215,17 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       prev.tableDockBarBottom === next.tableDockBarBottom &&
       prev.cadConfigForDim === next.cadConfigForDim &&
       prev.layerColor === next.layerColor &&
+      prev.stackZIndex === next.stackZIndex &&
+      prev.appearance.color === next.appearance.color &&
+      prev.appearance.strokeColor === next.appearance.strokeColor &&
+      prev.appearance.textColor === next.appearance.textColor &&
+      prev.appearance.strokeWidth === next.appearance.strokeWidth &&
+      prev.appearance.strokeStyle === next.appearance.strokeStyle &&
+      prev.appearance.opacity === next.appearance.opacity &&
+      prev.appearance.inheritsColor === next.appearance.inheritsColor &&
+      prev.appearance.inheritsStrokeStyle === next.appearance.inheritsStrokeStyle &&
+      prev.appearance.inheritsStrokeWidth === next.appearance.inheritsStrokeWidth &&
+      prev.appearance.inheritsOpacity === next.appearance.inheritsOpacity &&
       prev.isDarkSurface === next.isDarkSurface &&
       prev.boardBg === next.boardBg &&
       prev.adaptStrokeColorsToCanvasBg === next.adaptStrokeColorsToCanvasBg &&
@@ -1216,7 +1262,8 @@ export interface StaticObjectsLayerProps {
   objects: CanvasObject[];
   selectedIdSet: Set<string>;
   draggingIdSet?: Set<string> | null;
-  layerMap: Map<string, { visible: boolean; locked: boolean; color?: string }>;
+  layerMap: Map<string, LayerEffectiveInfo>;
+  defaultInk?: string;
   disablePointerEvents: boolean;
   editingTextId: string | null;
   editingEquationId: string | null;
@@ -1302,6 +1349,7 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
     selectedIdSet,
     draggingIdSet = null,
     layerMap,
+    defaultInk,
     disablePointerEvents,
     editingTextId,
     editingEquationId,
@@ -1363,13 +1411,19 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
   }) => {
     const zoomRef = React.useRef(zoom);
     zoomRef.current = zoom;
+    const resolvedDefaultInk = defaultInk || (isDarkSurface ? '#f1f5f9' : '#0f172a');
     return (
       <>
         {objects.map((obj) => {
           const isSelected = selectedIdSet.has(obj.id);
           const isDragging = Boolean(draggingIdSet?.has(obj.id));
-          const layer = layerMap.get(obj.layerId);
-          const locked = obj.locked || Boolean(layer?.locked);
+          const layerInfo = layerMap.get(obj.layerId);
+          const locked = isObjectEffectivelyLocked(obj, layerMap);
+          const appearance = resolveObjectEffectiveAppearance(obj, layerMap, resolvedDefaultInk);
+          const effectiveLayerColor = layerInfo
+            ? resolveLayerDisplayColor(layerInfo.layer, resolvedDefaultInk)
+            : undefined;
+          const stackZIndex = (layerInfo?.orderIndex ?? 0) * 1000000 + obj.zIndex;
           const isEq = editingEquationId === obj.id;
           const isDim = editingDimensionId === obj.id;
           const isTblEditing = editingTableId === obj.id ? editingTableCell ?? null : null;
@@ -1395,7 +1449,9 @@ export const StaticObjectsLayer = React.memo<StaticObjectsLayerProps>(
                 Boolean(shouldClipToFrame && pageFrameY !== null && obj.y < pageFrameY + 52)
               }
               cadConfigForDim={obj.type === 'dimension' ? cadConfig : DEFAULT_CAD_CONFIG}
-              layerColor={obj.type === 'shape' ? layer?.color : undefined}
+              layerColor={obj.type === 'shape' ? effectiveLayerColor : undefined}
+              appearance={appearance}
+              stackZIndex={stackZIndex}
               isDarkSurface={isDarkSurface}
               boardBg={boardBg}
               adaptStrokeColorsToCanvasBg={adaptStrokeColorsToCanvasBg}

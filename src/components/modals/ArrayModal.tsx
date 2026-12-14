@@ -1,11 +1,21 @@
-import React, { useEffect, useState } from 'react';
-import { Crosshair, Grid, Orbit, Route, X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Crosshair,
+  Grid,
+  GripHorizontal,
+  Minus,
+  MousePointer,
+  Orbit,
+  Route,
+  Ungroup,
+  X,
+} from 'lucide-react';
 import type {
   CadDraftingConfig,
   PathArrayBasePointMode,
   PathArraySessionOptions,
 } from '../../types/cad';
-import type { CanvasObject, Point2D } from '../../types/whiteboard';
+import type { CanvasObject, GroupRecord, Point2D } from '../../types/whiteboard';
 import {
   cadDistToWorldDist,
   cadToWorld,
@@ -45,6 +55,7 @@ interface ArrayModalProps {
   selectionCenterWorld: Point2D;
   cadConfig: CadDraftingConfig;
   candidatePaths: CanvasObject[];
+  editingGroup?: GroupRecord | null;
   pickedCenterWorld?: Point2D | null;
   pickedPathId?: string | null;
   pickedPathBasePointWorld?: Point2D | null;
@@ -52,8 +63,12 @@ interface ArrayModalProps {
   onChangeKind: (kind: ArrayModalKind) => void;
   onRequestPickPolarCenter: () => void;
   onRequestPickPathObject: () => void;
+  onRequestDrawPathLine?: () => void;
   onRequestPickPathBasePoint: () => void;
+  onRequestSelectObjects?: () => void;
   onPathDraftChange?: (draft: PathArraySessionOptions) => void;
+  onLiveUpdateMatrix?: (groupId: string, payload: ArrayModalSubmitPayload) => void;
+  onUngroupMatrix?: (groupId: string) => void;
   onClose: () => void;
   onSubmit: (payload: ArrayModalSubmitPayload) => void;
 }
@@ -65,6 +80,7 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
   selectionCenterWorld,
   cadConfig,
   candidatePaths,
+  editingGroup = null,
   pickedCenterWorld,
   pickedPathId,
   pickedPathBasePointWorld,
@@ -72,8 +88,12 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
   onChangeKind,
   onRequestPickPolarCenter,
   onRequestPickPathObject,
+  onRequestDrawPathLine,
   onRequestPickPathBasePoint,
+  onRequestSelectObjects,
   onPathDraftChange,
+  onLiveUpdateMatrix,
+  onUngroupMatrix,
   onClose,
   onSubmit,
 }) => {
@@ -129,11 +149,224 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
       )
     )
   );
-  // Predeterminado "No" para alinear elementos según requerimiento
-  const [alignToPath, setAlignToPath] = useState(() => initialPathDraft?.alignToPath ?? false);
+  const [alignToPath, setAlignToPath] = useState(() => initialPathDraft?.alignToPath ?? true);
   const [includeOriginalAtStart, setIncludeOriginalAtStart] = useState(
     () => initialPathDraft?.includeOriginalAtStart ?? false
   );
+
+  const loadedGroupIdRef = useRef<string | null>(null);
+  const skipNextLiveEmitRef = useRef(false);
+  const prevSelectedCountRef = useRef<number>(selectedCount);
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
+  const [isDraggingWindow, setIsDraggingWindow] = useState(false);
+  const dragOffsetRef = useRef<{ dx: number; dy: number; width: number; height: number } | null>(
+    null
+  );
+
+  const clampModalPos = useCallback((x: number, y: number, w = 448) => {
+    const safeW = Math.min(w, Math.max(240, window.innerWidth - 16));
+    const maxX = Math.max(8, window.innerWidth - safeW - 8);
+    const maxY = Math.max(8, window.innerHeight - 64);
+    return {
+      x: Math.max(8, Math.min(maxX, x)),
+      y: Math.max(8, Math.min(maxY, y)),
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      setDragPos(null);
+      setIsDraggingWindow(false);
+      dragOffsetRef.current = null;
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!isDraggingWindow) return;
+    const onPointerMove = (ev: PointerEvent) => {
+      const info = dragOffsetRef.current;
+      if (!info) return;
+      setDragPos(clampModalPos(ev.clientX - info.dx, ev.clientY - info.dy, info.width));
+    };
+    const onPointerUp = () => {
+      setIsDraggingWindow(false);
+      dragOffsetRef.current = null;
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [isDraggingWindow, clampModalPos]);
+
+  useEffect(() => {
+    if (!dragPos) return;
+    const onResize = () => {
+      const w = formRef.current?.getBoundingClientRect().width ?? 448;
+      setDragPos((prev) => (prev ? clampModalPos(prev.x, prev.y, w) : null));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [dragPos, clampModalPos]);
+
+  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button, input, select, textarea')) return;
+    const rect = formRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    e.preventDefault();
+    dragOffsetRef.current = {
+      dx: e.clientX - rect.left,
+      dy: e.clientY - rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    setDragPos((prev) => prev ?? clampModalPos(rect.left, rect.top, rect.width));
+    setIsDraggingWindow(true);
+  };
+
+  const buildPayload = useCallback((): ArrayModalSubmitPayload => {
+    const dxWorld = cadDistToWorldDist(dxCad, cadConfig);
+    const dyWorld = cadConfig.yAxisUp
+      ? -cadDistToWorldDist(dyCad, cadConfig)
+      : cadDistToWorldDist(dyCad, cadConfig);
+    const centerWorld = cadToWorld({ x: centerXCad, y: centerYCad }, cadConfig);
+    const pathSpacingWorld = cadDistToWorldDist(Math.max(1, pathSpacingCad || 1), cadConfig);
+    const pathBasePointWorld =
+      pathBasePointMode === 'custom'
+        ? cadToWorld({ x: customBaseXCad, y: customBaseYCad }, cadConfig)
+        : null;
+
+    return {
+      kind,
+      rows,
+      cols,
+      dxWorld,
+      dyWorld,
+      centerWorld,
+      polarCount,
+      totalAngleDeg,
+      rotateItems,
+      pathId,
+      pathMode,
+      pathCount,
+      pathSpacingWorld,
+      alignToPath,
+      pathBasePointMode,
+      pathBasePointWorld,
+      includeOriginalAtStart,
+    };
+  }, [
+    alignToPath,
+    cadConfig,
+    centerXCad,
+    centerYCad,
+    cols,
+    customBaseXCad,
+    customBaseYCad,
+    dxCad,
+    dyCad,
+    includeOriginalAtStart,
+    kind,
+    pathBasePointMode,
+    pathCount,
+    pathId,
+    pathMode,
+    pathSpacingCad,
+    polarCount,
+    rotateItems,
+    rows,
+    totalAngleDeg,
+  ]);
+
+  // Carga los parámetros de la matriz paramétrica existente al abrir en modo edición
+  useEffect(() => {
+    if (!open) {
+      loadedGroupIdRef.current = null;
+      return;
+    }
+    const matrix = editingGroup?.matrix;
+    if (!editingGroup || !matrix) {
+      loadedGroupIdRef.current = null;
+      return;
+    }
+    if (loadedGroupIdRef.current === editingGroup.id) return;
+    loadedGroupIdRef.current = editingGroup.id;
+    skipNextLiveEmitRef.current = true;
+
+    if (matrix.rect) {
+      setRows(matrix.rect.rows);
+      setCols(matrix.rect.cols);
+      setDxCad(Number(formatCadNumber(worldDistToCadDist(matrix.rect.dxWorld, cadConfig), dec)));
+      const dySigned = cadConfig.yAxisUp ? -matrix.rect.dyWorld : matrix.rect.dyWorld;
+      setDyCad(Number(formatCadNumber(worldDistToCadDist(dySigned, cadConfig), dec)));
+    }
+    if (matrix.polar) {
+      const c = worldToCad(matrix.polar.centerWorld, cadConfig);
+      setCenterXCad(Number(c.x.toFixed(dec)));
+      setCenterYCad(Number(c.y.toFixed(dec)));
+      setPolarCount(matrix.polar.count);
+      setTotalAngleDeg(matrix.polar.totalAngleDeg);
+      setRotateItems(matrix.polar.rotateItems);
+    } else {
+      const c = worldToCad(selectionCenterWorld, cadConfig);
+      setCenterXCad(Number(c.x.toFixed(dec)));
+      setCenterYCad(Number(c.y.toFixed(dec)));
+    }
+    if (matrix.path) {
+      setPathId(matrix.path.pathObjectId);
+      setPathBasePointMode(matrix.path.basePointMode);
+      if (matrix.path.customBasePointWorld) {
+        const bc = worldToCad(matrix.path.customBasePointWorld, cadConfig);
+        setCustomBaseXCad(Number(bc.x.toFixed(dec)));
+        setCustomBaseYCad(Number(bc.y.toFixed(dec)));
+      }
+      setPathMode(matrix.path.mode);
+      setPathCount(matrix.path.count);
+      setPathSpacingCad(
+        Number(formatCadNumber(worldDistToCadDist(matrix.path.spacingWorld, cadConfig), dec))
+      );
+      setAlignToPath(matrix.path.alignToPath);
+      setIncludeOriginalAtStart(matrix.path.includeOriginalAtStart);
+    }
+  }, [open, editingGroup, cadConfig, dec, selectionCenterWorld]);
+
+  // Al seleccionar elementos después de abrir la ventana vacía, actualiza centro polar y punto base por defecto
+  useEffect(() => {
+    if (!open) {
+      prevSelectedCountRef.current = 0;
+      return;
+    }
+    const prevCount = prevSelectedCountRef.current;
+    prevSelectedCountRef.current = selectedCount;
+    if (!editingGroup && prevCount === 0 && selectedCount > 0) {
+      if (!pickedCenterWorld) {
+        const c = worldToCad(selectionCenterWorld, cadConfig);
+        setCenterXCad(Number(c.x.toFixed(dec)));
+        setCenterYCad(Number(c.y.toFixed(dec)));
+      }
+      if (!pickedPathBasePointWorld && pathBasePointMode !== 'custom') {
+        const bc = worldToCad(selectionCenterWorld, cadConfig);
+        setCustomBaseXCad(Number(bc.x.toFixed(dec)));
+        setCustomBaseYCad(Number(bc.y.toFixed(dec)));
+      }
+    }
+  }, [
+    open,
+    editingGroup,
+    selectedCount,
+    selectionCenterWorld,
+    cadConfig,
+    dec,
+    pickedCenterWorld,
+    pickedPathBasePointWorld,
+    pathBasePointMode,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -160,10 +393,17 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
       setPathId(pickedPathId);
     } else if (initialPathDraft?.pathObjectId) {
       setPathId(initialPathDraft.pathObjectId);
-    } else if (!pathId && candidatePaths.length > 0) {
+    } else if (!pathId && candidatePaths.length > 0 && !editingGroup?.matrix?.path?.pathObjectId) {
       setPathId(candidatePaths[0].id);
     }
-  }, [pickedPathId, initialPathDraft?.pathObjectId, candidatePaths, pathId, open]);
+  }, [
+    pickedPathId,
+    initialPathDraft?.pathObjectId,
+    candidatePaths,
+    pathId,
+    open,
+    editingGroup?.matrix?.path?.pathObjectId,
+  ]);
 
   // Sincroniza previsualización en vivo cuando el modal está en modo Camino (MC)
   useEffect(() => {
@@ -199,6 +439,27 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
     onPathDraftChange,
   ]);
 
+  // Actualización paramétrica en tiempo real cuando se edita una matriz ya agrupada
+  useEffect(() => {
+    if (!open || !editingGroup || !onLiveUpdateMatrix) return;
+    if (skipNextLiveEmitRef.current) {
+      skipNextLiveEmitRef.current = false;
+      return;
+    }
+    if (kind === 'path' && !pathId) return;
+    const payload = buildPayload();
+    if (
+      !Number.isFinite(payload.dxWorld) ||
+      !Number.isFinite(payload.dyWorld) ||
+      !Number.isFinite(payload.centerWorld.x) ||
+      !Number.isFinite(payload.centerWorld.y) ||
+      !Number.isFinite(payload.totalAngleDeg)
+    ) {
+      return;
+    }
+    onLiveUpdateMatrix(editingGroup.id, payload);
+  }, [open, editingGroup, onLiveUpdateMatrix, kind, pathId, buildPayload]);
+
   if (!open) return null;
 
   const describePath = (obj: CanvasObject) => {
@@ -221,36 +482,7 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
 
   const handleApply = (e: React.FormEvent) => {
     e.preventDefault();
-    const dxWorld = cadDistToWorldDist(dxCad, cadConfig);
-    const dyWorld = cadConfig.yAxisUp
-      ? -cadDistToWorldDist(dyCad, cadConfig)
-      : cadDistToWorldDist(dyCad, cadConfig);
-    const centerWorld = cadToWorld({ x: centerXCad, y: centerYCad }, cadConfig);
-    const pathSpacingWorld = cadDistToWorldDist(Math.max(1, pathSpacingCad), cadConfig);
-    const pathBasePointWorld =
-      pathBasePointMode === 'custom'
-        ? cadToWorld({ x: customBaseXCad, y: customBaseYCad }, cadConfig)
-        : null;
-
-    onSubmit({
-      kind,
-      rows,
-      cols,
-      dxWorld,
-      dyWorld,
-      centerWorld,
-      polarCount,
-      totalAngleDeg,
-      rotateItems,
-      pathId,
-      pathMode,
-      pathCount,
-      pathSpacingWorld,
-      alignToPath,
-      pathBasePointMode,
-      pathBasePointWorld,
-      includeOriginalAtStart,
-    });
+    onSubmit(buildPayload());
   };
 
   const tabCls = (active: boolean) =>
@@ -260,33 +492,42 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
         : 'theme-border hover:bg-black/5 dark:hover:bg-white/10'
     }`;
 
-  const isPathPreviewLayout = kind === 'path';
+  const isEditingExisting = Boolean(editingGroup && editingGroup.matrix);
 
   return (
-    <div
-      className={`fixed inset-0 z-50 flex p-4 ${
-        isPathPreviewLayout
-          ? 'bg-transparent items-start justify-end pointer-events-none pt-14'
-          : 'bg-black/45 items-center justify-center'
-      }`}
-    >
+    <div className="fixed inset-0 z-50 flex p-4 bg-transparent items-start justify-end pointer-events-none pt-14">
       <form
+        ref={formRef}
         onSubmit={handleApply}
-        className="pointer-events-auto w-full max-w-md theme-surface border theme-border rounded-xl shadow-2xl overflow-hidden text-xs max-h-[86vh] flex flex-col"
+        style={dragPos ? { position: 'fixed', left: dragPos.x, top: dragPos.y, margin: 0 } : undefined}
+        className="pointer-events-auto w-[min(28rem,calc(100vw-16px))] theme-surface border theme-border rounded-xl shadow-2xl overflow-hidden text-xs max-h-[86vh] flex flex-col"
       >
-        <div className="px-4 py-3 border-b theme-border flex items-center justify-between shrink-0">
-          <div>
-            <h2 className="text-sm font-semibold">Generar matriz de objetos</h2>
-            <p className="text-[11px] opacity-75">
-              {selectedCount > 0
-                ? `${selectedCount} elemento(s) seleccionado(s) · copias editables independientes`
-                : 'Selecciona primero al menos un objeto en la pizarra'}
-            </p>
+        <div
+          onPointerDown={handleHeaderPointerDown}
+          title="Arrastra desde aquí para mover la ventana"
+          className="px-4 py-3 border-b theme-border flex items-center justify-between shrink-0 cursor-grab active:cursor-grabbing select-none"
+        >
+          <div className="min-w-0 pr-2 flex items-start gap-2">
+            <GripHorizontal className="w-4 h-4 opacity-50 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold truncate">
+                {isEditingExisting
+                  ? `Propiedades de matriz (${editingGroup?.name || 'Matriz'})`
+                  : 'Generar matriz de objetos'}
+              </h2>
+              <p className="text-[11px] opacity-75">
+                {isEditingExisting
+                  ? 'Agrupación paramétrica editable · los ajustes se aplican en tiempo real'
+                  : selectedCount > 0
+                  ? `${selectedCount} elemento(s) seleccionado(s) · agrupación paramétrica editable`
+                  : 'Selecciona elementos directamente en la pizarra'}
+              </p>
+            </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
+            className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -319,6 +560,42 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
               Camino (MC)
             </button>
           </div>
+
+          {!isEditingExisting && (
+            selectedCount === 0 ? (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-2">
+                <p className="text-[11px] leading-snug">
+                  No hay elementos seleccionados. Haz clic o arrastra en la pizarra para seleccionar los objetos, o oculta temporalmente esta ventana para seleccionarlos.
+                </p>
+                {onRequestSelectObjects && (
+                  <button
+                    type="button"
+                    onClick={onRequestSelectObjects}
+                    className="w-full h-8 px-2.5 rounded-md border theme-border theme-surface-alt hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-center gap-1.5 font-medium"
+                  >
+                    <MousePointer className="w-3.5 h-3.5" />
+                    Seleccionar elementos en la pizarra
+                  </button>
+                )}
+              </div>
+            ) : (
+              onRequestSelectObjects && (
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border theme-border theme-surface-alt/60">
+                  <span className="text-[11px] opacity-80">
+                    {selectedCount} elemento(s) listo(s) para la matriz
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onRequestSelectObjects}
+                    className="h-6 px-2 rounded border theme-border hover:bg-black/5 dark:hover:bg-white/10 flex items-center gap-1 text-[11px] font-medium shrink-0"
+                  >
+                    <MousePointer className="w-3 h-3" />
+                    Cambiar selección
+                  </button>
+                </div>
+              )
+            )
+          )}
 
           {kind === 'rect' && (
             <div className="space-y-3">
@@ -369,7 +646,7 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
                 </label>
               </div>
               <p className="text-[11px] opacity-75">
-                Generará {Math.max(0, rows * cols - 1)} nueva(s) copia(s) editables.
+                {rows * cols} elemento(s) en la matriz ({Math.max(0, rows * cols - 1)} copia(s) paramétricas editables).
               </p>
             </div>
           )}
@@ -510,33 +787,44 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
               </div>
 
               {/* 2. Camino */}
-              <div className="space-y-1">
-                <span className="opacity-75 block">Trayectoria / Camino de distribución</span>
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={pathId}
-                    onChange={(e) => setPathId(e.target.value)}
-                    className="flex-1 h-8 px-2 rounded border theme-border theme-surface-alt"
-                  >
-                    {candidatePaths.length === 0 ? (
-                      <option value="">No hay líneas, polilíneas, arcos ni círculos</option>
-                    ) : (
-                      candidatePaths.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {describePath(p)}
-                        </option>
-                      ))
-                    )}
-                  </select>
+              <div className="space-y-1.5">
+                <span className="opacity-75 block">Trayectoria / Línea de seguimiento</span>
+                <select
+                  value={pathId}
+                  onChange={(e) => setPathId(e.target.value)}
+                  className="w-full h-8 px-2 rounded border theme-border theme-surface-alt"
+                >
+                  {candidatePaths.length === 0 ? (
+                    <option value="">No hay líneas, polilíneas, arcos ni círculos</option>
+                  ) : (
+                    candidatePaths.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {describePath(p)}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <div className="grid grid-cols-2 gap-1.5">
                   <button
                     type="button"
                     onClick={onRequestPickPathObject}
-                    title="Hacer clic sobre una línea, polilínea, arco, círculo o trazo"
-                    className="h-8 px-2.5 rounded border theme-border theme-surface-alt hover:bg-black/5 dark:hover:bg-white/10 flex items-center gap-1 shrink-0"
+                    title="Seleccionar una línea, polilínea, arco, círculo o trazo existente"
+                    className="h-8 px-2.5 rounded border theme-border theme-surface-alt hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-center gap-1.5 font-medium"
                   >
                     <Crosshair className="w-3.5 h-3.5" />
-                    Elegir
+                    Elegir línea/camino
                   </button>
+                  {onRequestDrawPathLine && (
+                    <button
+                      type="button"
+                      onClick={onRequestDrawPathLine}
+                      title="Trazar una línea de seguimiento en cualquier ángulo directamente en la pizarra"
+                      className="h-8 px-2.5 rounded border theme-border theme-surface-alt hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-center gap-1.5 font-medium"
+                    >
+                      <Minus className="w-3.5 h-3.5 -rotate-45" />
+                      Trazar línea
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -588,21 +876,21 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
 
               {/* 4. Orientación */}
               <div className="space-y-1">
-                <span className="opacity-75 block">Alinear elementos según tangente del camino</span>
+                <span className="opacity-75 block">Alinear orientación al ángulo del camino</span>
                 <div className="grid grid-cols-2 gap-1.5">
                   <button
                     type="button"
                     onClick={() => setAlignToPath(false)}
                     className={tabCls(!alignToPath)}
                   >
-                    No (mantener orientación)
+                    No (mantener ángulo)
                   </button>
                   <button
                     type="button"
                     onClick={() => setAlignToPath(true)}
                     className={tabCls(alignToPath)}
                   >
-                    Sí (seguir tangente)
+                    Sí (seguir ángulo)
                   </button>
                 </div>
               </div>
@@ -631,21 +919,38 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
           )}
         </div>
 
-        <div className="px-4 py-3 border-t theme-border flex items-center justify-end gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="h-8 px-3 rounded-lg border theme-border theme-surface-alt hover:bg-black/5 dark:hover:bg-white/10"
-          >
-            Cancelar
-          </button>
-          <button
-            type="submit"
-            disabled={selectedCount === 0 || (kind === 'path' && !pathId)}
-            className="h-8 px-4 rounded-lg theme-accent-btn font-medium disabled:opacity-45"
-          >
-            Generar matriz
-          </button>
+        <div className="px-4 py-3 border-t theme-border flex items-center justify-between gap-2 shrink-0">
+          {isEditingExisting && editingGroup && onUngroupMatrix ? (
+            <button
+              type="button"
+              onClick={() => onUngroupMatrix(editingGroup.id)}
+              className="h-8 px-3 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 flex items-center gap-1.5 font-medium"
+              title="Convertir los elementos de la matriz en objetos independientes"
+            >
+              <Ungroup className="w-3.5 h-3.5" />
+              Desagrupar
+            </button>
+          ) : (
+            <div />
+          )}
+          <div className="flex items-center gap-2">
+            {!isEditingExisting && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-8 px-3 rounded-lg border theme-border theme-surface-alt hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                Cancelar
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={(!isEditingExisting && selectedCount === 0) || (kind === 'path' && !pathId)}
+              className="h-8 px-4 rounded-lg theme-accent-btn font-medium disabled:opacity-45"
+            >
+              {isEditingExisting ? 'Listo' : 'Generar matriz'}
+            </button>
+          </div>
         </div>
       </form>
     </div>

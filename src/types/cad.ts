@@ -209,7 +209,7 @@ export const INITIAL_CAD_SESSION: CadSessionState = {
     mode: 'count',
     count: 6,
     spacingWorld: 80,
-    alignToPath: false,
+    alignToPath: true,
     includeOriginalAtStart: false,
   },
   lastLineIds: [],

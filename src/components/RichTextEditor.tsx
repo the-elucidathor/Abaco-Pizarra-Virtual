@@ -18,6 +18,7 @@ import {
   List,
   ListOrdered,
   Sigma,
+  Strikethrough,
   Underline,
 } from 'lucide-react';
 import type {
@@ -374,6 +375,12 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
           />
         );
       }
+      const textDeco = [
+        st.underline ? 'underline' : '',
+        st.strikethrough ? 'line-through' : '',
+      ]
+        .filter(Boolean)
+        .join(' ') || 'none';
       return (
         <span
           key={rIdx}
@@ -383,7 +390,7 @@ export const RichTextViewer: React.FC<RichTextViewerProps> = React.memo(({
             fontSize: scaledPx(st.fontSize),
             fontWeight: st.bold ? 700 : 400,
             fontStyle: st.italic ? 'italic' : 'normal',
-            textDecoration: st.underline ? 'underline' : 'none',
+            textDecoration: textDeco,
             color: mapColor(st.color),
           }}
         >
@@ -554,6 +561,7 @@ function summariesEqual(a: SelectionStyleSummary | null, b: SelectionStyleSummar
     a.bold === b.bold &&
     a.italic === b.italic &&
     a.underline === b.underline &&
+    a.strikethrough === b.strikethrough &&
     a.fontSize === b.fontSize &&
     String(a.color).toLowerCase() === String(b.color).toLowerCase() &&
     a.fontFamily === b.fontFamily &&
@@ -732,6 +740,7 @@ function readStyleFromElement(
   const dataBold = el.getAttribute('data-bold');
   const dataItalic = el.getAttribute('data-italic');
   const dataUnderline = el.getAttribute('data-underline');
+  const dataStrike = el.getAttribute('data-strikethrough');
   const dataSize = el.getAttribute('data-font-size');
   const dataColor = el.getAttribute('data-color');
   const dataFont = el.getAttribute('data-font-family');
@@ -748,6 +757,10 @@ function readStyleFromElement(
     dataUnderline !== null
       ? dataUnderline === '1'
       : parentStyle.underline || tag === 'U' || tag === 'INS';
+  let strikethrough =
+    dataStrike !== null
+      ? dataStrike === '1'
+      : parentStyle.strikethrough || tag === 'S' || tag === 'STRIKE' || tag === 'DEL';
 
   if (dataBold === null && el.style.fontWeight) {
     const fw = el.style.fontWeight.toLowerCase();
@@ -760,6 +773,9 @@ function readStyleFromElement(
   }
   if (dataUnderline === null && el.style.textDecoration) {
     underline = el.style.textDecoration.includes('underline');
+  }
+  if (dataStrike === null && el.style.textDecoration) {
+    strikethrough = el.style.textDecoration.includes('line-through');
   }
 
   const fontSize =
@@ -780,7 +796,7 @@ function readStyleFromElement(
       : parentStyle.fontFamily;
 
   return resolveRunStyle(
-    { bold, italic, underline, fontSize, color, fontFamily },
+    { bold, italic, underline, strikethrough, fontSize, color, fontFamily },
     parentStyle
   );
 }
@@ -1263,6 +1279,7 @@ function createStyledCaretAnchorSpan(
   span.setAttribute('data-bold', style.bold ? '1' : '0');
   span.setAttribute('data-italic', style.italic ? '1' : '0');
   span.setAttribute('data-underline', style.underline ? '1' : '0');
+  span.setAttribute('data-strikethrough', style.strikethrough ? '1' : '0');
   span.setAttribute('data-font-size', String(style.fontSize));
   span.setAttribute('data-color', style.color);
   span.setAttribute('data-font-family', style.fontFamily);
@@ -1271,7 +1288,10 @@ function createStyledCaretAnchorSpan(
   span.style.fontSize = `${style.fontSize}px`;
   span.style.fontWeight = style.bold ? '700' : '400';
   span.style.fontStyle = style.italic ? 'italic' : 'normal';
-  span.style.textDecoration = style.underline ? 'underline' : 'none';
+  span.style.textDecoration =
+    [style.underline ? 'underline' : '', style.strikethrough ? 'line-through' : '']
+      .filter(Boolean)
+      .join(' ') || 'none';
   span.style.color = mapColor(style.color);
   span.appendChild(document.createTextNode('\u200B'));
   return span;
@@ -1574,6 +1594,7 @@ function syncEditableDom(
       span.setAttribute('data-bold', st.bold ? '1' : '0');
       span.setAttribute('data-italic', st.italic ? '1' : '0');
       span.setAttribute('data-underline', st.underline ? '1' : '0');
+      span.setAttribute('data-strikethrough', st.strikethrough ? '1' : '0');
       span.setAttribute('data-font-size', String(st.fontSize));
       span.setAttribute('data-color', st.color);
       span.setAttribute('data-font-family', st.fontFamily);
@@ -1582,7 +1603,10 @@ function syncEditableDom(
       span.style.fontSize = `${st.fontSize}px`;
       span.style.fontWeight = st.bold ? '700' : '400';
       span.style.fontStyle = st.italic ? 'italic' : 'normal';
-      span.style.textDecoration = st.underline ? 'underline' : 'none';
+      span.style.textDecoration =
+        [st.underline ? 'underline' : '', st.strikethrough ? 'line-through' : '']
+          .filter(Boolean)
+          .join(' ') || 'none';
       span.style.color = mapColor(st.color);
 
       if (isMathRun(run) && run.math) {
@@ -1917,6 +1941,8 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
           bold: next.bold === 'mixed' ? prevKnown.bold : next.bold,
           italic: next.italic === 'mixed' ? prevKnown.italic : next.italic,
           underline: next.underline === 'mixed' ? prevKnown.underline : next.underline,
+          strikethrough:
+            next.strikethrough === 'mixed' ? prevKnown.strikethrough : next.strikethrough,
           fontSize: next.fontSize === 'mixed' ? prevKnown.fontSize : next.fontSize,
           color: next.color === 'mixed' ? prevKnown.color : next.color,
           fontFamily: next.fontFamily === 'mixed' ? prevKnown.fontFamily : next.fontFamily,
@@ -3483,6 +3509,10 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
             bold: selSum.bold === 'mixed' ? prevKnown.bold : selSum.bold,
             italic: selSum.italic === 'mixed' ? prevKnown.italic : selSum.italic,
             underline: selSum.underline === 'mixed' ? prevKnown.underline : selSum.underline,
+            strikethrough:
+              selSum.strikethrough === 'mixed'
+                ? prevKnown.strikethrough
+                : selSum.strikethrough,
             fontSize: selSum.fontSize === 'mixed' ? prevKnown.fontSize : selSum.fontSize,
             color: selSum.color === 'mixed' ? prevKnown.color : selSum.color,
             fontFamily: selSum.fontFamily === 'mixed' ? prevKnown.fontFamily : selSum.fontFamily,
@@ -4775,6 +4805,24 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
               }
             >
               <Underline className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() =>
+                applyStyle(
+                  { strikethrough: summary.strikethrough === true ? false : true },
+                  { restoreFocus: true }
+                )
+              }
+              className={`p-1 rounded ${toggleStyleButtonClass(summary.strikethrough)}`}
+              title={
+                summary.strikethrough === 'mixed'
+                  ? 'Tachado mixto — clic para aplicar a toda la selección'
+                  : 'Tachado'
+              }
+            >
+              <Strikethrough className="w-3.5 h-3.5" />
             </button>
 
             <span className="w-px h-4 bg-slate-200 dark:bg-slate-700 mx-0.5" />

@@ -61,6 +61,14 @@ import {
   getEffectiveBoardColors,
   getFrameBorderStroke,
 } from './themePalette';
+import {
+  buildEffectiveLayerMap,
+  getLayerStackComparator,
+  isObjectLayerVisible,
+  resolveLayerDisplayColor,
+  resolveObjectEffectiveAppearance,
+  withTextEffectiveColor,
+} from './layerUtils';
 
 const TEXT_AUTO_MAX_WIDTH = 600;
 
@@ -1135,7 +1143,8 @@ function renderAdvancedShapeToPdf(
   resolveColor: (c: string) => string,
   board: Board,
   GStateCtor: (new (p: Record<string, unknown>) => unknown) | undefined,
-  objOpacity: number
+  objOpacity: number,
+  defaultInk = '#0f172a'
 ): void {
   const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
   const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
@@ -1144,13 +1153,21 @@ function renderAdvancedShapeToPdf(
   const rings = getShapeWorldFillRings(obj);
 
   if (cfg && cfg.mode !== 'none' && rings.length > 0 && isFillableShapeObject(obj)) {
-    const layerColorRaw = resolveShapeLayerColor(
-      obj.layerId,
-      board.layers,
-      obj.strokeColor !== 'transparent' && obj.strokeColor !== 'none'
-        ? obj.strokeColor
-        : cfg.color
-    );
+    const ownerLayer = (board.layers || []).find((l) => l.id === obj.layerId);
+    const layerColorRaw = ownerLayer
+      ? resolveLayerDisplayColor(
+          ownerLayer,
+          obj.strokeColor !== 'transparent' && obj.strokeColor !== 'none'
+            ? defaultInk
+            : defaultInk
+        )
+      : resolveShapeLayerColor(
+          obj.layerId,
+          board.layers,
+          obj.strokeColor !== 'transparent' && obj.strokeColor !== 'none'
+            ? obj.strokeColor
+            : cfg.color
+        );
     const primaryRaw = cfg.useLayerColor ? resolveColor(layerColorRaw) : cfg.color;
     const primaryParsed = parseColorRgb(primaryRaw, sheetBgRgb);
     const combinedOpacity = Math.max(0.05, Math.min(1, cfg.opacity * objOpacity));
@@ -1294,7 +1311,7 @@ function renderAdvancedShapeToPdf(
           doc.clipEvenOdd();
           doc.discardPath();
 
-          const step = Math.max(4, Math.min(64, cfg.hatchSpacing));
+          const step = Math.max(4, Math.min(80, cfg.hatchSpacing));
           const sw = Math.max(0.5, Math.min(8, cfg.hatchStrokeWidth));
           const angle =
             cfg.hatchPattern === 'horizontal'
@@ -1316,7 +1333,7 @@ function renderAdvancedShapeToPdf(
           } else {
             doc.setDrawColor(...primaryParsed.rgb);
             doc.setLineWidth(Math.max(0.08, sw * vp.scalePxToMm));
-            const drawFamily = (deg: number) => {
+            const drawFamily = (deg: number, familyStep = step) => {
               const rad = (-deg * Math.PI) / 180;
               const ux = Math.cos(rad);
               const uy = Math.sin(rad);
@@ -1334,10 +1351,10 @@ function renderAdvancedShapeToPdf(
                 if (pu < minU) minU = pu;
                 if (pu > maxU) maxU = pu;
               }
-              const u0 = minU - step;
-              const u1 = maxU + step;
-              const startN = Math.floor(minN / step) * step;
-              for (let nVal = startN; nVal <= maxN + step; nVal += step) {
+              const u0 = minU - familyStep;
+              const u1 = maxU + familyStep;
+              const startN = Math.floor(minN / familyStep) * familyStep;
+              for (let nVal = startN; nVal <= maxN + familyStep; nVal += familyStep) {
                 const p1x = nVal * nx + u0 * ux;
                 const p1y = nVal * ny + u0 * uy;
                 const p2x = nVal * nx + u1 * ux;
@@ -1345,9 +1362,19 @@ function renderAdvancedShapeToPdf(
                 doc.line(toX(p1x), toY(p1y), toX(p2x), toY(p2y));
               }
             };
-            drawFamily(angle);
-            if (cfg.hatchPattern === 'crosshatch') {
-              drawFamily(angle + 90);
+            if (cfg.hatchPattern === 'structural') {
+              const tw = step * 1.5;
+              const th = step;
+              const diagStep = (tw * th) / Math.hypot(tw, th);
+              const diagDeg = cfg.hatchAngle + (Math.atan2(th, tw) * 180) / Math.PI;
+              drawFamily(cfg.hatchAngle, th);
+              drawFamily(cfg.hatchAngle + 90, tw);
+              drawFamily(diagDeg, diagStep);
+            } else {
+              drawFamily(angle);
+              if (cfg.hatchPattern === 'crosshatch') {
+                drawFamily(angle + 90);
+              }
             }
           }
         }
@@ -1424,7 +1451,8 @@ function buildStrokeSvgMarkup(
 function buildDimensionSvgMarkup(
   dim: DimensionObject,
   cadConfig: CadDraftingConfig,
-  resolveColor: (c: string) => string
+  resolveColor: (c: string) => string,
+  strokeWidthOverride?: number
 ): { markup: string; w: number; h: number } {
   const w = Math.max(10, dim.width);
   const h = Math.max(10, dim.height);
@@ -1437,6 +1465,7 @@ function buildDimensionSvgMarkup(
     fontFamily: dim.fontFamily,
     originX: dim.x,
     originY: dim.y,
+    strokeWidth: strokeWidthOverride,
     extStrokeColor: dim.extStrokeColor ? resolveColor(dim.extStrokeColor) : undefined,
     extStrokeWidth: dim.extStrokeWidth,
     extStrokeStyle: dim.extStrokeStyle,
@@ -2420,16 +2449,109 @@ export async function renderBoardPageToVectorPdf(
   const toX = (wx: number) => (wx - vp.worldOriginX) * vp.scalePxToMm;
   const toY = (wy: number) => (wy - vp.worldOriginY) * vp.scalePxToMm;
 
-  const hiddenLayerIds = new Set(
-    (board.layers || []).filter((l) => !l.visible).map((l) => l.id)
-  );
+  const { layerMap } = buildEffectiveLayerMap(board);
+  const defaultInk = getEffectiveBoardColors(
+    settings?.theme ?? 'light',
+    settings?.canvasBgMode ?? 'auto',
+    settings?.canvasBgCustomColor ?? '#ffffff',
+    settings?.customThemeColors
+  ).defaultInk;
+  const resolveEffectiveForPdf = (rawObj: CanvasObject): { obj: CanvasObject; strokeWidthForDim: number } => {
+    const app = resolveObjectEffectiveAppearance(rawObj, layerMap, defaultInk);
+    if (rawObj.type === 'stroke') {
+      return {
+        obj: {
+          ...rawObj,
+          color: app.color,
+          strokeWidth: app.strokeWidth,
+          strokeStyle: app.strokeStyle,
+          opacity: app.opacity,
+        },
+        strokeWidthForDim: app.strokeWidth,
+      };
+    }
+    if (rawObj.type === 'shape') {
+      return {
+        obj: {
+          ...rawObj,
+          strokeColor: app.strokeColor,
+          strokeWidth: app.strokeWidth,
+          strokeStyle: app.strokeStyle,
+          opacity: app.opacity,
+        },
+        strokeWidthForDim: app.strokeWidth,
+      };
+    }
+    if (rawObj.type === 'line') {
+      return {
+        obj: {
+          ...rawObj,
+          strokeColor: app.strokeColor,
+          strokeWidth: app.strokeWidth,
+          strokeStyle: app.strokeStyle,
+          opacity: app.opacity,
+        },
+        strokeWidthForDim: app.strokeWidth,
+      };
+    }
+    if (rawObj.type === 'dimension') {
+      return {
+        obj: {
+          ...rawObj,
+          strokeColor: app.strokeColor,
+          textColor: app.textColor,
+          extStrokeColor: app.inheritsColor ? undefined : rawObj.extStrokeColor,
+          dimStrokeColor: app.inheritsColor ? undefined : rawObj.dimStrokeColor,
+          dimStrokeWidth: app.inheritsStrokeWidth ? app.strokeWidth : rawObj.dimStrokeWidth,
+          dimStrokeStyle: app.inheritsStrokeStyle ? app.strokeStyle : rawObj.dimStrokeStyle,
+          opacity: app.opacity,
+        },
+        strokeWidthForDim: app.strokeWidth,
+      };
+    }
+    if (rawObj.type === 'text') {
+      const tinted = app.inheritsColor ? withTextEffectiveColor(rawObj, app.color) : rawObj;
+      return {
+        obj: { ...tinted, opacity: app.opacity },
+        strokeWidthForDim: 1,
+      };
+    }
+    if (rawObj.type === 'equation') {
+      return {
+        obj: { ...rawObj, color: app.color, opacity: app.opacity },
+        strokeWidthForDim: 1,
+      };
+    }
+    if (rawObj.type === 'sticky') {
+      return {
+        obj: { ...rawObj, textColor: app.textColor, opacity: app.opacity },
+        strokeWidthForDim: 1,
+      };
+    }
+    if (rawObj.type === 'table') {
+      return {
+        obj: {
+          ...rawObj,
+          color: app.inheritsColor ? app.color : rawObj.color,
+          borderColor: app.inheritsColor ? app.strokeColor : rawObj.borderColor,
+          opacity: app.opacity,
+        },
+        strokeWidthForDim: 1,
+      };
+    }
+    return {
+      obj: { ...rawObj, opacity: app.opacity },
+      strokeWidthForDim: 1,
+    };
+  };
+
   const totalSheets = vp.totalSheets ?? 1;
   const pageWidthPx = vp.worldW;
   const pageHeightPx = vp.worldH;
 
   const objectsToRender = board.objects
     .filter((o) => {
-      if (hiddenLayerIds.has(o.layerId)) return false;
+      if (!isObjectLayerVisible(o, layerMap)) return false;
       if (
         shouldClipToFrame &&
         vp.isFixedPage &&
@@ -2451,7 +2573,7 @@ export async function renderBoardPageToVectorPdf(
         vp.worldH + 80
       );
     })
-    .sort((a, b) => a.zIndex - b.zIndex);
+    .sort(getLayerStackComparator(board.layers || []));
 
   if (shouldClipToFrame && pageFrame) {
     doc.saveGraphicsState();
@@ -2491,7 +2613,8 @@ export async function renderBoardPageToVectorPdf(
 
   if (captureHelper) {
     const fallbackTasks: Array<() => Promise<void>> = [];
-    for (const obj of objectsToRender) {
+    for (const rawObj of objectsToRender) {
+      const { obj } = resolveEffectiveForPdf(rawObj);
       if (obj.type === 'dimension' && needsDimensionRasterFallback(obj)) {
         fallbackTasks.push(async () => {
           await getFallbackCapture(obj);
@@ -2531,7 +2654,8 @@ export async function renderBoardPageToVectorPdf(
   }
 
   for (let idx = 0; idx < objectsToRender.length; idx += 1) {
-    const obj = objectsToRender[idx];
+    const rawObj = objectsToRender[idx];
+    const { obj, strokeWidthForDim } = resolveEffectiveForPdf(rawObj);
     if (idx > 0 && idx % 80 === 0 && typeof window !== 'undefined') {
       await new Promise<void>((r) => window.setTimeout(r, 0));
     }
@@ -2574,7 +2698,8 @@ export async function renderBoardPageToVectorPdf(
             resolveColor,
             board,
             GStateCtor,
-            opacity
+            opacity,
+            defaultInk
           );
         } else {
           const svg = buildShapeSvgMarkup(obj, resolveColor);
@@ -2601,7 +2726,7 @@ export async function renderBoardPageToVectorPdf(
         );
       } else if (obj.type === 'dimension') {
         if (!needsDimensionRasterFallback(obj)) {
-          const svg = buildDimensionSvgMarkup(obj, cadConfig, resolveColor);
+          const svg = buildDimensionSvgMarkup(obj, cadConfig, resolveColor, strokeWidthForDim);
           renderSvgToPdf(
             doc,
             svg.markup,

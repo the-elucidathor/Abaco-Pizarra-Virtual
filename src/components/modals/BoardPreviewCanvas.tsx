@@ -50,6 +50,14 @@ import {
 } from '../../utils/themePalette';
 import { RichTextViewer, TEXT_AUTO_MAX_WIDTH } from '../RichTextEditor';
 import { GraphNodeView } from '../nodes/GraphNodeView';
+import {
+  buildEffectiveLayerMap,
+  getLayerStackComparator,
+  isObjectLayerVisible,
+  resolveLayerDisplayColor,
+  resolveObjectEffectiveAppearance,
+  withTextEffectiveColor,
+} from '../../utils/layerUtils';
 
 export interface BoardPreviewCanvasProps {
   board: Board | null | undefined;
@@ -218,6 +226,7 @@ const ReadOnlyTablePreview: React.FC<{
                   bold: rIdx === 0 && obj.hasHeaderRow,
                   italic: false,
                   underline: false,
+                  strikethrough: false,
                 };
                 const paragraphs = normalizarContenidoTexto(
                   Array.isArray(cell?.paragraphs) && cell.paragraphs.length > 0
@@ -318,17 +327,21 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
       [adaptColors, boardColors.boardBg]
     );
 
+    const layerData = useMemo(
+      () =>
+        board
+          ? buildEffectiveLayerMap(board)
+          : { layerMap: new Map(), groupMap: new Map() },
+      [board]
+    );
+
     const visibleObjects = useMemo(() => {
       if (!board) return [] as CanvasObject[];
-      const layerMap = new Map<string, boolean>();
-      for (const l of board.layers || []) {
-        layerMap.set(l.id, l.visible !== false);
-      }
       return (board.objects || [])
-        .filter((o) => layerMap.get(o.layerId) !== false)
+        .filter((o) => isObjectLayerVisible(o, layerData.layerMap))
         .slice()
-        .sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
-    }, [board]);
+        .sort(getLayerStackComparator(board.layers || []));
+    }, [board, layerData]);
 
     const sheets = useMemo(
       () => (isFixedBoard && board ? normalizarHojas(board) : []),
@@ -422,18 +435,27 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
           ) : (
             thumbObjects.map((obj) => {
               const strokeW = Math.max(1.8, Math.min(vb.width, vb.height) * 0.015);
+              const app = resolveObjectEffectiveAppearance(
+                obj,
+                layerData.layerMap,
+                boardColors.defaultInk
+              );
+              const layerInfo = layerData.layerMap.get(obj.layerId);
+              const layerDisplayCol = layerInfo
+                ? resolveLayerDisplayColor(layerInfo.layer, boardColors.defaultInk)
+                : undefined;
               if (obj.type === 'stroke') {
                 return (
                   <g
                     key={obj.id}
                     transform={`translate(${obj.x}, ${obj.y})`}
-                    opacity={obj.opacity}
+                    opacity={app.opacity}
                   >
                     <path
                       d={getStrokeSvgPath(obj.points)}
                       fill="none"
-                      stroke={resolveDisplayColor(obj.color)}
-                      strokeWidth={Math.max(obj.strokeWidth || 2, strokeW)}
+                      stroke={resolveDisplayColor(app.strokeColor)}
+                      strokeWidth={Math.max(app.strokeWidth || 2, strokeW)}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
@@ -442,22 +464,21 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
               }
               if (obj.type === 'shape') {
                 const shp = obj as ShapeObject;
-                const layerCol = board.layers?.find((l) => l.id === shp.layerId)?.color;
                 return (
                   <g
                     key={obj.id}
                     transform={`translate(${shp.x}, ${shp.y})`}
-                    opacity={shp.opacity}
+                    opacity={app.opacity}
                   >
                     {renderShapeSvgElement(
                       shp.shapeKind,
                       Math.max(6, shp.width),
                       Math.max(6, shp.height),
                       {
-                        strokeColor: resolveDisplayColor(shp.strokeColor),
+                        strokeColor: resolveDisplayColor(app.strokeColor),
                         fillColor: shp.fillColor,
-                        strokeWidth: Math.max(shp.strokeWidth || 2, strokeW),
-                        strokeStyle: shp.strokeStyle,
+                        strokeWidth: Math.max(app.strokeWidth || 2, strokeW),
+                        strokeStyle: app.strokeStyle,
                         cornerRadius: shp.cornerRadius,
                         polygonSides: shp.polygonSides,
                         arcStartAngle: shp.arcStartAngle,
@@ -470,7 +491,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                         startCap: shp.startCap,
                         endCap: shp.endCap,
                         fillConfig: shp.fillConfig,
-                        layerColor: layerCol ? resolveDisplayColor(layerCol) : undefined,
+                        layerColor: layerDisplayCol ? resolveDisplayColor(layerDisplayCol) : undefined,
                         svgUid: `thumb-${board.id}-${shp.id}`,
                       }
                     )}
@@ -486,10 +507,10 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                     y1={ln.y + ln.startPoint.y}
                     x2={ln.x + ln.endPoint.x}
                     y2={ln.y + ln.endPoint.y}
-                    stroke={resolveDisplayColor(ln.strokeColor)}
-                    strokeWidth={Math.max(ln.strokeWidth || 2, strokeW)}
+                    stroke={resolveDisplayColor(app.strokeColor)}
+                    strokeWidth={Math.max(app.strokeWidth || 2, strokeW)}
                     strokeLinecap="round"
-                    opacity={ln.opacity}
+                    opacity={app.opacity}
                   />
                 );
               }
@@ -503,7 +524,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                     height={Math.max(6, obj.height)}
                     rx={Math.max(2, Math.min(obj.width, obj.height) * 0.08)}
                     fill={obj.backgroundColor}
-                    opacity={obj.opacity}
+                    opacity={app.opacity}
                   />
                 );
               }
@@ -517,9 +538,9 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                     height={Math.max(8, obj.height)}
                     rx={Math.max(2, strokeW)}
                     fill="none"
-                    stroke={boardColors.defaultInk}
+                    stroke={obj.type === 'table' ? resolveDisplayColor(app.strokeColor) : boardColors.defaultInk}
                     strokeWidth={strokeW}
-                    opacity={0.7}
+                    opacity={Math.min(0.7, app.opacity)}
                   />
                 );
               }
@@ -531,8 +552,8 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                   width={Math.max(10, obj.width)}
                   height={Math.max(4, obj.height * 0.45)}
                   rx={Math.max(2, obj.height * 0.12)}
-                  fill={resolveDisplayColor('color' in obj && obj.color ? obj.color : boardColors.defaultInk)}
-                  opacity={0.72}
+                  fill={resolveDisplayColor(app.color || boardColors.defaultInk)}
+                  opacity={Math.min(0.72, app.opacity)}
                 />
               );
             })
@@ -547,8 +568,16 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
     const renderPreviewShape = (shape: ShapeObject) => {
       const w = Math.max(10, shape.width);
       const h = Math.max(10, shape.height);
-      const strokeColor = resolveDisplayColor(shape.strokeColor);
-      const layerCol = board.layers?.find((l) => l.id === shape.layerId)?.color;
+      const app = resolveObjectEffectiveAppearance(
+        shape,
+        layerData.layerMap,
+        boardColors.defaultInk
+      );
+      const strokeColor = resolveDisplayColor(app.strokeColor);
+      const layerInfo = layerData.layerMap.get(shape.layerId);
+      const layerCol = layerInfo
+        ? resolveLayerDisplayColor(layerInfo.layer, boardColors.defaultInk)
+        : undefined;
       return (
         <svg
           width="100%"
@@ -560,8 +589,8 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
           {renderShapeSvgElement(shape.shapeKind, w, h, {
             strokeColor,
             fillColor: shape.fillColor,
-            strokeWidth: shape.strokeWidth,
-            strokeStyle: shape.strokeStyle,
+            strokeWidth: app.strokeWidth,
+            strokeStyle: app.strokeStyle,
             cornerRadius: shape.cornerRadius,
             polygonSides: shape.polygonSides,
             arcStartAngle: shape.arcStartAngle,
@@ -585,8 +614,10 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
       const w = Math.max(1, line.width);
       const h = Math.max(1, line.height);
       const { startPoint: s, endPoint: end } = line;
-      const strokeCol = resolveDisplayColor(line.strokeColor);
-      const dash = resolveLineStrokeDash(line.strokeStyle, line.lineKind);
+      const app = resolveObjectEffectiveAppearance(line, layerData.layerMap, boardColors.defaultInk);
+      const strokeCol = resolveDisplayColor(app.strokeColor);
+      const sw = app.strokeWidth;
+      const dash = resolveLineStrokeDash(app.strokeStyle, line.lineKind);
       const { startCap, endCap } = resolveLineEndpointCaps(line);
       const ctrl = line.controlPoint || { x: (s.x + end.x) / 2, y: (s.y + end.y) / 2 - 36 };
       const midX = (s.x + end.x) / 2;
@@ -602,27 +633,27 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
           {line.lineKind === 'connector' ? (
             <>
               {(() => {
-                const [ts] = trimSegmentEndpointsForCaps(s, ctrl, startCap, 'none', line.strokeWidth);
+                const [ts] = trimSegmentEndpointsForCaps(s, ctrl, startCap, 'none', sw);
                 const [, tend] = trimSegmentEndpointsForCaps(
                   ctrl,
                   end,
                   'none',
                   endCap,
-                  line.strokeWidth
+                  sw
                 );
                 return (
                   <path
                     d={`M ${ts.x} ${ts.y} Q ${ctrl.x} ${ctrl.y} ${tend.x} ${tend.y}`}
                     fill="none"
                     stroke={strokeCol}
-                    strokeWidth={line.strokeWidth}
+                    strokeWidth={sw}
                     strokeDasharray={dash}
                     strokeLinecap="round"
                   />
                 );
               })()}
-              {renderEndpointCapSvg(startCap, ctrl, s, strokeCol, line.strokeWidth, 'pconn-s')}
-              {renderEndpointCapSvg(endCap, ctrl, end, strokeCol, line.strokeWidth, 'pconn-e')}
+              {renderEndpointCapSvg(startCap, ctrl, s, strokeCol, sw, 'pconn-s')}
+              {renderEndpointCapSvg(endCap, ctrl, end, strokeCol, sw, 'pconn-e')}
             </>
           ) : line.lineKind === 'orthogonal' ? (
             <>
@@ -637,7 +668,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                   orthoPts,
                   startCap,
                   endCap,
-                  line.strokeWidth
+                  sw
                 );
                 const startDirTarget =
                   orthoPts.find((p, i) => i > 0 && Math.hypot(p.x - s.x, p.y - s.y) > 1e-4) ||
@@ -652,7 +683,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                       points={trimmedOrtho.map((p) => `${p.x},${p.y}`).join(' ')}
                       fill="none"
                       stroke={strokeCol}
-                      strokeWidth={line.strokeWidth}
+                      strokeWidth={sw}
                       strokeDasharray={dash}
                       strokeLinejoin="round"
                       strokeLinecap="round"
@@ -662,7 +693,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                       startDirTarget,
                       s,
                       strokeCol,
-                      line.strokeWidth,
+                      sw,
                       'portho-s'
                     )}
                     {renderEndpointCapSvg(
@@ -670,7 +701,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                       endDirSource,
                       end,
                       strokeCol,
-                      line.strokeWidth,
+                      sw,
                       'portho-e'
                     )}
                   </>
@@ -685,7 +716,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                   end,
                   startCap,
                   endCap,
-                  line.strokeWidth
+                  sw
                 );
                 return (
                   <line
@@ -694,14 +725,14 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                     x2={tend.x}
                     y2={tend.y}
                     stroke={strokeCol}
-                    strokeWidth={line.strokeWidth}
+                    strokeWidth={sw}
                     strokeDasharray={dash}
                     strokeLinecap="round"
                   />
                 );
               })()}
-              {renderEndpointCapSvg(startCap, end, s, strokeCol, line.strokeWidth, 'pline-s')}
-              {renderEndpointCapSvg(endCap, s, end, strokeCol, line.strokeWidth, 'pline-e')}
+              {renderEndpointCapSvg(startCap, end, s, strokeCol, sw, 'pline-s')}
+              {renderEndpointCapSvg(endCap, s, end, strokeCol, sw, 'pline-e')}
             </>
           )}
         </svg>
@@ -712,28 +743,40 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
       const w = Math.max(10, dim.width);
       const h = Math.max(10, dim.height);
       const metrics = getCachedDimensionMetrics(dim, cadConfig);
+      const app = resolveObjectEffectiveAppearance(dim, layerData.layerMap, boardColors.defaultInk);
       return (
         <svg width="100%" height="100%" viewBox={`0 0 ${w} ${h}`} className="overflow-visible block">
           <DimensionSvgContent
             metrics={metrics}
-            strokeColor={resolveDisplayColor(dim.strokeColor)}
-            textColor={resolveDisplayColor(dim.textColor)}
+            strokeColor={resolveDisplayColor(app.strokeColor)}
+            textColor={resolveDisplayColor(app.textColor)}
             fontSize={dim.fontSize}
             fontFamily={dim.fontFamily}
             originX={dim.x}
             originY={dim.y}
-            extStrokeColor={dim.extStrokeColor ? resolveDisplayColor(dim.extStrokeColor) : undefined}
+            strokeWidth={app.strokeWidth}
+            extStrokeColor={
+              dim.extStrokeColor && !app.inheritsColor
+                ? resolveDisplayColor(dim.extStrokeColor)
+                : undefined
+            }
             extStrokeWidth={dim.extStrokeWidth}
             extStrokeStyle={dim.extStrokeStyle}
-            dimStrokeColor={dim.dimStrokeColor ? resolveDisplayColor(dim.dimStrokeColor) : undefined}
-            dimStrokeWidth={dim.dimStrokeWidth}
-            dimStrokeStyle={dim.dimStrokeStyle}
+            dimStrokeColor={
+              dim.dimStrokeColor && !app.inheritsColor
+                ? resolveDisplayColor(dim.dimStrokeColor)
+                : undefined
+            }
+            dimStrokeWidth={app.inheritsStrokeWidth ? app.strokeWidth : dim.dimStrokeWidth}
+            dimStrokeStyle={app.inheritsStrokeStyle ? app.strokeStyle : dim.dimStrokeStyle}
           />
         </svg>
       );
     };
 
-    const renderPreviewText = (txt: TextObject) => {
+    const renderPreviewText = (txtRaw: TextObject) => {
+      const app = resolveObjectEffectiveAppearance(txtRaw, layerData.layerMap, boardColors.defaultInk);
+      const txt = app.inheritsColor ? withTextEffectiveColor(txtRaw, app.color) : txtRaw;
       const defaults = getDefaultRunStyle(txt);
       const safeAlign = normalizeTextAlign(txt?.align, 'left');
       const isAuto = resolveTextWidthMode(txt) === 'auto';
@@ -847,7 +890,11 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
       </defs>
     );
 
-    const renderPreviewObject = (obj: CanvasObject, originX: number, originY: number) => (
+    const renderPreviewObject = (obj: CanvasObject, originX: number, originY: number) => {
+      const app = resolveObjectEffectiveAppearance(obj, layerData.layerMap, boardColors.defaultInk);
+      const layerInfo = layerData.layerMap.get(obj.layerId);
+      const stackZ = (layerInfo?.orderIndex ?? 0) * 1000000 + obj.zIndex;
+      return (
       <div
         key={obj.id}
         style={{
@@ -859,10 +906,10 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
               ? 'fit-content'
               : obj.width,
           height: obj.type === 'text' ? 'auto' : obj.height,
-          opacity: obj.opacity,
+          opacity: app.opacity,
           transform: obj.rotation ? `rotate(${obj.rotation}deg)` : undefined,
           transformOrigin: 'center center',
-          zIndex: obj.zIndex,
+          zIndex: stackZ,
         }}
       >
                 {obj.type === 'stroke' && (
@@ -880,15 +927,15 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                     <path
                       d={getStrokeSvgPath(obj.points)}
                       fill="none"
-                      stroke={resolveDisplayColor(obj.color)}
-                      strokeWidth={obj.strokeWidth}
+                      stroke={resolveDisplayColor(app.strokeColor)}
+                      strokeWidth={app.strokeWidth}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       strokeDasharray={
-                        obj.strokeStyle === 'dashed'
-                          ? `${obj.strokeWidth * 2.5} ${obj.strokeWidth * 2}`
-                          : obj.strokeStyle === 'dotted'
-                          ? `1 ${obj.strokeWidth * 2.2}`
+                        app.strokeStyle === 'dashed'
+                          ? `${app.strokeWidth * 2.5} ${app.strokeWidth * 2}`
+                          : app.strokeStyle === 'dotted'
+                          ? `1 ${app.strokeWidth * 2.2}`
                           : undefined
                       }
                     />
@@ -905,7 +952,7 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                     className="w-full h-full rounded-md shadow-sm border p-3 overflow-hidden leading-snug whitespace-pre-wrap break-words"
                     style={{
                       backgroundColor: obj.backgroundColor,
-                      color: obj.textColor,
+                      color: app.textColor,
                       borderColor: 'var(--pm-border-subtle)',
                       fontSize: `${obj.fontSize}px`,
                     }}
@@ -919,8 +966,8 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
                     obj={obj}
                     resolvedColor={
                       obj.backgroundColor === 'transparent'
-                        ? resolveDisplayColor(obj.color)
-                        : obj.color
+                        ? resolveDisplayColor(app.color)
+                        : app.color
                     }
                   />
                 )}
@@ -960,13 +1007,18 @@ export const BoardPreviewCanvas: React.FC<BoardPreviewCanvasProps> = React.memo(
 
         {obj.type === 'table' && (
           <ReadOnlyTablePreview
-            obj={obj}
+            obj={
+              app.inheritsColor
+                ? { ...obj, color: app.color, borderColor: app.strokeColor }
+                : obj
+            }
             resolveColor={resolveDisplayColor}
             defaultInk={boardColors.defaultInk}
           />
         )}
       </div>
-    );
+      );
+    };
 
     if (isFixedBoard) {
       const availW = Math.max(140, boxSize.w - 32);

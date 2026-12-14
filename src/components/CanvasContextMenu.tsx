@@ -51,13 +51,16 @@ import {
 } from 'lucide-react';
 import type {
   BackgroundPattern,
+  Board,
   CanvasObject,
+  Layer,
   ShapeKind,
 } from '../types/whiteboard';
 import type { CadCommandId, CadDraftingConfig } from '../types/cad';
 import type { EndpointAlignMode } from '../utils/cad/cadTransform';
 import { getSelectionContextCapabilities } from '../utils/cad/cadContextActions';
 import { is3DSolidShape } from '../utils/shapeRenderer';
+import { resolveLayerDisplayColor } from '../utils/layerUtils';
 
 export interface SelectionScreenRect {
   left: number;
@@ -80,6 +83,8 @@ export interface CanvasContextActions {
   onSetCommonStrokeWidth: (width: number) => void;
   onGroup: () => void;
   onUngroup: () => void;
+  hasMatrixSelection?: boolean;
+  onEditMatrix?: () => void;
   onSaveAsBlock?: () => void;
   onAlign: (axis: 'left' | 'center-h' | 'right' | 'top' | 'center-v' | 'bottom') => void;
   onDistribute: (dir: 'horizontal' | 'vertical') => void;
@@ -108,6 +113,9 @@ export interface CanvasContextActions {
   onToggleBottomBars: () => void;
   onToggleAutoTransparentPanels: () => void;
   onToggleCleanWorkMode: () => void;
+  onAssignToLayer?: (layerId: string) => void;
+  onIsolateLayer?: (layerId: string) => void;
+  onRestoreLayerIsolation?: () => void;
 }
 
 interface CanvasContextMenuProps {
@@ -128,6 +136,10 @@ interface CanvasContextMenuProps {
   autoTransparentPanels: boolean;
   cleanWorkMode: boolean;
   canPaste?: boolean;
+  layers?: Layer[];
+  activeLayerId?: string;
+  isolatedLayerState?: Board['isolatedLayerState'];
+  defaultInk?: string;
   actions: CanvasContextActions;
 }
 
@@ -385,6 +397,10 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
   autoTransparentPanels,
   cleanWorkMode,
   canPaste = false,
+  layers,
+  activeLayerId,
+  isolatedLayerState,
+  defaultInk = '#0f172a',
   actions,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -750,6 +766,21 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
                 <span className="text-[10px] text-slate-400 font-mono">DES</span>
               </button>
             )}
+            {actions.hasMatrixSelection && actions.onEditMatrix && (
+              <button
+                type="button"
+                onMouseEnter={() => setActiveSubmenu(null)}
+                onClick={() => runAction(() => actions.onEditMatrix?.())}
+                title="Abrir propiedades editables de la matriz paramétrica"
+                className={itemBtnCls}
+              >
+                <span className="flex items-center gap-2">
+                  <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Editar matriz...</span>
+                </span>
+                <span className="text-[10px] text-slate-400 font-mono">MR/MP</span>
+              </button>
+            )}
             {caps.canSaveBlock && actions.onSaveAsBlock && (
               <button
                 type="button"
@@ -764,7 +795,10 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
                 </span>
               </button>
             )}
-            {(caps.canGroup || caps.canUngroup || (caps.canSaveBlock && Boolean(actions.onSaveAsBlock))) && (
+            {(caps.canGroup ||
+              caps.canUngroup ||
+              (actions.hasMatrixSelection && Boolean(actions.onEditMatrix)) ||
+              (caps.canSaveBlock && Boolean(actions.onSaveAsBlock))) && (
               <div className="my-1 border-t theme-border" />
             )}
 
@@ -1078,7 +1112,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
               </button>
             )}
 
-            {caps.isMultiple && caps.canArray && (
+            {caps.canArray && !actions.hasMatrixSelection && (
               <div
                 className="relative"
                 onMouseEnter={(e) => openSubmenuAtRow('array', e.currentTarget)}
@@ -1345,7 +1379,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
 
             <div className="my-1 border-t theme-border" />
 
-            {/* Properties, Color, Stroke Width, Lock */}
+            {/* Properties, Layers, Color, Stroke Width, Lock */}
             <button
               type="button"
               onMouseEnter={() => setActiveSubmenu(null)}
@@ -1360,6 +1394,118 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
                 </span>
               </span>
             </button>
+
+            {layers && layers.length > 0 && (() => {
+              const selLayerIds = Array.from(new Set(selectedObjects.map((o) => o.layerId)));
+              const singleLayer =
+                selLayerIds.length === 1
+                  ? layers.find((l) => l.id === selLayerIds[0])
+                  : undefined;
+              const targetIsolateLayerId = singleLayer?.id ?? activeLayerId ?? layers[0]?.id;
+              return (
+                <>
+                  {actions.onAssignToLayer && (
+                    <div
+                      className="relative"
+                      onMouseEnter={(e) => openSubmenuAtRow('move-layer', e.currentTarget)}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) =>
+                          toggleSubmenuAtRow('move-layer', e.currentTarget.parentElement)
+                        }
+                        className={submenuRowCls('move-layer')}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <Layers className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                          <span className="truncate">
+                            {singleLayer
+                              ? `Mover a capa (${singleLayer.name})`
+                              : 'Mover a capa (Mixto)'}
+                          </span>
+                        </span>
+                        <ChevronRight className="w-3.5 h-3.5 opacity-60 shrink-0" />
+                      </button>
+                      {renderSubmenu(
+                        'move-layer',
+                        subFlipLeft,
+                        true,
+                        <div className="space-y-0.5 max-h-56 overflow-y-auto panel-scroll">
+                          {[...layers].reverse().map((l) => {
+                            const isCurrent = singleLayer?.id === l.id;
+                            const dotColor = resolveLayerDisplayColor(l, defaultInk);
+                            return (
+                              <button
+                                key={l.id}
+                                type="button"
+                                onClick={() =>
+                                  runAction(() => actions.onAssignToLayer?.(l.id))
+                                }
+                                className={itemBtnCls}
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full border shrink-0"
+                                    style={{
+                                      backgroundColor: dotColor,
+                                      borderColor: 'var(--ui-border)',
+                                    }}
+                                  />
+                                  <span className="truncate">{l.name}</span>
+                                </span>
+                                {isCurrent && <Check className="w-3.5 h-3.5 shrink-0" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {targetIsolateLayerId && actions.onIsolateLayer && (
+                    <button
+                      type="button"
+                      onMouseEnter={() => setActiveSubmenu(null)}
+                      onClick={() =>
+                        runAction(() => {
+                          if (isolatedLayerState?.targetLayerId === targetIsolateLayerId) {
+                            actions.onRestoreLayerIsolation?.();
+                          } else {
+                            actions.onIsolateLayer?.(targetIsolateLayerId);
+                          }
+                        })
+                      }
+                      className={itemBtnCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Crosshair className="w-3.5 h-3.5 opacity-75" />
+                        <span>
+                          {isolatedLayerState?.targetLayerId === targetIsolateLayerId
+                            ? 'Restaurar visibilidad de capas'
+                            : 'Aislar capa de este elemento'}
+                        </span>
+                      </span>
+                    </button>
+                  )}
+
+                  {isolatedLayerState &&
+                    isolatedLayerState.targetLayerId !== targetIsolateLayerId &&
+                    actions.onRestoreLayerIsolation && (
+                      <button
+                        type="button"
+                        onMouseEnter={() => setActiveSubmenu(null)}
+                        onClick={() => runAction(() => actions.onRestoreLayerIsolation?.())}
+                        className={itemBtnCls}
+                      >
+                        <span className="flex items-center gap-2">
+                          <Eye className="w-3.5 h-3.5 opacity-75" />
+                          <span>Restaurar visibilidad de capas</span>
+                        </span>
+                      </button>
+                    )}
+                </>
+              );
+            })()}
 
             {caps.canStyleColor && (
               <div
@@ -1923,6 +2069,14 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = React.memo(({
                   >
                     <span>Matriz polar</span>
                     <span className="text-[10px] text-slate-400 font-mono">MP</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => runAction(() => actions.onStartCadCommand('array-path'))}
+                    className={itemBtnCls}
+                  >
+                    <span>Matriz de camino</span>
+                    <span className="text-[10px] text-slate-400 font-mono">MC</span>
                   </button>
                   <button
                     type="button"

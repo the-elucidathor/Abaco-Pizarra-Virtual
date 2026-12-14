@@ -1,5 +1,6 @@
 import type { CadDraftingConfig, CadPolygonFit } from '../../types/cad';
 import type {
+  Layer,
   LineObject,
   Point2D,
   ShapeObject,
@@ -16,11 +17,40 @@ import {
   getDefaultCapsForLineKind,
   syncLineKindAndStrokeStyle,
 } from '../lineCaps';
+import {
+  getEffectiveToolByLayer,
+  resolveLayerDisplayColor,
+  resolveLayerOpacity,
+  resolveLayerStrokeStyle,
+  resolveLayerStrokeWidth,
+} from '../layerUtils';
 
 export interface CadBuildContext {
   layerId: string;
   zIndex: number;
   toolOptions: ToolOptions;
+  activeLayer?: Layer;
+  defaultInk?: string;
+}
+
+function resolveCadStrokeSetup(ctx: CadBuildContext) {
+  const byLayer = getEffectiveToolByLayer(ctx.toolOptions);
+  const layer = ctx.activeLayer;
+  const fallbackInk = ctx.defaultInk || ctx.toolOptions.shapeStrokeColor || '#0f172a';
+  const strokeColor =
+    byLayer.color && layer
+      ? resolveLayerDisplayColor(layer, fallbackInk)
+      : ctx.toolOptions.shapeStrokeColor;
+  const strokeWidth =
+    byLayer.strokeWidth && layer
+      ? resolveLayerStrokeWidth(layer)
+      : ctx.toolOptions.shapeStrokeWidth;
+  const strokeStyle =
+    byLayer.strokeStyle && layer
+      ? resolveLayerStrokeStyle(layer)
+      : ctx.toolOptions.shapeStrokeStyle;
+  const opacity = byLayer.opacity && layer ? resolveLayerOpacity(layer) : 1;
+  return { byLayer, strokeColor, strokeWidth, strokeStyle, opacity };
 }
 
 export function buildCadLine(
@@ -28,11 +58,13 @@ export function buildCadLine(
   p2: Point2D,
   ctx: CadBuildContext
 ): LineObject {
+  const setup = resolveCadStrokeSetup(ctx);
   const { lineKind, strokeStyle } = syncLineKindAndStrokeStyle(
     ctx.toolOptions.lineKind,
-    ctx.toolOptions.shapeStrokeStyle,
+    setup.strokeStyle,
     {}
   );
+  const isForcedDashedVariant = ctx.toolOptions.lineKind === 'dashed-line';
   const defCaps = getDefaultCapsForLineKind(lineKind);
   const template: LineObject = {
     id: uid('line'),
@@ -44,17 +76,23 @@ export function buildCadLine(
     width: 10,
     height: 10,
     rotation: 0,
-    opacity: 1,
+    opacity: setup.opacity,
     locked: false,
     zIndex: ctx.zIndex,
     startPoint: { x: 0, y: 0 },
     endPoint: { x: 10, y: 0 },
-    strokeColor: ctx.toolOptions.shapeStrokeColor,
-    strokeWidth: ctx.toolOptions.shapeStrokeWidth,
+    strokeColor: setup.strokeColor,
+    strokeWidth: setup.strokeWidth,
     strokeStyle,
     // V1.11.9-11: Puntas inicial y final configuradas antes de dibujar
     startCap: ctx.toolOptions.lineStartCap ?? defCaps.startCap,
     endCap: ctx.toolOptions.lineEndCap ?? defCaps.endCap,
+    byLayer: {
+      color: setup.byLayer.color,
+      strokeStyle: isForcedDashedVariant ? false : setup.byLayer.strokeStyle,
+      strokeWidth: setup.byLayer.strokeWidth,
+      opacity: setup.byLayer.opacity,
+    },
   };
   return buildLineObjectFromWorldEndpoints(template, p1, p2, template.id, ctx.zIndex);
 }
@@ -64,9 +102,10 @@ export function buildCadPolyline(
   closed: boolean,
   ctx: CadBuildContext
 ): ShapeObject {
+  const setup = resolveCadStrokeSetup(ctx);
   const { strokeStyle } = syncLineKindAndStrokeStyle(
     ctx.toolOptions.lineKind,
-    ctx.toolOptions.shapeStrokeStyle,
+    setup.strokeStyle,
     {}
   );
   const isClosedPoly = closed && points.length >= 3;
@@ -80,16 +119,17 @@ export function buildCadPolyline(
     width: 20,
     height: 20,
     rotation: 0,
-    opacity: 1,
+    opacity: setup.opacity,
     locked: false,
     zIndex: ctx.zIndex,
-    strokeColor: ctx.toolOptions.shapeStrokeColor,
+    strokeColor: setup.strokeColor,
     fillColor: closed ? ctx.toolOptions.shapeFillColor : 'transparent',
-    strokeWidth: ctx.toolOptions.shapeStrokeWidth,
+    strokeWidth: setup.strokeWidth,
     strokeStyle,
     // V1.11.9-11 / V1.11.16: Las polilíneas abiertas usan sus propias puntas configurables
     startCap: !isClosedPoly ? ctx.toolOptions.polylineStartCap ?? 'none' : undefined,
     endCap: !isClosedPoly ? ctx.toolOptions.polylineEndCap ?? 'none' : undefined,
+    byLayer: { ...setup.byLayer },
   };
 
   if (isClosedPoly) {
@@ -107,7 +147,8 @@ export function buildCadRectangle(
   corner2: Point2D,
   ctx: CadBuildContext
 ): ShapeObject {
-  const sw = ctx.toolOptions.shapeStrokeWidth;
+  const setup = resolveCadStrokeSetup(ctx);
+  const sw = setup.strokeWidth;
   const pad = sw / 2 + 2;
   const minX = Math.min(corner1.x, corner2.x);
   const minY = Math.min(corner1.y, corner2.y);
@@ -126,14 +167,15 @@ export function buildCadRectangle(
     width: geomW + pad * 2,
     height: geomH + pad * 2,
     rotation: 0,
-    opacity: 1,
+    opacity: setup.opacity,
     locked: false,
     zIndex: ctx.zIndex,
-    strokeColor: ctx.toolOptions.shapeStrokeColor,
+    strokeColor: setup.strokeColor,
     fillColor: ctx.toolOptions.shapeFillColor,
     strokeWidth: sw,
-    strokeStyle: ctx.toolOptions.shapeStrokeStyle,
+    strokeStyle: setup.strokeStyle,
     cornerRadius: 0,
+    byLayer: { ...setup.byLayer },
   };
 }
 
@@ -146,7 +188,8 @@ export function buildCadCircle(
   radiusWorld: number,
   ctx: CadBuildContext
 ): ShapeObject {
-  const sw = ctx.toolOptions.shapeStrokeWidth;
+  const setup = resolveCadStrokeSetup(ctx);
+  const sw = setup.strokeWidth;
   const pad = sw / 2 + 2;
   const r = Math.max(2, radiusWorld);
   const size = r * 2 + pad * 2;
@@ -160,13 +203,14 @@ export function buildCadCircle(
     width: size,
     height: size,
     rotation: 0,
-    opacity: 1,
+    opacity: setup.opacity,
     locked: false,
     zIndex: ctx.zIndex,
-    strokeColor: ctx.toolOptions.shapeStrokeColor,
+    strokeColor: setup.strokeColor,
     fillColor: ctx.toolOptions.shapeFillColor,
     strokeWidth: sw,
-    strokeStyle: ctx.toolOptions.shapeStrokeStyle,
+    strokeStyle: setup.strokeStyle,
+    byLayer: { ...setup.byLayer },
   };
 }
 
@@ -185,7 +229,8 @@ export function buildCadPolygon(
   const circumR =
     fit === 'circumscribed' ? rInput / Math.max(0.1, Math.cos(Math.PI / n)) : rInput;
 
-  const sw = ctx.toolOptions.shapeStrokeWidth;
+  const setup = resolveCadStrokeSetup(ctx);
+  const sw = setup.strokeWidth;
   const pad = sw / 2 + 2;
   const size = circumR * 2 + pad * 2;
 
@@ -199,14 +244,15 @@ export function buildCadPolygon(
     width: size,
     height: size,
     rotation: 0,
-    opacity: 1,
+    opacity: setup.opacity,
     locked: false,
     zIndex: ctx.zIndex,
-    strokeColor: ctx.toolOptions.shapeStrokeColor,
+    strokeColor: setup.strokeColor,
     fillColor: ctx.toolOptions.shapeFillColor,
     strokeWidth: sw,
-    strokeStyle: ctx.toolOptions.shapeStrokeStyle,
+    strokeStyle: setup.strokeStyle,
     polygonSides: n,
+    byLayer: { ...setup.byLayer },
   };
 }
 
@@ -271,6 +317,7 @@ export function buildCadArcFrom3Points(
   const arcStartAngle = useStartToEnd ? degStart : degEnd;
   const arcEndAngle = useStartToEnd ? degEnd : degStart;
 
+  const setup = resolveCadStrokeSetup(ctx);
   const size = Math.max(12, radius * 2 + 8); // margin 4 each side -> w/2 - 4 === radius
   return {
     id: uid('shp'),
@@ -282,15 +329,16 @@ export function buildCadArcFrom3Points(
     width: size,
     height: size,
     rotation: 0,
-    opacity: 1,
+    opacity: setup.opacity,
     locked: false,
     zIndex: ctx.zIndex,
-    strokeColor: ctx.toolOptions.shapeStrokeColor,
+    strokeColor: setup.strokeColor,
     fillColor: 'transparent',
-    strokeWidth: ctx.toolOptions.shapeStrokeWidth,
-    strokeStyle: ctx.toolOptions.shapeStrokeStyle,
+    strokeWidth: setup.strokeWidth,
+    strokeStyle: setup.strokeStyle,
     arcStartAngle: Math.round(arcStartAngle * 100) / 100,
     arcEndAngle: Math.round(arcEndAngle * 100) / 100,
+    byLayer: { ...setup.byLayer },
   };
 }
 
@@ -319,6 +367,7 @@ export function buildCadArcFromCenterStartEnd(
   const arcStartAngle = config.yAxisUp ? degEnd : degStart;
   const arcEndAngle = config.yAxisUp ? degStart : degEnd;
 
+  const setup = resolveCadStrokeSetup(ctx);
   const size = Math.max(12, radius * 2 + 8);
   return {
     id: uid('shp'),
@@ -330,15 +379,16 @@ export function buildCadArcFromCenterStartEnd(
     width: size,
     height: size,
     rotation: 0,
-    opacity: 1,
+    opacity: setup.opacity,
     locked: false,
     zIndex: ctx.zIndex,
-    strokeColor: ctx.toolOptions.shapeStrokeColor,
+    strokeColor: setup.strokeColor,
     fillColor: 'transparent',
-    strokeWidth: ctx.toolOptions.shapeStrokeWidth,
-    strokeStyle: ctx.toolOptions.shapeStrokeStyle,
+    strokeWidth: setup.strokeWidth,
+    strokeStyle: setup.strokeStyle,
     arcStartAngle: Math.round(arcStartAngle * 100) / 100,
     arcEndAngle: Math.round(arcEndAngle * 100) / 100,
+    byLayer: { ...setup.byLayer },
   };
 }
 

@@ -516,6 +516,7 @@ export function createPastedTextObject(params: {
     bold: false,
     italic: false,
     underline: false,
+    strikethrough: false,
     fontSize,
     color,
     fontFamily,

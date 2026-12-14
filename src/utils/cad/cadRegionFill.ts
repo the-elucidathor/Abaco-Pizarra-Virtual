@@ -2,6 +2,7 @@ import type {
   CanvasObject,
   FillConfig,
   Layer,
+  LayerGroup,
   LineObject,
   Point2D,
   ShapeObject,
@@ -17,6 +18,7 @@ import {
   segmentSegmentIntersection,
 } from '../geometryCad';
 import { normalizeFillConfig, resolveShapeLayerColor } from '../fillUtils';
+import { getVisibleLayerIdsSet, resolveLayerOpacity } from '../layerUtils';
 
 export interface DetectedPlanarFace {
   id: string;
@@ -25,6 +27,7 @@ export interface DetectedPlanarFace {
   area: number;
   bbox: { minX: number; minY: number; maxX: number; maxY: number };
   minContributorZIndex: number;
+  maxContributorZIndex?: number;
   contributorLayerIds: string[];
   /** Point guaranteed inside the outer polygon (used for nested hole checks) */
   interiorPoint: Point2D;
@@ -48,6 +51,7 @@ interface RawFace {
   area: number;
   bbox: { minX: number; minY: number; maxX: number; maxY: number };
   minContributorZIndex: number;
+  maxContributorZIndex: number;
   contributorLayerIds: string[];
   interiorPoint: Point2D;
 }
@@ -517,9 +521,11 @@ export function extractPlanarFaces(
     if (signed <= MIN_FACE_AREA) continue; // Discard unbounded outer loops (< 0) and degenerate slivers
 
     let minZ = Infinity;
+    let maxZ = -Infinity;
     const layersSet = new Set<string>();
     for (const he of cycleHes) {
       if (he.zIndex < minZ) minZ = he.zIndex;
+      if (he.zIndex > maxZ) maxZ = he.zIndex;
       for (const lid of he.layerIds) layersSet.add(lid);
     }
     const bbox = computeBbox(cleanPts);
@@ -530,6 +536,7 @@ export function extractPlanarFaces(
       area: signed,
       bbox,
       minContributorZIndex: Number.isFinite(minZ) ? minZ : 1,
+      maxContributorZIndex: Number.isFinite(maxZ) ? maxZ : 1,
       contributorLayerIds: Array.from(layersSet),
       interiorPoint,
     });
@@ -579,6 +586,7 @@ export function extractPlanarFaces(
       area: outer.area,
       bbox: outer.bbox,
       minContributorZIndex: outer.minContributorZIndex,
+      maxContributorZIndex: outer.maxContributorZIndex,
       contributorLayerIds: outer.contributorLayerIds,
       interiorPoint: outer.interiorPoint,
     };
@@ -595,10 +603,11 @@ const planarCache = new WeakMap<
 
 export function getCachedBoardPlanarFaces(
   objects: CanvasObject[],
-  layers?: Layer[]
+  layers?: Layer[],
+  layerGroups?: LayerGroup[]
 ): DetectedPlanarFace[] {
   const visibleLayerIds = layers
-    ? new Set(layers.filter((l) => l.visible).map((l) => l.id))
+    ? getVisibleLayerIdsSet({ layers, layerGroups })
     : undefined;
   const layerSig = visibleLayerIds ? Array.from(visibleLayerIds).sort().join('|') : '*';
   const cached = planarCache.get(objects);
@@ -629,9 +638,10 @@ export function isPointInsideDetectedFace(pt: Point2D, face: DetectedPlanarFace)
 export function detectClosedRegionAtPoint(
   worldPt: Point2D,
   objects: CanvasObject[],
-  layers?: Layer[]
+  layers?: Layer[],
+  layerGroups?: LayerGroup[]
 ): DetectedPlanarFace | null {
-  const faces = getCachedBoardPlanarFaces(objects, layers);
+  const faces = getCachedBoardPlanarFaces(objects, layers, layerGroups);
   // faces are sorted ascending by outer area, so first match respecting holes is the minimal enclosing region
   for (const face of faces) {
     if (isPointInsideDetectedFace(worldPt, face)) {
@@ -643,10 +653,11 @@ export function detectClosedRegionAtPoint(
 
 export function detectClosedRegionsFromSelection(
   selectedObjects: CanvasObject[],
-  layers?: Layer[]
+  layers?: Layer[],
+  layerGroups?: LayerGroup[]
 ): DetectedPlanarFace[] {
   const visibleLayerIds = layers
-    ? new Set(layers.filter((l) => l.visible).map((l) => l.id))
+    ? getVisibleLayerIdsSet({ layers, layerGroups })
     : undefined;
   const faces = extractPlanarFaces(selectedObjects, visibleLayerIds);
   if (faces.length === 0) return [];
@@ -676,7 +687,9 @@ export function buildFillShapeFromFace(
   layerId: string,
   layers?: Layer[],
   fallbackInk = '#1e293b',
-  id?: string
+  id?: string,
+  inheritOpacity = true,
+  sendBehindContours = true
 ): ShapeObject {
   const cfg = normalizeFillConfig(fillConfig);
   const pad = 2;
@@ -684,9 +697,14 @@ export function buildFillShapeFromFace(
   const y = face.bbox.minY - pad;
   const width = Math.max(10, face.bbox.maxX - face.bbox.minX + pad * 2);
   const height = Math.max(10, face.bbox.maxY - face.bbox.minY + pad * 2);
+  const targetLayer = layers?.find((l) => l.id === layerId);
   const effectiveColor = cfg.useLayerColor
     ? resolveShapeLayerColor(layerId, layers, fallbackInk)
     : cfg.color;
+  const opacity = inheritOpacity && targetLayer ? resolveLayerOpacity(targetLayer) : 1;
+  const zIndex = sendBehindContours
+    ? Math.round((face.minContributorZIndex - 0.01) * 1000) / 1000
+    : Math.round(((face.maxContributorZIndex ?? face.minContributorZIndex) + 0.01) * 1000) / 1000;
 
   return {
     id: id || uid('fill'),
@@ -698,10 +716,10 @@ export function buildFillShapeFromFace(
     width,
     height,
     rotation: 0,
-    opacity: 1,
+    opacity,
     locked: false,
-    // Place automatically behind all contour strokes bounding this face
-    zIndex: Math.round((face.minContributorZIndex - 0.01) * 1000) / 1000,
+    // Place behind contour strokes by default, or above when disabled
+    zIndex,
     strokeColor: 'transparent',
     fillColor: cfg.mode === 'none' ? 'transparent' : effectiveColor,
     strokeWidth: 0,
@@ -716,5 +734,8 @@ export function buildFillShapeFromFace(
       mode: cfg.mode === 'none' ? 'solid' : cfg.mode,
     },
     isFillObject: true,
+    byLayer: {
+      opacity: inheritOpacity,
+    },
   };
 }

@@ -9,12 +9,19 @@ import type {
   BoardViewport,
   CanvasObject,
   GroupRecord,
+  Layer,
   LineObject,
   Point2D,
   ShapeObject,
   StrokeObject,
   ToolOptions,
 } from '../types/whiteboard';
+import {
+  getEffectiveToolByLayer,
+  resolveLayerDisplayColor,
+  resolveLayerStrokeStyle,
+  resolveLayerStrokeWidth,
+} from '../utils/layerUtils';
 import { formatCadNumber, getUnitShortLabel } from '../utils/cad/cadCoords';
 import {
   buildCadArcFrom3Points,
@@ -110,11 +117,19 @@ interface CadWorldOverlayProps {
   resolvedCursor: CadResolvedCursor | null;
   toolOptions: ToolOptions;
   layerId: string;
+  activeLayer?: Layer;
   objects?: CanvasObject[];
   groups?: GroupRecord[];
   selectedIds?: string[];
   livePathArrayDraft?: PathArraySessionOptions | null;
-  arrayPickMode?: 'polar-center' | 'path-object' | 'path-base-point' | null;
+  arrayPickMode?:
+    | 'polar-center'
+    | 'path-object'
+    | 'path-base-point'
+    | 'path-draw-line'
+    | 'select-objects'
+    | null;
+  arrayDrawPathStart?: Point2D | null;
   boardTheme?: BoardThemeColors;
   stageSize?: { width: number; height: number };
   onTrackingError?: (err: unknown) => void;
@@ -127,11 +142,13 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
   resolvedCursor,
   toolOptions,
   layerId,
+  activeLayer,
   objects = [],
   groups = [],
   selectedIds = [],
   livePathArrayDraft = null,
   arrayPickMode = null,
+  arrayDrawPathStart = null,
   boardTheme,
   stageSize,
   onTrackingError,
@@ -147,10 +164,29 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
     Boolean(cadSession.activeCommand) ||
     Boolean(cadSession.pickingOrigin);
 
+  const effByLayer = getEffectiveToolByLayer(toolOptions);
+  const resolvedDefaultInk = boardTheme?.defaultInk || '#0f172a';
+  const effectiveToolOptions: ToolOptions = activeLayer
+    ? {
+        ...toolOptions,
+        shapeStrokeColor: effByLayer.color
+          ? resolveLayerDisplayColor(activeLayer, resolvedDefaultInk)
+          : toolOptions.shapeStrokeColor,
+        shapeStrokeWidth: effByLayer.strokeWidth
+          ? resolveLayerStrokeWidth(activeLayer)
+          : toolOptions.shapeStrokeWidth,
+        shapeStrokeStyle: effByLayer.strokeStyle
+          ? resolveLayerStrokeStyle(activeLayer)
+          : toolOptions.shapeStrokeStyle,
+      }
+    : toolOptions;
+
   const previewCtx = {
     layerId,
     zIndex: 9999,
-    toolOptions,
+    toolOptions: effectiveToolOptions,
+    activeLayer,
+    defaultInk: resolvedDefaultInk,
   };
 
   // Calcula los extremos de guía temporal (ORT / SP / Paralelo / Proporción 1:1)
@@ -320,8 +356,40 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
     const selObjs = objects.filter((o) => selectedIds.includes(o.id));
     if (selObjs.length === 0) return null;
 
-    // Determinar camino elegido o camino bajo el cursor mientras se selecciona
-    let pathObj = activeDraft.pathObjectId
+    // Si el usuario está trazando una línea guía en el momento, sintetiza un camino temporal en tiempo real
+    const isDrawingTempPath =
+      arrayPickMode === 'path-draw-line' &&
+      Boolean(arrayDrawPathStart) &&
+      Boolean(cursorPt) &&
+      Math.hypot(cursorPt!.x - arrayDrawPathStart!.x, cursorPt!.y - arrayDrawPathStart!.y) >= 2;
+
+    let pathObj = isDrawingTempPath
+      ? ({
+          id: '__temp_array_path__',
+          type: 'line',
+          layerId,
+          x: Math.min(arrayDrawPathStart!.x, cursorPt!.x),
+          y: Math.min(arrayDrawPathStart!.y, cursorPt!.y),
+          width: Math.max(1, Math.abs(cursorPt!.x - arrayDrawPathStart!.x)),
+          height: Math.max(1, Math.abs(cursorPt!.y - arrayDrawPathStart!.y)),
+          rotation: 0,
+          opacity: 1,
+          locked: false,
+          zIndex: 9999,
+          lineKind: 'line',
+          strokeColor: '#0ea5e9',
+          strokeWidth: 2,
+          strokeStyle: 'solid',
+          startPoint: {
+            x: arrayDrawPathStart!.x - Math.min(arrayDrawPathStart!.x, cursorPt!.x),
+            y: arrayDrawPathStart!.y - Math.min(arrayDrawPathStart!.y, cursorPt!.y),
+          },
+          endPoint: {
+            x: cursorPt!.x - Math.min(arrayDrawPathStart!.x, cursorPt!.x),
+            y: cursorPt!.y - Math.min(arrayDrawPathStart!.y, cursorPt!.y),
+          },
+        } as LineObject)
+      : activeDraft.pathObjectId
       ? objects.find((o) => o.id === activeDraft.pathObjectId) ?? null
       : null;
 
@@ -799,19 +867,19 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
           const p1 = cadSession.points[cadSession.points.length - 1];
           const p2 = cursorPt;
           const synced = syncLineKindAndStrokeStyle(
-            toolOptions.lineKind,
-            toolOptions.shapeStrokeStyle,
+            effectiveToolOptions.lineKind,
+            effectiveToolOptions.shapeStrokeStyle,
             {}
           );
           const defCaps = getDefaultCapsForLineKind(synced.lineKind);
-          const startCap = toolOptions.lineStartCap ?? defCaps.startCap;
-          const endCap = toolOptions.lineEndCap ?? defCaps.endCap;
+          const startCap = effectiveToolOptions.lineStartCap ?? defCaps.startCap;
+          const endCap = effectiveToolOptions.lineEndCap ?? defCaps.endCap;
           const [tp1, tp2] = trimSegmentEndpointsForCaps(
             p1,
             p2,
             startCap,
             endCap,
-            toolOptions.shapeStrokeWidth
+            effectiveToolOptions.shapeStrokeWidth
           );
           const liveDash = resolveLineStrokeDash(synced.strokeStyle, synced.lineKind);
           return (
@@ -821,8 +889,8 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                 y1={tp1.y}
                 x2={tp2.x}
                 y2={tp2.y}
-                stroke={toolOptions.shapeStrokeColor}
-                strokeWidth={toolOptions.shapeStrokeWidth}
+                stroke={effectiveToolOptions.shapeStrokeColor}
+                strokeWidth={effectiveToolOptions.shapeStrokeWidth}
                 strokeDasharray={liveDash ?? `${6 * invZ} ${4 * invZ}`}
                 strokeLinecap="round"
               />
@@ -830,16 +898,16 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                 startCap,
                 p2,
                 p1,
-                toolOptions.shapeStrokeColor,
-                toolOptions.shapeStrokeWidth,
+                effectiveToolOptions.shapeStrokeColor,
+                effectiveToolOptions.shapeStrokeWidth,
                 'cad-line-s'
               )}
               {renderEndpointCapSvg(
                 endCap,
                 p1,
                 p2,
-                toolOptions.shapeStrokeColor,
-                toolOptions.shapeStrokeWidth,
+                effectiveToolOptions.shapeStrokeColor,
+                effectiveToolOptions.shapeStrokeWidth,
                 'cad-line-e'
               )}
             </g>
@@ -858,20 +926,20 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
         const rawPts = isClosingSnap
           ? cadSession.points
           : [...cadSession.points, ...(cursorPt ? [cursorPt] : [])];
-        const startCap = isClosingSnap ? 'none' : toolOptions.polylineStartCap ?? 'none';
-        const endCap = isClosingSnap ? 'none' : toolOptions.polylineEndCap ?? 'none';
+        const startCap = isClosingSnap ? 'none' : effectiveToolOptions.polylineStartCap ?? 'none';
+        const endCap = isClosingSnap ? 'none' : effectiveToolOptions.polylineEndCap ?? 'none';
         const trimmedPts =
           !isClosingSnap && rawPts.length >= 2
             ? trimPolylineEndpointsForCaps(
                 rawPts,
                 startCap,
                 endCap,
-                toolOptions.shapeStrokeWidth
+                effectiveToolOptions.shapeStrokeWidth
               )
             : rawPts;
         const synced = syncLineKindAndStrokeStyle(
-          toolOptions.lineKind,
-          toolOptions.shapeStrokeStyle,
+          effectiveToolOptions.lineKind,
+          effectiveToolOptions.shapeStrokeStyle,
           {}
         );
         const liveDash = resolveLineStrokeDash(synced.strokeStyle, 'line');
@@ -883,12 +951,12 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                   .map((p) => `${Number(p.x.toFixed(4))},${Number(p.y.toFixed(4))}`)
                   .join(' ')}
                 fill={
-                  toolOptions.shapeFillColor && toolOptions.shapeFillColor !== 'transparent'
-                    ? toolOptions.shapeFillColor
+                  effectiveToolOptions.shapeFillColor && effectiveToolOptions.shapeFillColor !== 'transparent'
+                    ? effectiveToolOptions.shapeFillColor
                     : 'rgba(16, 185, 129, 0.08)'
                 }
-                stroke={toolOptions.shapeStrokeColor}
-                strokeWidth={toolOptions.shapeStrokeWidth}
+                stroke={effectiveToolOptions.shapeStrokeColor}
+                strokeWidth={effectiveToolOptions.shapeStrokeWidth}
                 strokeDasharray={liveDash ?? `${6 * invZ} ${4 * invZ}`}
                 strokeLinecap="round"
                 strokeLinejoin="round"
@@ -899,8 +967,8 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                   .map((p) => `${Number(p.x.toFixed(4))},${Number(p.y.toFixed(4))}`)
                   .join(' ')}
                 fill="none"
-                stroke={toolOptions.shapeStrokeColor}
-                strokeWidth={toolOptions.shapeStrokeWidth}
+                stroke={effectiveToolOptions.shapeStrokeColor}
+                strokeWidth={effectiveToolOptions.shapeStrokeWidth}
                 strokeDasharray={liveDash ?? `${6 * invZ} ${4 * invZ}`}
                 strokeLinecap="round"
                 strokeLinejoin="round"
@@ -932,8 +1000,8 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                 startCap,
                 rawPts[1],
                 rawPts[0],
-                toolOptions.shapeStrokeColor,
-                toolOptions.shapeStrokeWidth,
+                effectiveToolOptions.shapeStrokeColor,
+                effectiveToolOptions.shapeStrokeWidth,
                 'cad-pl-s'
               )}
             {!isClosingSnap &&
@@ -942,8 +1010,8 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                 endCap,
                 rawPts[rawPts.length - 2],
                 rawPts[rawPts.length - 1],
-                toolOptions.shapeStrokeColor,
-                toolOptions.shapeStrokeWidth,
+                effectiveToolOptions.shapeStrokeColor,
+                effectiveToolOptions.shapeStrokeWidth,
                 'cad-pl-e'
               )}
           </g>
@@ -975,8 +1043,8 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
               width={Math.max(1, w)}
               height={Math.max(1, h)}
               fill="rgba(37, 99, 235, 0.06)"
-              stroke={toolOptions.shapeStrokeColor}
-              strokeWidth={toolOptions.shapeStrokeWidth}
+              stroke={effectiveToolOptions.shapeStrokeColor}
+              strokeWidth={effectiveToolOptions.shapeStrokeWidth}
               strokeDasharray={`${6 * invZ} ${4 * invZ}`}
             />
           );
@@ -1003,8 +1071,8 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                 cy={center.y}
                 r={Math.max(1, r)}
                 fill="rgba(37, 99, 235, 0.05)"
-                stroke={toolOptions.shapeStrokeColor}
-                strokeWidth={toolOptions.shapeStrokeWidth}
+                stroke={effectiveToolOptions.shapeStrokeColor}
+                strokeWidth={effectiveToolOptions.shapeStrokeWidth}
                 strokeDasharray={`${6 * invZ} ${4 * invZ}`}
               />
             </g>
@@ -1027,9 +1095,9 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
           {cadSession.points.length === 2 && previewArcObj && (
             <g transform={`translate(${previewArcObj.x}, ${previewArcObj.y})`} opacity={0.85}>
               {renderShapeSvgElement('arc', previewArcObj.width, previewArcObj.height, {
-                strokeColor: toolOptions.shapeStrokeColor,
+                strokeColor: effectiveToolOptions.shapeStrokeColor,
                 fillColor: 'transparent',
-                strokeWidth: toolOptions.shapeStrokeWidth,
+                strokeWidth: effectiveToolOptions.shapeStrokeWidth,
                 strokeStyle: 'dashed',
                 arcStartAngle: previewArcObj.arcStartAngle,
                 arcEndAngle: previewArcObj.arcEndAngle,
@@ -1071,9 +1139,9 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
                   previewPolygonObj.width,
                   previewPolygonObj.height,
                   {
-                    strokeColor: toolOptions.shapeStrokeColor,
+                    strokeColor: effectiveToolOptions.shapeStrokeColor,
                     fillColor: 'rgba(37, 99, 235, 0.05)',
-                    strokeWidth: toolOptions.shapeStrokeWidth,
+                    strokeWidth: effectiveToolOptions.shapeStrokeWidth,
                     strokeStyle: 'dashed',
                     polygonSides: previewPolygonObj.polygonSides,
                   }
@@ -1125,9 +1193,9 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
         <g opacity={0.9}>
           <DimensionSvgContent
             metrics={previewDimensionMetrics}
-            strokeColor={toolOptions.shapeStrokeColor || '#0284c7'}
+            strokeColor={effectiveToolOptions.shapeStrokeColor || '#0284c7'}
             fontSize={12}
-            strokeWidth={1.4 * invZ}
+            strokeWidth={effectiveToolOptions.shapeStrokeWidth || 1.4}
             dashedPreview
           />
         </g>
@@ -1163,6 +1231,40 @@ export const CadWorldOverlay: React.FC<CadWorldOverlayProps> = ({
               strokeDasharray={`${4 * invZ} ${3 * invZ}`}
             />
           ))}
+        </g>
+      )}
+
+      {/* Guía en vivo al trazar línea de seguimiento para Matriz por Camino */}
+      {arrayPickMode === 'path-draw-line' && arrayDrawPathStart && (
+        <g>
+          <circle
+            cx={arrayDrawPathStart.x}
+            cy={arrayDrawPathStart.y}
+            r={5 * invZ}
+            fill="#0ea5e9"
+            stroke="#ffffff"
+            strokeWidth={1.6 * invZ}
+          />
+          {cursorPt && (
+            <>
+              <line
+                x1={arrayDrawPathStart.x}
+                y1={arrayDrawPathStart.y}
+                x2={cursorPt.x}
+                y2={cursorPt.y}
+                stroke="#0ea5e9"
+                strokeWidth={2 * invZ}
+                strokeDasharray={`${6 * invZ} ${4 * invZ}`}
+              />
+              <circle
+                cx={cursorPt.x}
+                cy={cursorPt.y}
+                r={4 * invZ}
+                fill="#0ea5e9"
+                fillOpacity={0.7}
+              />
+            </>
+          )}
         </g>
       )}
 

@@ -79,7 +79,6 @@ import {
   type RichTextEditorHandle,
   RichTextViewer,
 } from '../RichTextEditor';
-import { TableSelectionMiniBar } from '../TableToolbar';
 
 // Error Boundary dedicado por tabla: aísla fallos para mostrar un aviso discreto sin afectar la pizarra
 interface TableErrorBoundaryProps {
@@ -300,6 +299,7 @@ const TableCellView: React.FC<TableCellViewProps> = React.memo(({
         bold: firstRun?.bold ?? effectiveDefaults.bold,
         italic: firstRun?.italic ?? effectiveDefaults.italic,
         underline: firstRun?.underline ?? effectiveDefaults.underline,
+        strikethrough: firstRun?.strikethrough ?? effectiveDefaults.strikethrough,
         color: firstRun?.color ?? effectiveDefaults.color,
       };
       return createParagraphsFromPlainText(cell.formula, editDefaults, safeAlign);
@@ -904,14 +904,17 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
     };
   }, [visibleColIndices, visibleRowIndices, table.colWidths, table.rowHeights]);
 
-  // Auto-expande fila si su contenido crece
+  // Auto-expande fila solo cuando está activo autoFitContent, fuera de edición en vivo y sobre el resultado visible evaluado
   const syncMeasuredRowHeights = useCallback(
     (targetRowIdx?: number) => {
       if (locked) return;
       const cur = tableRef.current;
+      if (cur.autoFitContent === false) return;
+      const editingRow = activeEditingCellRef.current?.r;
       let changed = false;
       const nextHeights = cur.rowHeights.map((storedH, rIdx) => {
         if (targetRowIdx !== undefined && rIdx !== targetRowIdx) return storedH;
+        if (editingRow === rIdx) return storedH;
         const tr = rowRefs.current[rIdx];
         if (!tr) return storedH;
         const rowCells = cur.cells[rIdx] || [];
@@ -950,16 +953,13 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
   );
 
   useEffect(() => {
-    if (locked) return;
-    if (activeEditingCell) {
-      const raf = requestAnimationFrame(() => syncMeasuredRowHeights(activeEditingCell.r));
-      return () => cancelAnimationFrame(raf);
-    }
+    if (locked || table.autoFitContent === false || activeEditingCell) return;
     const raf = requestAnimationFrame(() => syncMeasuredRowHeights());
     return () => cancelAnimationFrame(raf);
   }, [
     locked,
     activeEditingCell,
+    table.autoFitContent,
     table.cells,
     table.colWidths,
     table.fontSize,
@@ -1588,9 +1588,8 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
         { deferFormulaEval: isLiveTypingFormula }
       );
       onUpdateTableRef.current(updated, recordHistory);
-      requestAnimationFrame(() => syncMeasuredRowHeights(rIdx));
     },
-    [syncMeasuredRowHeights]
+    []
   );
 
   const handleCellPaste = useCallback(
@@ -2143,13 +2142,27 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                     e.stopPropagation();
                     onUpdateTable(autoFitTableColWidth(table, cIdx), true);
                   }}
-                  title="Arrastrar para cambiar ancho o doble clic para autoajustar"
-                  className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:opacity-100 opacity-0"
-                  style={{
-                    backgroundColor: 'var(--ui-accent)',
-                    opacity: visIdx >= 0 && activeDivider?.kind === 'col' && activeDivider.index === cIdx ? 1 : undefined,
+                  onPointerEnter={() => setHoveredDivider({ kind: 'col', index: cIdx })}
+                  onPointerLeave={() => {
+                    setHoveredDivider((cur) =>
+                      cur?.kind === 'col' && cur.index === cIdx ? null : cur
+                    );
                   }}
-                />
+                  title="Arrastrar para cambiar ancho o doble clic para autoajustar"
+                  className="absolute top-0 -right-[4px] w-[8px] h-full cursor-col-resize z-30 flex justify-center"
+                >
+                  <span
+                    className="h-full w-[2px] pointer-events-none transition-opacity"
+                    style={{
+                      backgroundColor: 'var(--ui-accent)',
+                      opacity:
+                        (activeDivider?.kind === 'col' && activeDivider.index === cIdx) ||
+                        (!activeDivider && hoveredDivider?.kind === 'col' && hoveredDivider.index === cIdx)
+                          ? 1
+                          : 0,
+                    }}
+                  />
+                </div>
               </div>
             );
           })}
@@ -2282,13 +2295,27 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                     e.stopPropagation();
                     onUpdateTable(autoFitTableRowHeight(table, rIdx), true);
                   }}
-                  title="Arrastrar para cambiar alto o doble clic para autoajustar"
-                  className="absolute left-0 bottom-0 w-full h-1.5 cursor-row-resize hover:opacity-100 opacity-0"
-                  style={{
-                    backgroundColor: 'var(--ui-accent)',
-                    opacity: activeDivider?.kind === 'row' && activeDivider.index === rIdx ? 1 : undefined,
+                  onPointerEnter={() => setHoveredDivider({ kind: 'row', index: rIdx })}
+                  onPointerLeave={() => {
+                    setHoveredDivider((cur) =>
+                      cur?.kind === 'row' && cur.index === rIdx ? null : cur
+                    );
                   }}
-                />
+                  title="Arrastrar para cambiar alto o doble clic para autoajustar"
+                  className="absolute left-0 -bottom-[4px] w-full h-[8px] cursor-row-resize z-30 flex items-center"
+                >
+                  <span
+                    className="w-full h-[2px] pointer-events-none transition-opacity"
+                    style={{
+                      backgroundColor: 'var(--ui-accent)',
+                      opacity:
+                        (activeDivider?.kind === 'row' && activeDivider.index === rIdx) ||
+                        (!activeDivider && hoveredDivider?.kind === 'row' && hoveredDivider.index === rIdx)
+                          ? 1
+                          : 0,
+                    }}
+                  />
+                </div>
               </div>
             );
           })}
@@ -2642,117 +2669,51 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
               data-export-ignore="true"
               onPointerDown={startAutofillDrag}
               title="Arrastrar para autorrellenar serie o copiar fórmula desplazando referencias"
-              className="pointer-events-auto absolute -right-[5px] -bottom-[5px] w-[9px] h-[9px] cursor-crosshair border"
-              style={{
-                backgroundColor: 'var(--ui-accent)',
-                borderColor: 'var(--ui-surface)',
-              }}
-            />
+              className="pointer-events-auto absolute -right-[8px] -bottom-[8px] w-[16px] h-[16px] z-30 flex items-center justify-center cursor-crosshair"
+            >
+              <span
+                className="w-[9px] h-[9px] border pointer-events-none"
+                style={{
+                  backgroundColor: 'var(--ui-accent)',
+                  borderColor: 'var(--ui-surface)',
+                }}
+              />
+            </div>
           </div>
         )}
       </div>
 
-      {/* Mini-barra flotante oscura sobre la selección de celdas (se oculta al deseleccionar o editar texto) */}
-      {isSelected &&
-        !locked &&
-        !activeEditingCell &&
-        selectionVisualBox &&
-        effectiveSelectedCells.length > 0 && (
-          <TableSelectionMiniBar
-            table={table}
-            selectedCells={effectiveSelectedCells}
-            zoom={zoom}
-            x={
-              useFrozenScrollBox
-                ? Math.min(selectionVisualBox.x, Math.max(0, Math.min(visibleWidth, 760) - 40))
-                : selectionVisualBox.x
-            }
-            y={
-              useFrozenScrollBox
-                ? Math.min(selectionVisualBox.y, Math.min(visibleHeight, 460))
-                : selectionVisualBox.y
-            }
-            onUpdateTable={onUpdateTable}
-          />
-        )}
-
-      {/* Divisores de columnas y filas dentro de la tabla con autoajuste al hacer doble clic */}
-      {isSelected &&
-        !locked &&
-        !isFormulaPickingRange &&
-        !(activeEditingCell && isFormulaString(liveEditingFormulaText)) && (
+      {/* Guía visual de división activa únicamente desde cabeceras A|B|C y 1|2|3 */}
+      {isSelected && !locked && activeDivider && (
         <div
           data-export-ignore="true"
-          onPointerLeave={() => {
-            if (!activeDivider) setHoveredDivider(null);
-          }}
           className="pointer-events-none absolute inset-0 z-20"
           style={{ width: visibleWidth, height: visibleHeight }}
         >
-          {visibleColIndices.map((cIdx, visC) => {
-            const xPos = visibleColOffsets[visC + 1];
-            const isHighlighted =
-              (activeDivider?.kind === 'col' && activeDivider.index === cIdx) ||
-              (!activeDivider && hoveredDivider?.kind === 'col' && hoveredDivider.index === cIdx);
-            return (
-              <div
-                key={`col-res-${cIdx}`}
-                onPointerDown={(e) => startColResize(e, cIdx)}
-                onDoubleClick={(e) => {
-                  e.stopPropagation();
-                  onUpdateTable(autoFitTableColWidth(table, cIdx), true);
-                }}
-                onPointerEnter={() => setHoveredDivider({ kind: 'col', index: cIdx })}
-                onPointerLeave={() => {
-                  setHoveredDivider((cur) =>
-                    cur?.kind === 'col' && cur.index === cIdx ? null : cur
-                  );
-                }}
-                title="Arrastrar ancho de columna o doble clic para autoajustar"
-                style={{ left: xPos - 3, top: 0, width: 6, height: visibleHeight }}
-                className="pointer-events-auto absolute cursor-col-resize bg-transparent flex justify-center"
-              >
-                {isHighlighted && (
-                  <div
-                    className="h-full w-[2px] pointer-events-none"
-                    style={{ backgroundColor: 'var(--ui-accent)' }}
-                  />
-                )}
-              </div>
-            );
-          })}
-          {visibleRowIndices.map((rIdx, visR) => {
-            const yPos = visibleRowOffsets[visR + 1];
-            const isHighlighted =
-              (activeDivider?.kind === 'row' && activeDivider.index === rIdx) ||
-              (!activeDivider && hoveredDivider?.kind === 'row' && hoveredDivider.index === rIdx);
-            return (
-              <div
-                key={`row-res-${rIdx}`}
-                onPointerDown={(e) => startRowResize(e, rIdx)}
-                onDoubleClick={(e) => {
-                  e.stopPropagation();
-                  onUpdateTable(autoFitTableRowHeight(table, rIdx), true);
-                }}
-                onPointerEnter={() => setHoveredDivider({ kind: 'row', index: rIdx })}
-                onPointerLeave={() => {
-                  setHoveredDivider((cur) =>
-                    cur?.kind === 'row' && cur.index === rIdx ? null : cur
-                  );
-                }}
-                title="Arrastrar alto de fila o doble clic para autoajustar"
-                style={{ left: 0, top: yPos - 3, width: visibleWidth, height: 6 }}
-                className="pointer-events-auto absolute cursor-row-resize bg-transparent flex items-center"
-              >
-                {isHighlighted && (
-                  <div
-                    className="w-full h-[2px] pointer-events-none"
-                    style={{ backgroundColor: 'var(--ui-accent)' }}
-                  />
-                )}
-              </div>
-            );
-          })}
+          {activeDivider.kind === 'col' &&
+            (() => {
+              const visC = visibleColPosMap.get(activeDivider.index);
+              if (visC === undefined) return null;
+              const xPos = visibleColOffsets[visC + 1];
+              return (
+                <div
+                  className="absolute top-0 bottom-0 w-[2px]"
+                  style={{ left: xPos - 1, backgroundColor: 'var(--ui-accent)' }}
+                />
+              );
+            })()}
+          {activeDivider.kind === 'row' &&
+            (() => {
+              const visR = visibleRowPosMap.get(activeDivider.index);
+              if (visR === undefined) return null;
+              const yPos = visibleRowOffsets[visR + 1];
+              return (
+                <div
+                  className="absolute left-0 right-0 h-[2px]"
+                  style={{ top: yPos - 1, backgroundColor: 'var(--ui-accent)' }}
+                />
+              );
+            })()}
         </div>
       )}
 
@@ -2816,7 +2777,10 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => {
-                    onUpdateTable(addTableRow(table, contextMenu.r), true);
+                    onUpdateTable(
+                      addTableRow(table, contextMenu.r, { refIndex: contextMenu.r }),
+                      true
+                    );
                     setContextMenu(null);
                   }}
                   className={menuBtnCls}
@@ -2826,7 +2790,10 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => {
-                    onUpdateTable(addTableRow(table, contextMenu.r + 1), true);
+                    onUpdateTable(
+                      addTableRow(table, contextMenu.r + 1, { refIndex: contextMenu.r }),
+                      true
+                    );
                     setContextMenu(null);
                   }}
                   className={menuBtnCls}
@@ -2836,7 +2803,10 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => {
-                    onUpdateTable(addTableCol(table, contextMenu.c), true);
+                    onUpdateTable(
+                      addTableCol(table, contextMenu.c, { refIndex: contextMenu.c }),
+                      true
+                    );
                     setContextMenu(null);
                   }}
                   className={menuBtnCls}
@@ -2846,7 +2816,10 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => {
-                    onUpdateTable(addTableCol(table, contextMenu.c + 1), true);
+                    onUpdateTable(
+                      addTableCol(table, contextMenu.c + 1, { refIndex: contextMenu.c }),
+                      true
+                    );
                     setContextMenu(null);
                   }}
                   className={menuBtnCls}
@@ -2927,7 +2900,10 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => {
-                    onUpdateTable(addTableCol(table, contextMenu.colIdx), true);
+                    onUpdateTable(
+                      addTableCol(table, contextMenu.colIdx, { refIndex: contextMenu.colIdx }),
+                      true
+                    );
                     setContextMenu(null);
                   }}
                   className={menuBtnCls}
@@ -2937,7 +2913,10 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => {
-                    onUpdateTable(addTableCol(table, contextMenu.colIdx + 1), true);
+                    onUpdateTable(
+                      addTableCol(table, contextMenu.colIdx + 1, { refIndex: contextMenu.colIdx }),
+                      true
+                    );
                     setContextMenu(null);
                   }}
                   className={menuBtnCls}
@@ -3019,7 +2998,10 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => {
-                    onUpdateTable(addTableRow(table, contextMenu.rowIdx), true);
+                    onUpdateTable(
+                      addTableRow(table, contextMenu.rowIdx, { refIndex: contextMenu.rowIdx }),
+                      true
+                    );
                     setContextMenu(null);
                   }}
                   className={menuBtnCls}
@@ -3029,7 +3011,10 @@ export const TableNodeView: React.FC<TableNodeViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => {
-                    onUpdateTable(addTableRow(table, contextMenu.rowIdx + 1), true);
+                    onUpdateTable(
+                      addTableRow(table, contextMenu.rowIdx + 1, { refIndex: contextMenu.rowIdx }),
+                      true
+                    );
                     setContextMenu(null);
                   }}
                   className={menuBtnCls}

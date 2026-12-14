@@ -4,11 +4,13 @@ import type {
   DimensionObject,
   GroupRecord,
   LineObject,
+  MatrixGroupConfig,
+  MatrixGroupKind,
   Point2D,
   ShapeObject,
   StrokeObject,
 } from '../../types/whiteboard';
-import { getObjectsBoundingBox } from '../id';
+import { getObjectsBoundingBox, uid } from '../id';
 import {
   buildLineObjectFromWorldEndpoints,
   buildPolylineShapeFromWorldPoints,
@@ -19,7 +21,15 @@ import {
   localToWorld,
   pointToSegmentDistance,
 } from '../geometryCad';
-import { cloneObjectsWithGroupTree, ensureGroupsArray } from './cadGroups';
+import {
+  cloneObjectsWithGroupTree,
+  ensureGroupsArray,
+  getDescendantGroupIds,
+  getGroupMemberObjects,
+  getTopLevelGroupId,
+  pruneEmptyGroups,
+  translateCanvasObject,
+} from './cadGroups';
 import { computeDimensionMetrics } from './cadDimensions';
 
 const MAX_ARRAY_OBJECTS = 240;
@@ -603,6 +613,37 @@ export function generatePathArray(
 
   const safeGroups = ensureGroupsArray(sourceGroups);
   const startTan = samplePathAtDistance(pts, cumLen, 0).tangentDegScreenCW;
+
+  const normalizeAngleDiff = (a: number, b: number) => {
+    let d = (a - b) % 360;
+    if (d > 180) d -= 360;
+    if (d < -180) d += 360;
+    return d;
+  };
+
+  const getObjIntrinsicAngleDeg = (obj: CanvasObject): number | null => {
+    if (obj.type === 'line') {
+      const seg = getLineWorldSegments(obj);
+      if (seg.pts.length >= 2) {
+        const a = seg.pts[0];
+        const b = seg.pts[seg.pts.length - 1];
+        if (Math.hypot(b.x - a.x, b.y - a.y) > 1e-3) {
+          return (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+        }
+      }
+      return null;
+    }
+    return obj.rotation || 0;
+  };
+
+  const sourceAlreadyAlignedAtStart =
+    Boolean(params.includeOriginalAtStart) &&
+    Math.hypot(basePoint.x - pts[0].x, basePoint.y - pts[0].y) <= 4 &&
+    sourceObjects.some((o) => {
+      const ang = getObjIntrinsicAngleDeg(o);
+      return ang !== null && Math.abs(normalizeAngleDiff(ang, startTan)) <= 5;
+    });
+
   const addObjects: CanvasObject[] = [];
   const addGroups: GroupRecord[] = [];
   let z = startZIndex;
@@ -628,7 +669,12 @@ export function generatePathArray(
     );
     z += clones.length;
 
-    const deltaAngle = params.alignToPath ? sample.tangentDegScreenCW - startTan : 0;
+    // V1.11.17: Rota automáticamente cada elemento al ángulo del segmento en cualquier dirección (horizontal, vertical o diagonal)
+    const deltaAngle = params.alignToPath
+      ? sourceAlreadyAlignedAtStart
+        ? sample.tangentDegScreenCW - startTan
+        : sample.tangentDegScreenCW
+      : 0;
     const finalClones =
       params.alignToPath && Math.abs(deltaAngle) >= 1e-5
         ? clones.map((c) =>
@@ -645,5 +691,750 @@ export function generatePathArray(
     addGroups,
     createdIds: addObjects.map((o) => o.id),
     basePointUsed: basePoint,
+  };
+}
+
+// ---------------- MATRICES PARAMÉTRICAS AGRUPADAS (V1.11.17) ----------------
+
+export interface ParametricArrayParamsInput {
+  kind: MatrixGroupKind;
+  rect?: {
+    rows: number;
+    cols: number;
+    dxWorld: number;
+    dyWorld: number;
+  };
+  polar?: {
+    centerWorld: Point2D;
+    count: number;
+    totalAngleDeg: number;
+    rotateItems: boolean;
+  };
+  path?: {
+    pathObjectId: string;
+    mode: 'count' | 'spacing';
+    count: number;
+    spacingWorld: number;
+    alignToPath: boolean;
+    basePointMode: PathArrayBasePointMode;
+    customBasePointWorld: Point2D | null;
+    includeOriginalAtStart: boolean;
+  };
+}
+
+function getMatrixDefaultName(kind: MatrixGroupKind): string {
+  if (kind === 'rect') return 'Matriz rectangular';
+  if (kind === 'polar') return 'Matriz polar';
+  return 'Matriz de camino';
+}
+
+function getAnchorFromObjects(objs: CanvasObject[]): Point2D | undefined {
+  const box = getObjectsBoundingBox(objs);
+  if (!box) return undefined;
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+function buildCanonicalSourceSnapshot(
+  sourceObjects: CanvasObject[],
+  allGroups: GroupRecord[]
+): { snapshotObjects: CanvasObject[]; snapshotGroups: GroupRecord[] } {
+  const safeGroups = ensureGroupsArray(allGroups);
+  const groupById = new Map(safeGroups.map((g) => [g.id, g]));
+  const clonedObjs: CanvasObject[] = JSON.parse(JSON.stringify(sourceObjects));
+  const usedGroupIds = new Set<string>();
+
+  for (const obj of clonedObjs) {
+    if (!obj.groupId) continue;
+    let cur: string | undefined = obj.groupId;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const grp = groupById.get(cur);
+      if (!grp || grp.matrix) break;
+      usedGroupIds.add(cur);
+      cur = grp.parentGroupId;
+    }
+    if (!usedGroupIds.has(obj.groupId)) {
+      delete obj.groupId;
+    }
+  }
+
+  const snapshotGroups: GroupRecord[] = [];
+  for (const gid of usedGroupIds) {
+    const g = groupById.get(gid);
+    if (!g) continue;
+    snapshotGroups.push({
+      id: g.id,
+      name: g.name,
+      createdAt: g.createdAt,
+      ...(g.parentGroupId && usedGroupIds.has(g.parentGroupId)
+        ? { parentGroupId: g.parentGroupId }
+        : {}),
+    });
+  }
+
+  return { snapshotObjects: clonedObjs, snapshotGroups };
+}
+
+function attachGeneratedItemsToMatrixGroup(
+  matrixGroupId: string,
+  items: CanvasObject[],
+  itemSubGroups: GroupRecord[]
+): { objects: CanvasObject[]; groups: GroupRecord[] } {
+  const subIds = new Set(itemSubGroups.map((g) => g.id));
+  const nextSubGroups = itemSubGroups.map((g) =>
+    !g.parentGroupId || !subIds.has(g.parentGroupId)
+      ? { ...g, parentGroupId: matrixGroupId }
+      : g
+  );
+  const nextItems = items.map((o) =>
+    o.groupId && subIds.has(o.groupId) ? o : { ...o, groupId: matrixGroupId }
+  );
+  return { objects: nextItems, groups: nextSubGroups };
+}
+
+export function findTopLevelMatrixGroupForSelection(
+  selectedIds: string[],
+  objects: CanvasObject[],
+  groups: GroupRecord[]
+): GroupRecord | null {
+  if (selectedIds.length === 0) return null;
+  const safeGroups = ensureGroupsArray(groups);
+  const selSet = new Set(selectedIds);
+  const selObjs = objects.filter((o) => selSet.has(o.id));
+  if (selObjs.length === 0) return null;
+
+  const topIds = new Set<string>();
+  for (const obj of selObjs) {
+    if (!obj.groupId) return null;
+    topIds.add(getTopLevelGroupId(obj.groupId, safeGroups));
+  }
+  if (topIds.size !== 1) return null;
+  const topId = Array.from(topIds)[0];
+  const grp = safeGroups.find((g) => g.id === topId) ?? null;
+  if (!grp || !grp.matrix) return null;
+  return grp;
+}
+
+export function createParametricMatrix(
+  sourceObjects: CanvasObject[],
+  allObjects: CanvasObject[],
+  allGroups: GroupRecord[],
+  params: ParametricArrayParamsInput,
+  cadConfig: CadDraftingConfig,
+  layerId: string,
+  startZIndex: number
+): {
+  objects: CanvasObject[];
+  groups: GroupRecord[];
+  createdGroup: GroupRecord | null;
+  selectIds: string[];
+  error?: string;
+} {
+  const safeGroups = ensureGroupsArray(allGroups);
+  if (sourceObjects.length === 0) {
+    return {
+      objects: allObjects,
+      groups: safeGroups,
+      createdGroup: null,
+      selectIds: [],
+      error: 'Selecciona al menos un objeto antes de generar una matriz.',
+    };
+  }
+
+  const { snapshotObjects, snapshotGroups } = buildCanonicalSourceSnapshot(
+    sourceObjects,
+    safeGroups
+  );
+  const sourceIds = sourceObjects.map((o) => o.id);
+  const sourceIdSet = new Set(sourceIds);
+  const sourceAnchor = getAnchorFromObjects(sourceObjects);
+  const matrixGroupId = uid('grp');
+
+  if (params.kind === 'rect' && params.rect) {
+    const gen = generateRectangularArray(
+      sourceObjects,
+      snapshotGroups,
+      params.rect,
+      layerId,
+      startZIndex
+    );
+    const attached = attachGeneratedItemsToMatrixGroup(
+      matrixGroupId,
+      gen.addObjects,
+      gen.addGroups
+    );
+    const snapGroupIds = new Set(snapshotGroups.map((g) => g.id));
+    const matrixCfg: MatrixGroupConfig = {
+      kind: 'rect',
+      sourceObjectIds: sourceIds,
+      sourceObjects: snapshotObjects,
+      sourceGroups: snapshotGroups,
+      sourceAnchorWorld: sourceAnchor,
+      rect: { ...params.rect },
+    };
+    const matrixGroup: GroupRecord = {
+      id: matrixGroupId,
+      name: getMatrixDefaultName('rect'),
+      createdAt: Date.now(),
+      matrix: matrixCfg,
+    };
+
+    const nextObjects = [
+      ...allObjects.map((o) => {
+        if (!sourceIdSet.has(o.id)) return o;
+        if (o.groupId && snapGroupIds.has(o.groupId)) return o;
+        return { ...o, groupId: matrixGroupId };
+      }),
+      ...attached.objects,
+    ];
+    const nextGroups = [
+      ...safeGroups.map((g) =>
+        snapGroupIds.has(g.id) && (!g.parentGroupId || !snapGroupIds.has(g.parentGroupId))
+          ? { ...g, parentGroupId: matrixGroupId }
+          : g
+      ),
+      ...attached.groups,
+      matrixGroup,
+    ];
+    const memberIds = [...sourceIds, ...attached.objects.map((o) => o.id)];
+    return {
+      objects: nextObjects,
+      groups: pruneEmptyGroups(nextObjects, nextGroups),
+      createdGroup: matrixGroup,
+      selectIds: memberIds,
+    };
+  }
+
+  if (params.kind === 'polar' && params.polar) {
+    const gen = generatePolarArray(
+      sourceObjects,
+      snapshotGroups,
+      params.polar,
+      cadConfig,
+      layerId,
+      startZIndex
+    );
+    const attached = attachGeneratedItemsToMatrixGroup(
+      matrixGroupId,
+      gen.addObjects,
+      gen.addGroups
+    );
+    const snapGroupIds = new Set(snapshotGroups.map((g) => g.id));
+    const matrixCfg: MatrixGroupConfig = {
+      kind: 'polar',
+      sourceObjectIds: sourceIds,
+      sourceObjects: snapshotObjects,
+      sourceGroups: snapshotGroups,
+      sourceAnchorWorld: sourceAnchor,
+      polar: {
+        centerWorld: { ...params.polar.centerWorld },
+        count: params.polar.count,
+        totalAngleDeg: params.polar.totalAngleDeg,
+        rotateItems: params.polar.rotateItems,
+      },
+    };
+    const matrixGroup: GroupRecord = {
+      id: matrixGroupId,
+      name: getMatrixDefaultName('polar'),
+      createdAt: Date.now(),
+      matrix: matrixCfg,
+    };
+
+    const nextObjects = [
+      ...allObjects.map((o) => {
+        if (!sourceIdSet.has(o.id)) return o;
+        if (o.groupId && snapGroupIds.has(o.groupId)) return o;
+        return { ...o, groupId: matrixGroupId };
+      }),
+      ...attached.objects,
+    ];
+    const nextGroups = [
+      ...safeGroups.map((g) =>
+        snapGroupIds.has(g.id) && (!g.parentGroupId || !snapGroupIds.has(g.parentGroupId))
+          ? { ...g, parentGroupId: matrixGroupId }
+          : g
+      ),
+      ...attached.groups,
+      matrixGroup,
+    ];
+    const memberIds = [...sourceIds, ...attached.objects.map((o) => o.id)];
+    return {
+      objects: nextObjects,
+      groups: pruneEmptyGroups(nextObjects, nextGroups),
+      createdGroup: matrixGroup,
+      selectIds: memberIds,
+    };
+  }
+
+  if (params.kind === 'path' && params.path) {
+    const pathObj = allObjects.find((o) => o.id === params.path!.pathObjectId);
+    if (!pathObj) {
+      return {
+        objects: allObjects,
+        groups: safeGroups,
+        createdGroup: null,
+        selectIds: [],
+        error: 'Selecciona un camino válido antes de aplicar la matriz.',
+      };
+    }
+
+    const gen = generatePathArray(
+      sourceObjects,
+      snapshotGroups,
+      pathObj,
+      {
+        mode: params.path.mode,
+        count: params.path.count,
+        spacingWorld: params.path.spacingWorld,
+        alignToPath: params.path.alignToPath,
+        basePointMode: params.path.basePointMode,
+        basePointWorld: params.path.customBasePointWorld,
+        includeOriginalAtStart: params.path.includeOriginalAtStart,
+      },
+      cadConfig,
+      layerId,
+      startZIndex
+    );
+
+    if (gen.error || gen.createdIds.length === 0) {
+      return {
+        objects: allObjects,
+        groups: safeGroups,
+        createdGroup: null,
+        selectIds: [],
+        error: gen.error ?? 'No se pudieron generar copias sobre el camino.',
+      };
+    }
+
+    const attached = attachGeneratedItemsToMatrixGroup(
+      matrixGroupId,
+      gen.addObjects,
+      gen.addGroups
+    );
+    const includeOrig = Boolean(params.path.includeOriginalAtStart);
+    const snapGroupIds = new Set(snapshotGroups.map((g) => g.id));
+    const matrixCfg: MatrixGroupConfig = {
+      kind: 'path',
+      sourceObjectIds: includeOrig ? sourceIds : [],
+      sourceObjects: snapshotObjects,
+      sourceGroups: snapshotGroups,
+      sourceAnchorWorld: sourceAnchor,
+      path: {
+        pathObjectId: params.path.pathObjectId,
+        mode: params.path.mode,
+        count: params.path.count,
+        spacingWorld: params.path.spacingWorld,
+        alignToPath: params.path.alignToPath,
+        basePointMode: params.path.basePointMode,
+        customBasePointWorld: params.path.customBasePointWorld
+          ? { ...params.path.customBasePointWorld }
+          : null,
+        includeOriginalAtStart: includeOrig,
+      },
+    };
+    const matrixGroup: GroupRecord = {
+      id: matrixGroupId,
+      name: getMatrixDefaultName('path'),
+      createdAt: Date.now(),
+      matrix: matrixCfg,
+    };
+
+    const nextObjects = includeOrig
+      ? [
+          ...allObjects.map((o) => {
+            if (!sourceIdSet.has(o.id)) return o;
+            if (o.groupId && snapGroupIds.has(o.groupId)) return o;
+            return { ...o, groupId: matrixGroupId };
+          }),
+          ...attached.objects,
+        ]
+      : [...allObjects, ...attached.objects];
+
+    const nextGroups = [
+      ...(includeOrig
+        ? safeGroups.map((g) =>
+            snapGroupIds.has(g.id) && (!g.parentGroupId || !snapGroupIds.has(g.parentGroupId))
+              ? { ...g, parentGroupId: matrixGroupId }
+              : g
+          )
+        : safeGroups),
+      ...attached.groups,
+      matrixGroup,
+    ];
+
+    const memberIds = includeOrig
+      ? [...sourceIds, ...attached.objects.map((o) => o.id)]
+      : attached.objects.map((o) => o.id);
+
+    return {
+      objects: nextObjects,
+      groups: pruneEmptyGroups(nextObjects, nextGroups),
+      createdGroup: matrixGroup,
+      selectIds: memberIds,
+    };
+  }
+
+  return {
+    objects: allObjects,
+    groups: safeGroups,
+    createdGroup: null,
+    selectIds: [],
+    error: 'Parámetros de matriz inválidos.',
+  };
+}
+
+export function updateParametricMatrixGroup(
+  groupId: string,
+  allObjects: CanvasObject[],
+  allGroups: GroupRecord[],
+  params: ParametricArrayParamsInput,
+  cadConfig: CadDraftingConfig,
+  layerId: string
+): {
+  objects: CanvasObject[];
+  groups: GroupRecord[];
+  selectIds: string[];
+  error?: string;
+} {
+  const safeGroups = ensureGroupsArray(allGroups);
+  const existingGroup = safeGroups.find((g) => g.id === groupId);
+  if (!existingGroup || !existingGroup.matrix) {
+    return {
+      objects: allObjects,
+      groups: safeGroups,
+      selectIds: [],
+      error: 'La agrupación seleccionada no es una matriz editable.',
+    };
+  }
+
+  const prevCfg = existingGroup.matrix;
+  const currentMembers = getGroupMemberObjects(groupId, allObjects, safeGroups);
+  const currentMemberIds = new Set(currentMembers.map((o) => o.id));
+  const descendantGroupIds = new Set(getDescendantGroupIds(groupId, safeGroups));
+  const sourceIdSet = new Set(prevCfg.sourceObjectIds);
+
+  // Detectar si los objetos fuente siguen vivos dentro del grupo para conservar movimientos o ediciones de estilo
+  const liveSources =
+    prevCfg.sourceObjectIds.length > 0
+      ? prevCfg.sourceObjectIds
+          .map((sid) => currentMembers.find((m) => m.id === sid))
+          .filter((o): o is CanvasObject => Boolean(o))
+      : [];
+  const hasAllLiveSources =
+    prevCfg.sourceObjectIds.length > 0 && liveSources.length === prevCfg.sourceObjectIds.length;
+
+  let baseSourceObjects: CanvasObject[] = hasAllLiveSources
+    ? liveSources
+    : JSON.parse(JSON.stringify(prevCfg.sourceObjects));
+  const baseSourceGroups: GroupRecord[] = prevCfg.sourceGroups;
+
+  const liveAnchor = hasAllLiveSources ? getAnchorFromObjects(liveSources) : undefined;
+  const moveDelta =
+    liveAnchor && prevCfg.sourceAnchorWorld
+      ? {
+          x: liveAnchor.x - prevCfg.sourceAnchorWorld.x,
+          y: liveAnchor.y - prevCfg.sourceAnchorWorld.y,
+        }
+      : { x: 0, y: 0 };
+
+  const minMemberZ =
+    currentMembers.length > 0
+      ? Math.min(...currentMembers.map((m) => m.zIndex))
+      : allObjects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
+
+  // Determinar si la celda inicial viva permanece dentro del tablero o si el modo actual regenera todo desde la instantánea
+  const keepLiveOriginInPlace =
+    hasAllLiveSources &&
+    (params.kind === 'rect' ||
+      params.kind === 'polar' ||
+      (params.kind === 'path' && Boolean(params.path?.includeOriginalAtStart)));
+
+  if (!keepLiveOriginInPlace && (Math.abs(moveDelta.x) > 1e-3 || Math.abs(moveDelta.y) > 1e-3)) {
+    baseSourceObjects = baseSourceObjects.map((o) =>
+      translateCanvasObject(o, moveDelta.x, moveDelta.y)
+    );
+  }
+
+  // Filtrar miembros antiguos que serán regenerados
+  const preservedSourceIds = keepLiveOriginInPlace ? sourceIdSet : new Set<string>();
+  const keptSubGroupIds = new Set<string>();
+  if (keepLiveOriginInPlace) {
+    for (const s of liveSources) {
+      if (s.groupId && s.groupId !== groupId && descendantGroupIds.has(s.groupId)) {
+        keptSubGroupIds.add(s.groupId);
+      }
+    }
+  }
+
+  const remainingObjects = allObjects.filter(
+    (o) => !currentMemberIds.has(o.id) || preservedSourceIds.has(o.id)
+  );
+  const remainingGroups = safeGroups.filter(
+    (g) => g.id === groupId || !descendantGroupIds.has(g.id) || keptSubGroupIds.has(g.id)
+  );
+
+  let effectiveStartZ = keepLiveOriginInPlace
+    ? minMemberZ + baseSourceObjects.length
+    : minMemberZ;
+  if (!Number.isFinite(effectiveStartZ)) effectiveStartZ = 1;
+
+  const baseGroupNames = new Set(['Matriz rectangular', 'Matriz polar', 'Matriz de camino']);
+  const nextGroupName = baseGroupNames.has(existingGroup.name)
+    ? getMatrixDefaultName(params.kind)
+    : existingGroup.name;
+
+  if (params.kind === 'rect' && params.rect) {
+    let workingSources = baseSourceObjects;
+    let workingObjects = remainingObjects;
+    let workingGroups = remainingGroups;
+    let nextSourceIds = prevCfg.sourceObjectIds;
+
+    // Si provenía de una matriz de camino sin original en el grupo, materializar copias nuevas desde la instantánea
+    if (!keepLiveOriginInPlace) {
+      const { clones, newGroups } = cloneObjectsWithGroupTree(
+        baseSourceObjects,
+        baseSourceGroups,
+        0,
+        0,
+        layerId,
+        effectiveStartZ,
+        { keepGroupNames: true }
+      );
+      effectiveStartZ += clones.length;
+      const attached0 = attachGeneratedItemsToMatrixGroup(groupId, clones, newGroups);
+      workingSources = attached0.objects;
+      workingObjects = [...workingObjects, ...attached0.objects];
+      workingGroups = [...workingGroups, ...attached0.groups];
+      nextSourceIds = workingSources.map((o) => o.id);
+    }
+
+    const gen = generateRectangularArray(
+      workingSources,
+      baseSourceGroups,
+      params.rect,
+      layerId,
+      effectiveStartZ
+    );
+    const attached = attachGeneratedItemsToMatrixGroup(
+      groupId,
+      gen.addObjects,
+      gen.addGroups
+    );
+    const snapInfo = buildCanonicalSourceSnapshot(workingSources, workingGroups);
+    const nextCfg: MatrixGroupConfig = {
+      kind: 'rect',
+      sourceObjectIds: nextSourceIds,
+      sourceObjects: snapInfo.snapshotObjects,
+      sourceGroups: snapInfo.snapshotGroups,
+      sourceAnchorWorld: getAnchorFromObjects(workingSources),
+      rect: { ...params.rect },
+    };
+
+    const nextObjects = [...workingObjects, ...attached.objects];
+    const nextGroups = [
+      ...workingGroups.map((g) =>
+        g.id === groupId ? { ...g, name: nextGroupName, matrix: nextCfg } : g
+      ),
+      ...attached.groups,
+    ];
+    return {
+      objects: nextObjects,
+      groups: pruneEmptyGroups(nextObjects, nextGroups),
+      selectIds: [...nextSourceIds, ...attached.objects.map((o) => o.id)],
+    };
+  }
+
+  if (params.kind === 'polar' && params.polar) {
+    let workingSources = baseSourceObjects;
+    let workingObjects = remainingObjects;
+    let workingGroups = remainingGroups;
+    let nextSourceIds = prevCfg.sourceObjectIds;
+
+    if (!keepLiveOriginInPlace) {
+      const { clones, newGroups } = cloneObjectsWithGroupTree(
+        baseSourceObjects,
+        baseSourceGroups,
+        0,
+        0,
+        layerId,
+        effectiveStartZ,
+        { keepGroupNames: true }
+      );
+      effectiveStartZ += clones.length;
+      const attached0 = attachGeneratedItemsToMatrixGroup(groupId, clones, newGroups);
+      workingSources = attached0.objects;
+      workingObjects = [...workingObjects, ...attached0.objects];
+      workingGroups = [...workingGroups, ...attached0.groups];
+      nextSourceIds = workingSources.map((o) => o.id);
+    }
+
+    // Si el grupo fue desplazado desde el último ajuste y no se especificó un nuevo centro explícito, trasladar centro
+    let effectiveCenter = { ...params.polar.centerWorld };
+    if (
+      prevCfg.polar &&
+      (Math.abs(moveDelta.x) > 1e-3 || Math.abs(moveDelta.y) > 1e-3) &&
+      Math.hypot(
+        params.polar.centerWorld.x - prevCfg.polar.centerWorld.x,
+        params.polar.centerWorld.y - prevCfg.polar.centerWorld.y
+      ) < 1e-3
+    ) {
+      effectiveCenter = {
+        x: prevCfg.polar.centerWorld.x + moveDelta.x,
+        y: prevCfg.polar.centerWorld.y + moveDelta.y,
+      };
+    }
+
+    const gen = generatePolarArray(
+      workingSources,
+      baseSourceGroups,
+      { ...params.polar, centerWorld: effectiveCenter },
+      cadConfig,
+      layerId,
+      effectiveStartZ
+    );
+    const attached = attachGeneratedItemsToMatrixGroup(
+      groupId,
+      gen.addObjects,
+      gen.addGroups
+    );
+    const snapInfo = buildCanonicalSourceSnapshot(workingSources, workingGroups);
+    const nextCfg: MatrixGroupConfig = {
+      kind: 'polar',
+      sourceObjectIds: nextSourceIds,
+      sourceObjects: snapInfo.snapshotObjects,
+      sourceGroups: snapInfo.snapshotGroups,
+      sourceAnchorWorld: getAnchorFromObjects(workingSources),
+      polar: {
+        centerWorld: effectiveCenter,
+        count: params.polar.count,
+        totalAngleDeg: params.polar.totalAngleDeg,
+        rotateItems: params.polar.rotateItems,
+      },
+    };
+
+    const nextObjects = [...workingObjects, ...attached.objects];
+    const nextGroups = [
+      ...workingGroups.map((g) =>
+        g.id === groupId ? { ...g, name: nextGroupName, matrix: nextCfg } : g
+      ),
+      ...attached.groups,
+    ];
+    return {
+      objects: nextObjects,
+      groups: pruneEmptyGroups(nextObjects, nextGroups),
+      selectIds: [...nextSourceIds, ...attached.objects.map((o) => o.id)],
+    };
+  }
+
+  if (params.kind === 'path' && params.path) {
+    const pathObj = remainingObjects.find((o) => o.id === params.path!.pathObjectId);
+    if (!pathObj) {
+      return {
+        objects: allObjects,
+        groups: safeGroups,
+        selectIds: Array.from(currentMemberIds),
+        error: 'El camino asociado ya no existe en el tablero.',
+      };
+    }
+
+    const includeOrig = Boolean(params.path.includeOriginalAtStart);
+    let workingSources = baseSourceObjects;
+    let workingObjects = remainingObjects;
+    let workingGroups = remainingGroups;
+    let nextSourceIds: string[] = [];
+
+    if (includeOrig) {
+      if (!keepLiveOriginInPlace) {
+        const { clones, newGroups } = cloneObjectsWithGroupTree(
+          baseSourceObjects,
+          baseSourceGroups,
+          0,
+          0,
+          layerId,
+          effectiveStartZ,
+          { keepGroupNames: true }
+        );
+        effectiveStartZ += clones.length;
+        const attached0 = attachGeneratedItemsToMatrixGroup(groupId, clones, newGroups);
+        workingSources = attached0.objects;
+        workingObjects = [...workingObjects, ...attached0.objects];
+        workingGroups = [...workingGroups, ...attached0.groups];
+      }
+      nextSourceIds = workingSources.map((o) => o.id);
+    }
+
+    const gen = generatePathArray(
+      workingSources,
+      baseSourceGroups,
+      pathObj,
+      {
+        mode: params.path.mode,
+        count: params.path.count,
+        spacingWorld: params.path.spacingWorld,
+        alignToPath: params.path.alignToPath,
+        basePointMode: params.path.basePointMode,
+        basePointWorld: params.path.customBasePointWorld,
+        includeOriginalAtStart: includeOrig,
+      },
+      cadConfig,
+      layerId,
+      effectiveStartZ
+    );
+
+    if (gen.error || gen.createdIds.length === 0) {
+      return {
+        objects: allObjects,
+        groups: safeGroups,
+        selectIds: Array.from(currentMemberIds),
+        error: gen.error ?? 'No se pudieron regenerar copias sobre el camino.',
+      };
+    }
+
+    const attached = attachGeneratedItemsToMatrixGroup(
+      groupId,
+      gen.addObjects,
+      gen.addGroups
+    );
+    const snapInfo = buildCanonicalSourceSnapshot(workingSources, workingGroups);
+    const nextCfg: MatrixGroupConfig = {
+      kind: 'path',
+      sourceObjectIds: nextSourceIds,
+      sourceObjects: snapInfo.snapshotObjects,
+      sourceGroups: snapInfo.snapshotGroups,
+      sourceAnchorWorld: getAnchorFromObjects(workingSources),
+      path: {
+        pathObjectId: params.path.pathObjectId,
+        mode: params.path.mode,
+        count: params.path.count,
+        spacingWorld: params.path.spacingWorld,
+        alignToPath: params.path.alignToPath,
+        basePointMode: params.path.basePointMode,
+        customBasePointWorld: params.path.customBasePointWorld
+          ? { ...params.path.customBasePointWorld }
+          : null,
+        includeOriginalAtStart: includeOrig,
+      },
+    };
+
+    const nextObjects = [...workingObjects, ...attached.objects];
+    const nextGroups = [
+      ...workingGroups.map((g) =>
+        g.id === groupId ? { ...g, name: nextGroupName, matrix: nextCfg } : g
+      ),
+      ...attached.groups,
+    ];
+    return {
+      objects: nextObjects,
+      groups: pruneEmptyGroups(nextObjects, nextGroups),
+      selectIds: [...nextSourceIds, ...attached.objects.map((o) => o.id)],
+    };
+  }
+
+  return {
+    objects: allObjects,
+    groups: safeGroups,
+    selectIds: Array.from(currentMemberIds),
+    error: 'Parámetros de matriz inválidos.',
   };
 }

@@ -18,6 +18,7 @@ import {
   resolveBoardDimensions,
 } from '../utils/boardSizes';
 import { uid } from '../utils/id';
+import { createDefaultLayer, SYSTEM_DEFAULT_LAYER_NAME } from '../utils/layerUtils';
 import { APP_VERSION } from '../version';
 
 export interface CreateBoardOptions {
@@ -67,6 +68,14 @@ export const DEFAULT_TOOL_OPTIONS: ToolOptions = {
     hatchAngle: 45,
     hatchSpacing: 10,
     hatchStrokeWidth: 1.5,
+  },
+  fillApplyMode: 'point',
+  fillSendBehindContours: true,
+  toolByLayer: {
+    color: true,
+    strokeStyle: true,
+    strokeWidth: true,
+    opacity: true,
   },
 };
 
@@ -121,7 +130,7 @@ export function createEmptyBoard(
         }
       : {}),
     viewport,
-    layers: [{ id: layerId, name: 'Capa Principal', visible: true, locked: false }],
+    layers: [createDefaultLayer(layerId, SYSTEM_DEFAULT_LAYER_NAME)],
     activeLayerId: layerId,
     objects: [],
   };
@@ -348,8 +357,16 @@ export function createStarterProject(): WhiteboardProject {
     snapToGrid: false,
     viewport: { panX: 60, panY: 40, zoom: 1 },
     layers: [
-      { id: layerMain, name: 'Contenido Principal', visible: true, locked: false },
-      { id: layerAnnotations, name: 'Anotaciones', visible: true, locked: false },
+      createDefaultLayer(layerMain, 'Contenido Principal'),
+      {
+        id: layerAnnotations,
+        name: 'Anotaciones',
+        visible: true,
+        locked: false,
+        strokeStyle: 'solid',
+        strokeWidth: 2,
+        opacity: 1,
+      },
     ],
     activeLayerId: layerMain,
     objects: [titleObj, eq1, eq2, graph1, rectObj, triObj, arrowObj, stickyObj],

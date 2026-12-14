@@ -10,6 +10,13 @@ import { uid } from '../id';
 import { localToWorld, worldToLocal } from '../geometryCad';
 import { formatCadNumber, getUnitShortLabel, worldDistToCadDist, worldToCad } from './cadCoords';
 import type { CadBuildContext } from './cadBuilders';
+import {
+  getEffectiveToolByLayer,
+  resolveLayerDisplayColor,
+  resolveLayerOpacity,
+  resolveLayerStrokeStyle,
+  resolveLayerStrokeWidth,
+} from '../layerUtils';
 
 export interface DimensionMetrics {
   numericValue: number;
@@ -540,7 +547,22 @@ export function buildDimensionObject(
   config: CadDraftingConfig,
   ctx: CadBuildContext
 ): DimensionObject {
-  const strokeColor = ctx.toolOptions.shapeStrokeColor || '#0f172a';
+  const byLayer = getEffectiveToolByLayer(ctx.toolOptions);
+  const layer = ctx.activeLayer;
+  const fallbackInk = ctx.defaultInk || ctx.toolOptions.shapeStrokeColor || '#0f172a';
+  const strokeColor =
+    byLayer.color && layer
+      ? resolveLayerDisplayColor(layer, fallbackInk)
+      : ctx.toolOptions.shapeStrokeColor || '#0f172a';
+  const opacity = byLayer.opacity && layer ? resolveLayerOpacity(layer) : 1;
+  const dimStrokeWidth =
+    byLayer.strokeWidth && layer
+      ? resolveLayerStrokeWidth(layer)
+      : undefined;
+  const dimStrokeStyle =
+    byLayer.strokeStyle && layer
+      ? resolveLayerStrokeStyle(layer)
+      : undefined;
   const baseDim: DimensionObject = {
     id: uid('dim'),
     type: 'dimension',
@@ -550,7 +572,7 @@ export function buildDimensionObject(
     width: 40,
     height: 40,
     rotation: 0,
-    opacity: 1,
+    opacity,
     locked: false,
     zIndex: ctx.zIndex,
     dimKind: params.dimKind,
@@ -566,7 +588,10 @@ export function buildDimensionObject(
     strokeColor,
     textColor: strokeColor,
     fontSize: 12,
+    dimStrokeWidth,
+    dimStrokeStyle,
     textOverride: params.textOverride,
+    byLayer: { ...byLayer },
   };
   const metrics = computeDimensionMetrics(baseDim, config);
   return {

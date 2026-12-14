@@ -371,7 +371,7 @@ export const CAD_COMMAND_CATALOG: CadCatalogItem[] = [
     label: 'Relleno / Sombreado (Hatch)',
     description: 'Detectar área cerrada y aplicar relleno sólido, degradado o achurado (F)',
     category: 'Tablero',
-    aliases: ['HATCH', 'SOMBREAR', 'ACHURADO'],
+    aliases: ['F', 'HATCH', 'SOMBREAR', 'ACHURADO'],
     keywords: ['rellenar', 'sombreado', 'patron', 'contorno'],
     execution: { kind: 'board-action', actionId: 'fill' },
   },

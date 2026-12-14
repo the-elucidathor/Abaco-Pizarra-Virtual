@@ -99,6 +99,7 @@ export function getTableDefaultRunStyle(
     bold: isHeaderCell,
     italic: false,
     underline: false,
+    strikethrough: false,
     fontSize,
     color,
     fontFamily,
@@ -589,6 +590,7 @@ function normalizarTablaUncached(
     ...(conditionalRules && conditionalRules.length > 0 ? { conditionalRules } : {}),
     ...(filters && filters.length > 0 ? { filters } : {}),
     ...(printConfig ? { printConfig } : {}),
+    ...(typeof raw.autoFitContent === 'boolean' ? { autoFitContent: raw.autoFitContent } : {}),
   };
 }
 
@@ -756,24 +758,89 @@ function remapBordersOnColDelete(
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
-// Inserta una fila vacía en la posición indicada (por defecto al final) actualizando fórmulas, merges y metadatos
-export function addTableRow(tableInput: TableObject, atIndex?: number): TableObject {
+// Crea una celda heredando el formato visual completo (fuente, relleno, alineación, ajuste y formato numérico) de una celda de referencia
+function createInheritedEmptyCell(
+  table: TableObject,
+  targetRowIdx: number,
+  refCell: TableCellData | undefined,
+  refIsHeader: boolean
+): TableCellData {
+  const targetIsHeader = table.hasHeaderRow && targetRowIdx === 0;
+  const fallbackDefaults = getTableDefaultRunStyle(table, targetIsHeader);
+  if (!refCell) {
+    return {
+      id: uid('cel'),
+      content: '',
+      paragraphs: createParagraphsFromPlainText('', fallbackDefaults, 'left'),
+      align: 'left',
+    };
+  }
+  const refDefaults = getTableDefaultRunStyle(table, refIsHeader);
+  const firstRun = refCell.paragraphs?.[0]?.runs?.[0];
+  const inheritedStyle: ResolvedTextRunStyle = {
+    fontFamily: firstRun?.fontFamily
+      ? normalizeTextFontFamily(firstRun.fontFamily)
+      : refDefaults.fontFamily,
+    fontSize: sanitizeStoredFontSize(
+      firstRun?.fontSize ?? refDefaults.fontSize,
+      refDefaults.fontSize
+    ),
+    bold: firstRun?.bold ?? refDefaults.bold,
+    italic: firstRun?.italic ?? refDefaults.italic,
+    underline: firstRun?.underline ?? refDefaults.underline,
+    strikethrough: Boolean(firstRun?.strikethrough ?? refDefaults.strikethrough),
+    color:
+      typeof firstRun?.color === 'string' && firstRun.color.trim()
+        ? firstRun.color
+        : refDefaults.color,
+  };
+  const align = normalizeTextAlign(refCell.align, 'left');
+  const out: TableCellData = {
+    id: uid('cel'),
+    content: '',
+    paragraphs: createParagraphsFromPlainText('', inheritedStyle, align, refCell.listStyle || 'none'),
+    align,
+  };
+  if (refCell.verticalAlign) out.verticalAlign = refCell.verticalAlign;
+  if (refCell.listStyle && refCell.listStyle !== 'none') out.listStyle = refCell.listStyle;
+  if (refCell.backgroundColor) out.backgroundColor = refCell.backgroundColor;
+  if (refCell.wrapText !== undefined) out.wrapText = refCell.wrapText;
+  if (refCell.numberFormat) out.numberFormat = { ...refCell.numberFormat };
+  return out;
+}
+
+// Inserta una fila vacía en la posición indicada heredando formato visual, bordes y altura de la fila adyacente
+export function addTableRow(
+  tableInput: TableObject,
+  atIndex?: number,
+  opts?: { refIndex?: number; inheritStyle?: boolean }
+): TableObject {
   const table = normalizarTabla(tableInput);
   if (table.rows >= TABLE_MAX_ROWS) return table;
   const insertIdx =
     typeof atIndex === 'number' && Number.isFinite(atIndex)
       ? Math.max(0, Math.min(table.rows, Math.round(atIndex)))
       : table.rows;
-  const defaults = getTableDefaultRunStyle(
-    table,
-    table.hasHeaderRow && insertIdx === 0
+  const inheritStyle = opts?.inheritStyle !== false;
+  const refIdx =
+    typeof opts?.refIndex === 'number' &&
+    Number.isFinite(opts.refIndex) &&
+    opts.refIndex >= 0 &&
+    opts.refIndex < table.rows
+      ? Math.round(opts.refIndex)
+      : insertIdx > 0
+      ? insertIdx - 1
+      : 0;
+  const refIsHeader = table.hasHeaderRow && refIdx === 0;
+
+  const newRow: TableCellData[] = Array.from({ length: table.cols }, (_, c) =>
+    createInheritedEmptyCell(
+      table,
+      insertIdx,
+      inheritStyle ? table.cells[refIdx]?.[c] : undefined,
+      refIsHeader
+    )
   );
-  const newRow: TableCellData[] = Array.from({ length: table.cols }, () => ({
-    id: uid('cel'),
-    content: '',
-    paragraphs: createParagraphsFromPlainText('', defaults, 'left'),
-    align: 'left',
-  }));
   const rowMapper = (r: number) => (r >= insertIdx ? r + 1 : r);
   const cells = [
     ...table.cells.slice(0, insertIdx),
@@ -806,13 +873,49 @@ export function addTableRow(tableInput: TableObject, atIndex?: number): TableObj
       }
     }
   }
+  const refRowHeight =
+    inheritStyle && typeof table.rowHeights[refIdx] === 'number' && Number.isFinite(table.rowHeights[refIdx])
+      ? table.rowHeights[refIdx]
+      : TABLE_DEFAULT_ROW_HEIGHT;
   const rowHeights = [
     ...table.rowHeights.slice(0, insertIdx),
-    TABLE_DEFAULT_ROW_HEIGHT,
+    refRowHeight,
     ...table.rowHeights.slice(insertIdx),
   ];
-  const hBorders = remapBordersOnRowInsert(table.hBorders, insertIdx);
-  const vBorders = remapBordersOnRowInsert(table.vBorders, insertIdx);
+  let hBorders = remapBordersOnRowInsert(table.hBorders, insertIdx);
+  let vBorders = remapBordersOnRowInsert(table.vBorders, insertIdx);
+
+  if (inheritStyle) {
+    const mappedRefRow = refIdx >= insertIdx ? refIdx + 1 : refIdx;
+    if (vBorders) {
+      const nextV = { ...vBorders };
+      for (let c = 0; c <= table.cols; c++) {
+        const edge = nextV[`${mappedRefRow}:${c}`];
+        if (edge) nextV[`${insertIdx}:${c}`] = { ...edge };
+      }
+      vBorders = nextV;
+    }
+    if (hBorders) {
+      const nextH = { ...hBorders };
+      for (let c = 0; c < table.cols; c++) {
+        if (insertIdx === 0) {
+          const oldTop = nextH[`1:${c}`];
+          if (oldTop) nextH[`0:${c}`] = { ...oldTop };
+        } else if (insertIdx === table.rows) {
+          const prevBot = nextH[`${table.rows}:${c}`];
+          if (prevBot) nextH[`${table.rows + 1}:${c}`] = { ...prevBot };
+        } else {
+          const refBottomOrTop =
+            nextH[`${insertIdx + 1}:${c}`] ??
+            nextH[`${mappedRefRow}:${c}`] ??
+            nextH[`${mappedRefRow + 1}:${c}`];
+          if (refBottomOrTop) nextH[`${insertIdx}:${c}`] = { ...refBottomOrTop };
+        }
+      }
+      hBorders = nextH;
+    }
+  }
+
   const hiddenRows = table.hiddenRows?.map((r) => (r >= insertIdx ? r + 1 : r));
   const conditionalRules = table.conditionalRules?.map((rule) => ({
     ...rule,
@@ -904,23 +1007,36 @@ export function removeTableRow(tableInput: TableObject, rowIndex: number): Table
   );
 }
 
-// Inserta una columna vacía en la posición indicada (por defecto al final) actualizando fórmulas
-export function addTableCol(tableInput: TableObject, atIndex?: number): TableObject {
+// Inserta una columna vacía en la posición indicada heredando formato visual, bordes y ancho de la columna adyacente
+export function addTableCol(
+  tableInput: TableObject,
+  atIndex?: number,
+  opts?: { refIndex?: number; inheritStyle?: boolean }
+): TableObject {
   const table = normalizarTabla(tableInput);
   if (table.cols >= TABLE_MAX_COLS) return table;
   const insertIdx =
     typeof atIndex === 'number' && Number.isFinite(atIndex)
       ? Math.max(0, Math.min(table.cols, Math.round(atIndex)))
       : table.cols;
+  const inheritStyle = opts?.inheritStyle !== false;
+  const refIdx =
+    typeof opts?.refIndex === 'number' &&
+    Number.isFinite(opts.refIndex) &&
+    opts.refIndex >= 0 &&
+    opts.refIndex < table.cols
+      ? Math.round(opts.refIndex)
+      : insertIdx > 0
+      ? insertIdx - 1
+      : 0;
   const colMapper = (c: number) => (c >= insertIdx ? c + 1 : c);
   const cells = table.cells.map((row, r) => {
-    const defaults = getTableDefaultRunStyle(table, table.hasHeaderRow && r === 0);
-    const newCell: TableCellData = {
-      id: uid('cel'),
-      content: '',
-      paragraphs: createParagraphsFromPlainText('', defaults, 'left'),
-      align: 'left',
-    };
+    const newCell = createInheritedEmptyCell(
+      table,
+      r,
+      inheritStyle ? row[refIdx] : undefined,
+      table.hasHeaderRow && r === 0
+    );
     return [...row.slice(0, insertIdx), newCell, ...row.slice(insertIdx)].map((cell) => {
       const next: TableCellData = { ...cell };
       if (next.formula) {
@@ -946,13 +1062,49 @@ export function addTableCol(tableInput: TableObject, atIndex?: number): TableObj
       }
     }
   }
+  const refColWidth =
+    inheritStyle && typeof table.colWidths[refIdx] === 'number' && Number.isFinite(table.colWidths[refIdx])
+      ? table.colWidths[refIdx]
+      : TABLE_DEFAULT_COL_WIDTH;
   const colWidths = [
     ...table.colWidths.slice(0, insertIdx),
-    TABLE_DEFAULT_COL_WIDTH,
+    refColWidth,
     ...table.colWidths.slice(insertIdx),
   ];
-  const hBorders = remapBordersOnColInsert(table.hBorders, insertIdx);
-  const vBorders = remapBordersOnColInsert(table.vBorders, insertIdx);
+  let hBorders = remapBordersOnColInsert(table.hBorders, insertIdx);
+  let vBorders = remapBordersOnColInsert(table.vBorders, insertIdx);
+
+  if (inheritStyle) {
+    const mappedRefCol = refIdx >= insertIdx ? refIdx + 1 : refIdx;
+    if (hBorders) {
+      const nextH = { ...hBorders };
+      for (let r = 0; r <= table.rows; r++) {
+        const edge = nextH[`${r}:${mappedRefCol}`];
+        if (edge) nextH[`${r}:${insertIdx}`] = { ...edge };
+      }
+      hBorders = nextH;
+    }
+    if (vBorders) {
+      const nextV = { ...vBorders };
+      for (let r = 0; r < table.rows; r++) {
+        if (insertIdx === 0) {
+          const oldLeft = nextV[`${r}:1`];
+          if (oldLeft) nextV[`${r}:0`] = { ...oldLeft };
+        } else if (insertIdx === table.cols) {
+          const prevRight = nextV[`${r}:${table.cols}`];
+          if (prevRight) nextV[`${r}:${table.cols + 1}`] = { ...prevRight };
+        } else {
+          const refSide =
+            nextV[`${r}:${insertIdx + 1}`] ??
+            nextV[`${r}:${mappedRefCol}`] ??
+            nextV[`${r}:${mappedRefCol + 1}`];
+          if (refSide) nextV[`${r}:${insertIdx}`] = { ...refSide };
+        }
+      }
+      vBorders = nextV;
+    }
+  }
+
   const hiddenCols = table.hiddenCols?.map((c) => (c >= insertIdx ? c + 1 : c));
   const filters = table.filters?.map((f) => ({
     ...f,
@@ -1162,6 +1314,7 @@ export interface TableCellsBatchSummary {
   bold: boolean | 'mixed';
   italic: boolean | 'mixed';
   underline: boolean | 'mixed';
+  strikethrough: boolean | 'mixed';
   align: TextAlign | 'mixed';
   listStyle: ParagraphListStyle | 'mixed';
   verticalAlign: TableVerticalAlign | 'mixed';
@@ -1184,6 +1337,7 @@ export function getTableCellsBatchSummary(
   const bolds = new Set<boolean>();
   const italics = new Set<boolean>();
   const underlines = new Set<boolean>();
+  const strikes = new Set<boolean>();
   const aligns = new Set<TextAlign>();
   const listStyles = new Set<ParagraphListStyle>();
   const vAligns = new Set<TableVerticalAlign>();
@@ -1243,6 +1397,13 @@ export function getTableCellsBatchSummary(
       underlines.add(cellSum.underline);
     }
 
+    if (cellSum.strikethrough === 'mixed') {
+      strikes.add(true);
+      strikes.add(false);
+    } else {
+      strikes.add(cellSum.strikethrough);
+    }
+
     if (cellSum.align === 'mixed') {
       aligns.add('left');
       aligns.add('center');
@@ -1276,6 +1437,7 @@ export function getTableCellsBatchSummary(
     bold: bolds.size === 1 ? Array.from(bolds)[0] : 'mixed',
     italic: italics.size === 1 ? Array.from(italics)[0] : 'mixed',
     underline: underlines.size === 1 ? Array.from(underlines)[0] : 'mixed',
+    strikethrough: strikes.size === 1 ? Array.from(strikes)[0] : 'mixed',
     align: aligns.size === 1 ? Array.from(aligns)[0] : 'mixed',
     listStyle: listStyles.size === 1 ? Array.from(listStyles)[0] : 'mixed',
     verticalAlign: vAligns.size === 1 ? Array.from(vAligns)[0] : 'mixed',
@@ -2163,6 +2325,7 @@ export function syncCellDisplayParagraphs(
     bold: firstRunStyle?.bold ?? defaults.bold,
     italic: firstRunStyle?.italic ?? defaults.italic,
     underline: firstRunStyle?.underline ?? defaults.underline,
+    strikethrough: firstRunStyle?.strikethrough ?? defaults.strikethrough,
     fontSize: sanitizeStoredFontSize(firstRunStyle?.fontSize ?? defaults.fontSize, defaults.fontSize),
     color: firstRunStyle?.color || defaults.color,
     fontFamily: firstRunStyle?.fontFamily
@@ -2473,6 +2636,59 @@ export function autoFitTableColWidth(tableInput: TableObject, colIdx: number): T
   return setTableColWidth(table, colIdx, Math.min(480, maxW));
 }
 
+export function setTableColsWidth(
+  tableInput: TableObject,
+  colIndices: number[],
+  widthPx: number
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  const clamped = Math.max(TABLE_RESIZE_MIN_COL_WIDTH, Math.min(800, Math.round(widthPx)));
+  const targets =
+    colIndices.length > 0
+      ? new Set(colIndices.filter((c) => c >= 0 && c < table.cols))
+      : new Set(Array.from({ length: table.cols }, (_, i) => i));
+  if (targets.size === 0) return table;
+  const colWidths = table.colWidths.map((w, idx) => (targets.has(idx) ? clamped : w));
+  return recomputeTableOuterSize({ ...table, colWidths });
+}
+
+export function setTableRowsHeight(
+  tableInput: TableObject,
+  rowIndices: number[],
+  heightPx: number
+): TableObject {
+  const table = normalizarTabla(tableInput);
+  const clamped = Math.max(TABLE_RESIZE_MIN_ROW_HEIGHT, Math.min(600, Math.round(heightPx)));
+  const targets =
+    rowIndices.length > 0
+      ? new Set(rowIndices.filter((r) => r >= 0 && r < table.rows))
+      : new Set(Array.from({ length: table.rows }, (_, i) => i));
+  if (targets.size === 0) return table;
+  const rowHeights = table.rowHeights.map((h, idx) => (targets.has(idx) ? clamped : h));
+  return recomputeTableOuterSize({ ...table, rowHeights });
+}
+
+export function setTableAutoFitContent(
+  tableInput: TableObject,
+  autoFitContent: boolean
+): TableObject {
+  return {
+    ...normalizarTabla(tableInput),
+    autoFitContent,
+  };
+}
+
+export function autoFitAllTableColsAndRows(tableInput: TableObject): TableObject {
+  let table = normalizarTabla(tableInput);
+  for (let c = 0; c < table.cols; c++) {
+    table = autoFitTableColWidth(table, c);
+  }
+  for (let r = 0; r < table.rows; r++) {
+    table = autoFitTableRowHeight(table, r);
+  }
+  return table;
+}
+
 export function autoFitTableRowHeight(tableInput: TableObject, rowIdx: number): TableObject {
   const table = normalizarTabla(tableInput);
   if (rowIdx < 0 || rowIdx >= table.rows) return table;
@@ -2772,6 +2988,7 @@ export function captureCellFormatSnapshot(
       bold: firstRun?.bold ?? defaults.bold,
       italic: firstRun?.italic ?? defaults.italic,
       underline: firstRun?.underline ?? defaults.underline,
+      strikethrough: firstRun?.strikethrough ?? defaults.strikethrough,
       color: firstRun?.color || defaults.color,
     },
     align: cell.align || 'left',

@@ -52,7 +52,8 @@ export function normalizeFillConfig(cfg?: Partial<FillConfig> | null): FillConfi
     src.hatchPattern === 'crosshatch' ||
     src.hatchPattern === 'horizontal' ||
     src.hatchPattern === 'vertical' ||
-    src.hatchPattern === 'dots'
+    src.hatchPattern === 'dots' ||
+    src.hatchPattern === 'structural'
       ? src.hatchPattern
       : DEFAULT_FILL_CONFIG.hatchPattern;
   const hatchAngle =
@@ -61,7 +62,7 @@ export function normalizeFillConfig(cfg?: Partial<FillConfig> | null): FillConfi
       : DEFAULT_FILL_CONFIG.hatchAngle;
   const hatchSpacing =
     typeof src.hatchSpacing === 'number' && Number.isFinite(src.hatchSpacing)
-      ? Math.max(4, Math.min(64, src.hatchSpacing))
+      ? Math.max(4, Math.min(80, src.hatchSpacing))
       : DEFAULT_FILL_CONFIG.hatchSpacing;
   const hatchStrokeWidth =
     typeof src.hatchStrokeWidth === 'number' && Number.isFinite(src.hatchStrokeWidth)

@@ -92,7 +92,27 @@ export interface Layer {
   name: string;
   visible: boolean;
   locked: boolean;
-  color?: string;
+  color?: string; // undefined = color adaptable automático del tema activo
+  strokeStyle?: StrokeStyle; // defecto del sistema: 'solid'
+  strokeWidth?: number; // defecto del sistema: 2 (px)
+  opacity?: number; // defecto del sistema: 1 (100%)
+  groupId?: string;
+  isDefault?: boolean;
+}
+
+export interface LayerGroup {
+  id: string;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+  collapsed?: boolean;
+}
+
+export interface LayerPropertyInheritance {
+  color?: boolean;
+  strokeStyle?: boolean;
+  strokeWidth?: boolean;
+  opacity?: boolean;
 }
 
 export type FillMode = 'none' | 'solid' | 'gradient' | 'hatch';
@@ -104,7 +124,8 @@ export type HatchPatternKind =
   | 'crosshatch'
   | 'horizontal'
   | 'vertical'
-  | 'dots';
+  | 'dots'
+  | 'structural';
 
 export interface FillConfig {
   mode: FillMode;
@@ -116,9 +137,9 @@ export interface FillConfig {
   gradientKind: GradientKind;
   gradientAngle: number; // 0..360
   hatchPattern: HatchPatternKind;
-  hatchAngle: number; // -90..180
-  hatchSpacing: number; // px (4..40)
-  hatchStrokeWidth: number; // px (0.5..6)
+  hatchAngle: number; // -180..180
+  hatchSpacing: number; // px (4..80)
+  hatchStrokeWidth: number; // px (0.5..8)
 }
 
 export interface Point2D {
@@ -127,11 +148,44 @@ export interface Point2D {
   pressure?: number;
 }
 
+export type MatrixGroupKind = 'rect' | 'polar' | 'path';
+
+export interface MatrixGroupConfig {
+  kind: MatrixGroupKind;
+  sourceObjectIds: string[];
+  sourceObjects: CanvasObject[];
+  sourceGroups: GroupRecord[];
+  sourceAnchorWorld?: Point2D;
+  rect?: {
+    rows: number;
+    cols: number;
+    dxWorld: number;
+    dyWorld: number;
+  };
+  polar?: {
+    centerWorld: Point2D;
+    count: number;
+    totalAngleDeg: number;
+    rotateItems: boolean;
+  };
+  path?: {
+    pathObjectId: string;
+    mode: 'count' | 'spacing';
+    count: number;
+    spacingWorld: number;
+    alignToPath: boolean;
+    basePointMode: 'closest' | 'center' | 'custom';
+    customBasePointWorld: Point2D | null;
+    includeOriginalAtStart: boolean;
+  };
+}
+
 export interface GroupRecord {
   id: string;
   name: string;
   parentGroupId?: string;
   createdAt: number;
+  matrix?: MatrixGroupConfig;
 }
 
 export interface BaseCanvasObject {
@@ -158,6 +212,7 @@ export interface BaseCanvasObject {
   opacity: number; // 0..1
   locked: boolean;
   zIndex: number;
+  byLayer?: LayerPropertyInheritance;
 }
 
 export interface StrokeObject extends BaseCanvasObject {
@@ -238,6 +293,7 @@ export interface TextRunStyle {
   bold?: boolean;
   italic?: boolean;
   underline?: boolean;
+  strikethrough?: boolean;
   fontSize?: number;
   color?: string;
   fontFamily?: TextFontFamily;
@@ -278,6 +334,7 @@ export interface TextObject extends BaseCanvasObject {
   bold: boolean;
   italic: boolean;
   underline: boolean;
+  strikethrough?: boolean;
   align: TextAlign;
   color: string;
   backgroundColor: string;
@@ -567,6 +624,7 @@ export interface TableObject extends BaseCanvasObject {
   conditionalRules?: TableConditionalRule[];
   filters?: TableFilterRule[];
   printConfig?: TablePrintConfig;
+  autoFitContent?: boolean;
 }
 
 export type CanvasObject =
@@ -625,7 +683,13 @@ export interface Board {
   clipToFrame?: boolean;
   viewport: BoardViewport;
   layers: Layer[];
+  layerGroups?: LayerGroup[];
   activeLayerId: string;
+  isolatedLayerState?: {
+    targetLayerId: string;
+    previousVisibility: Record<string, boolean>;
+    previousGroupVisibility?: Record<string, boolean>;
+  };
   groups?: GroupRecord[];
   objects: CanvasObject[];
 }
@@ -743,4 +807,7 @@ export interface ToolOptions {
   textFontSize: number;
   cutExtendBoundaries?: boolean;
   fillOptions?: FillConfig;
+  fillApplyMode?: 'point' | 'selection';
+  fillSendBehindContours?: boolean;
+  toolByLayer?: LayerPropertyInheritance;
 }

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { Copy, FlipHorizontal2, FlipVertical2, PaintBucket, Plus, Trash2 } from 'lucide-react';
+import { Copy, FlipHorizontal2, FlipVertical2, Plus, Trash2 } from 'lucide-react';
 import type {
   Board,
   CanvasBackgroundColorMode,
@@ -60,12 +60,25 @@ import {
   buildPolygonWithHolesSvgPath,
   DEFAULT_FILL_CONFIG,
   normalizeFillConfig,
+  resolveShapeLayerColor,
 } from '../utils/fillUtils';
 import {
   type DetectedPlanarFace,
   buildFillShapeFromFace,
   detectClosedRegionAtPoint,
+  detectClosedRegionsFromSelection,
 } from '../utils/cad/cadRegionFill';
+import {
+  buildEffectiveLayerMap,
+  getEffectiveToolByLayer,
+  getLayerStackComparator,
+  isObjectEffectivelyLocked,
+  isObjectLayerVisible,
+  resolveLayerDisplayColor,
+  resolveLayerOpacity,
+  resolveLayerStrokeStyle,
+  resolveLayerStrokeWidth,
+} from '../utils/layerUtils';
 import {
   type ActiveInlineEquationSession,
   type InlineEquationRequest,
@@ -330,7 +343,13 @@ interface CanvasStageProps {
   // V1.11.8-7d: Rango de subselección en editor de ecuaciones
   equationSelection?: MathSelectionRange | null;
   areaExportMode: boolean;
-  arrayPickMode?: 'polar-center' | 'path-object' | 'path-base-point' | null;
+  arrayPickMode?:
+    | 'polar-center'
+    | 'path-object'
+    | 'path-base-point'
+    | 'path-draw-line'
+    | 'select-objects'
+    | null;
   livePathArrayDraft?: PathArraySessionOptions | null;
   pressureSensitivity: boolean;
   stageRef: React.RefObject<HTMLDivElement | null>;
@@ -369,6 +388,8 @@ interface CanvasStageProps {
   ) => void;
   onEndCutPass?: () => void;
   onUpdateToolOptions?: (patch: Partial<ToolOptions>) => void;
+  onApplySelectionFill?: () => void;
+  onFillOpenNoticeChange?: (open: boolean) => void;
   onCursorMove: (worldPos: Point2D) => void;
   onCanvasPointerActivity?: (overCanvas: boolean) => void;
   onDoubleClickGraph: (obj: GraphObject) => void;
@@ -379,6 +400,8 @@ interface CanvasStageProps {
   cadSession: CadSessionState;
   onCadPickPoint: (worldPt: Point2D, pickedObjectId?: string | null) => void;
   onArrayPickCanvas?: (worldPt: Point2D, pickedObjectId: string | null) => void;
+  onCompleteArrayDrawPathLine?: (p1: Point2D, p2: Point2D) => void;
+  onFinishArraySelectObjects?: () => void;
   onCadQuickStart: (cmd: CadCommandId, firstPoint: Point2D) => void;
   onCadFinishSession: (closePolyline: boolean) => void;
   onCadCancelSession: () => void;
@@ -490,6 +513,7 @@ interface InteractionState {
       tableColWidths?: number[];
       tableRowHeights?: number[];
       tableMinRowHeights?: number[];
+      fontSize?: number;
     }
   >;
   groupBox?: WorldBoxRect;
@@ -593,6 +617,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   cadSession,
   onCadPickPoint,
   onArrayPickCanvas,
+  onCompleteArrayDrawPathLine,
+  onFinishArraySelectObjects,
   onCadQuickStart,
   onCadFinishSession,
   onCadCancelSession,
@@ -641,6 +667,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onToggleTableFormatPainter,
   onTableApplyFormatPainter,
   onConvertDocumentToTable,
+  onApplySelectionFill,
+  onFillOpenNoticeChange,
 }) => {
   const [interaction, setInteraction] = useState<InteractionState>({
     mode: 'none',
@@ -659,6 +687,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   } | null>(null);
   const [fillOpenClickNotice, setFillOpenClickNotice] = useState(false);
   const fillNoticeTimerRef = useRef<number | null>(null);
+  const [arrayDrawPathStart, setArrayDrawPathStart] = useState<Point2D | null>(null);
+  useEffect(() => {
+    if (arrayPickMode !== 'path-draw-line') {
+      setArrayDrawPathStart(null);
+    }
+  }, [arrayPickMode]);
   const [liveCadCursor, setLiveCadCursor] = useState<CadResolvedCursor | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [isBlockDragOver, setIsBlockDragOver] = useState(false);
@@ -1041,12 +1075,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (activeTool !== 'fill') {
       setFillPreview(null);
       setFillOpenClickNotice(false);
+      onFillOpenNoticeChange?.(false);
       if (fillNoticeTimerRef.current !== null) {
         window.clearTimeout(fillNoticeTimerRef.current);
         fillNoticeTimerRef.current = null;
       }
     }
-  }, [activeTool]);
+  }, [activeTool, onFillOpenNoticeChange]);
 
   useEffect(() => {
     return () => {
@@ -1392,6 +1427,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         e.preventDefault();
         setSpacePressed(true);
       }
+      if (e.key === 'Enter' && arrayPickMode === 'select-objects') {
+        e.preventDefault();
+        onFinishArraySelectObjects?.();
+        return;
+      }
       if (e.key === 'Enter' && cadSession.activeCommand) {
         e.preventDefault();
         onCadFinishSession(false);
@@ -1401,10 +1441,32 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         onCadCancelSession();
         return;
       }
-      if (e.key === 'Escape' && activeTool === 'fill') {
+      if ((e.key === 'Escape' || e.key === 'Enter') && activeTool === 'fill') {
+        if (
+          e.key === 'Enter' &&
+          target &&
+          (target.tagName === 'BUTTON' || target.tagName === 'SELECT')
+        ) {
+          return;
+        }
         e.preventDefault();
+        e.stopPropagation();
+        if (
+          e.key === 'Enter' &&
+          (toolOptions.fillApplyMode ?? 'point') === 'selection' &&
+          selectedIds.length > 0 &&
+          onApplySelectionFill
+        ) {
+          setFillPreview(null);
+          setFillOpenClickNotice(false);
+          onFillOpenNoticeChange?.(false);
+          forceResetInteraction();
+          onApplySelectionFill();
+          return;
+        }
         setFillPreview(null);
         setFillOpenClickNotice(false);
+        onFillOpenNoticeChange?.(false);
         forceResetInteraction();
         onSwitchToSelect();
         return;
@@ -1431,12 +1493,18 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     };
   }, [
     activeTool,
+    arrayPickMode,
     cadSession.activeCommand,
     cadSession.pickingOrigin,
     onCadFinishSession,
     onCadCancelSession,
+    onFinishArraySelectObjects,
     forceResetInteraction,
     onSwitchToSelect,
+    toolOptions.fillApplyMode,
+    selectedIds.length,
+    onApplySelectionFill,
+    onFillOpenNoticeChange,
     areaExportMode,
     onCancelAreaExport,
     pendingTableSize,
@@ -1458,22 +1526,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     };
   };
 
-  const layerMap = useMemo(() => {
-    const map = new Map<string, { visible: boolean; locked: boolean; color?: string }>();
-    for (const l of board.layers) {
-      map.set(l.id, { visible: l.visible, locked: l.locked, color: l.color });
-    }
-    return map;
-  }, [board.layers]);
+  const layerMap = useMemo(
+    () => buildEffectiveLayerMap(board).layerMap,
+    [board.layers, board.layerGroups]
+  );
+
+  const activeLayer = useMemo(
+    () => board.layers.find((l) => l.id === board.activeLayerId) ?? board.layers[0],
+    [board.layers, board.activeLayerId]
+  );
 
   const visibleObjects = useMemo(() => {
     return [...board.objects]
-      .filter((o) => {
-        const layer = layerMap.get(o.layerId);
-        return layer ? layer.visible : true;
-      })
-      .sort((a, b) => a.zIndex - b.zIndex);
-  }, [board.objects, layerMap]);
+      .filter((o) => isObjectLayerVisible(o, layerMap))
+      .sort(getLayerStackComparator(board.layers));
+  }, [board.objects, board.layers, layerMap]);
 
   // OPT: 2.3 — Culling por viewport + caché de BBox sin afectar selección, edición ni exportación
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -1516,10 +1583,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     return board.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
   }, [board.objects]);
 
-  const isObjLocked = (obj: CanvasObject) => {
-    const layer = layerMap.get(obj.layerId);
-    return obj.locked || Boolean(layer?.locked);
-  };
+  const isObjLocked = (obj: CanvasObject) => isObjectEffectivelyLocked(obj, layerMap);
 
   // Esc sale de la herramienta Cortar (y Shift alterna en tiempo real entre Recortar y Extender)
   useEffect(() => {
@@ -2037,8 +2101,30 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     // Interactive Canvas Pick for Polar/Path Array Modal
-    if (arrayPickMode) {
+    if (arrayPickMode && arrayPickMode !== 'select-objects') {
       e.preventDefault();
+      if (arrayPickMode === 'path-draw-line') {
+        const resolved = resolvePointWithCad(
+          { x: e.clientX, y: e.clientY },
+          arrayDrawPathStart,
+          e.shiftKey,
+          false,
+          'line'
+        );
+        if (!arrayDrawPathStart) {
+          setArrayDrawPathStart(resolved.world);
+        } else if (
+          Math.hypot(
+            resolved.world.x - arrayDrawPathStart.x,
+            resolved.world.y - arrayDrawPathStart.y
+          ) >= 3
+        ) {
+          const p1 = arrayDrawPathStart;
+          setArrayDrawPathStart(null);
+          onCompleteArrayDrawPathLine?.(p1, resolved.world);
+        }
+        return;
+      }
       const resolved = resolvePointWithCad({ x: e.clientX, y: e.clientY }, null, e.shiftKey, false);
       const pickRadius = 16 / Math.max(0.2, board.viewport.zoom);
       let pickedId: string | null = null;
@@ -2191,6 +2277,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         board.snapToGrid,
         getSnapOffsetYForWorld(world.y - 80)
       );
+      const toolByLayer = getEffectiveToolByLayer(toolOptions);
       const stickyObj: StickyObject = {
         id: uid('stk'),
         type: 'sticky',
@@ -2200,13 +2287,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         width: 210,
         height: 155,
         rotation: 0,
-        opacity: 1,
+        opacity: toolByLayer.opacity && activeLayer ? resolveLayerOpacity(activeLayer) : 1,
         locked: false,
         zIndex: nextZIndex,
         content: 'Nueva nota...',
         backgroundColor: toolOptions.stickyColor,
         textColor: '#1e293b',
         fontSize: 14,
+        byLayer: { opacity: toolByLayer.opacity },
       };
       onAddObject(stickyObj);
       onSelectIds([stickyObj.id]);
@@ -2266,6 +2354,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       e.preventDefault();
       const sx = snapValue(world.x, gSize, board.snapToGrid, snapOffsetX);
       const sy = snapValue(world.y, gSize, board.snapToGrid, getSnapOffsetYForWorld(world.y));
+      const toolByLayer = getEffectiveToolByLayer(toolOptions);
+      const resolvedEqColor =
+        toolByLayer.color && activeLayer
+          ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+          : toolOptions.textColor || '#0f172a';
+      const resolvedEqOpacity =
+        toolByLayer.opacity && activeLayer ? resolveLayerOpacity(activeLayer) : 1;
       // V1.11.8-7c: Ecuaciones nuevas con tamaño 12 y caja proporcionada
       const eqObj: EquationObject = {
         id: uid('eq'),
@@ -2273,16 +2368,17 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         layerId: board.activeLayerId,
         x: sx,
         y: sy,
-        width: 140,
-        height: 48,
+        width: 28,
+        height: 24,
         rotation: 0,
-        opacity: 1,
+        opacity: resolvedEqOpacity,
         locked: false,
         zIndex: nextZIndex,
         latex: '\\square',
         fontSize: 12,
-        color: toolOptions.textColor || '#0f172a',
+        color: resolvedEqColor,
         backgroundColor: 'transparent',
+        byLayer: { color: toolByLayer.color, opacity: toolByLayer.opacity },
       };
       onAddObject(eqObj);
       onSelectIds([eqObj.id]);
@@ -2313,33 +2409,55 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
-    // Area Fill / Technical Hatch Tool (detección automática de contorno cerrado por punto interno)
+    // Area Fill / Technical Hatch Tool (detección por punto interno o selección de contornos)
     if (activeTool === 'fill') {
+      if ((toolOptions.fillApplyMode ?? 'point') === 'selection') {
+        if (!e.shiftKey) {
+          onSelectIds([]);
+        }
+        captureStagePointer(e.currentTarget, e.pointerId);
+        setInteraction({
+          mode: 'marquee',
+          startClient: { x: e.clientX, y: e.clientY },
+          startWorld: world,
+          currentWorld: world,
+          startViewport: board.viewport,
+        });
+        return;
+      }
       e.preventDefault();
-      const face = detectClosedRegionAtPoint(world, visibleObjects, board.layers);
+      const face = detectClosedRegionAtPoint(world, visibleObjects, board.layers, board.layerGroups);
       if (face) {
+        const toolByLayer = getEffectiveToolByLayer(toolOptions);
         const cfg = normalizeFillConfig(toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG);
+        const sendBehind = toolOptions.fillSendBehindContours !== false;
         const fillShape = buildFillShapeFromFace(
           face,
           cfg,
           board.activeLayerId,
           board.layers,
-          boardTheme.defaultInk
+          boardTheme.defaultInk,
+          undefined,
+          toolByLayer.opacity,
+          sendBehind
         );
         onAddObject(fillShape);
         setFillOpenClickNotice(false);
+        onFillOpenNoticeChange?.(false);
         if (fillNoticeTimerRef.current !== null) {
           window.clearTimeout(fillNoticeTimerRef.current);
           fillNoticeTimerRef.current = null;
         }
       } else {
         setFillOpenClickNotice(true);
+        onFillOpenNoticeChange?.(true);
         if (fillNoticeTimerRef.current !== null) {
           window.clearTimeout(fillNoticeTimerRef.current);
         }
         fillNoticeTimerRef.current = window.setTimeout(() => {
           fillNoticeTimerRef.current = null;
           setFillOpenClickNotice(false);
+          onFillOpenNoticeChange?.(false);
         }, 2600);
       }
       return;
@@ -2450,6 +2568,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const dragBase =
         interaction.mode === 'draw-line' || interaction.mode === 'draw-shape'
           ? interaction.startWorld
+          : arrayPickMode === 'path-draw-line' && arrayDrawPathStart
+          ? arrayDrawPathStart
           : null;
       const baseWorld = cadSession.activeCommand ? getCadBasePoint(cadSession) : dragBase;
 
@@ -2470,15 +2590,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
       lastPointerClientRef.current = pending;
 
+      const resolvedToolHint =
+        activeTool === 'pen'
+          ? 'free'
+          : arrayPickMode === 'path-draw-line'
+          ? 'line'
+          : undefined;
       const resolved = resolvePointWithCad(
         { x: pending.clientX, y: pending.clientY },
         baseWorld,
         pending.shiftKey,
         false,
-        activeTool === 'pen' ? 'free' : undefined
+        resolvedToolHint
       );
       updateLiveCadCursor(resolved);
-      scheduleAcquireDwellIfNeeded(baseWorld, activeTool === 'pen' ? 'free' : undefined);
+      scheduleAcquireDwellIfNeeded(baseWorld, resolvedToolHint);
       onCursorMove(resolved.world);
 
       if (activeTool === 'eraser') {
@@ -2505,13 +2631,19 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         setTrimPreview(res?.preview ?? null);
       }
 
-      if (activeTool === 'fill' && interaction.mode === 'none') {
-        const face = detectClosedRegionAtPoint(world, visibleObjects, board.layers);
+      if (
+        activeTool === 'fill' &&
+        (toolOptions.fillApplyMode ?? 'point') === 'point' &&
+        interaction.mode === 'none'
+      ) {
+        const face = detectClosedRegionAtPoint(world, visibleObjects, board.layers, board.layerGroups);
         setFillPreview({
           face,
           status: face ? 'closed' : 'open',
           worldPt: world,
         });
+      } else if (fillPreview) {
+        setFillPreview(null);
       }
 
       if (interaction.mode === 'draw-cut') {
@@ -2998,6 +3130,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               ...scaled,
               x: anchoredX,
               y: anchoredY,
+            };
+          }
+          if (updatedBase.type === 'equation') {
+            const baseFontSize = init.fontSize ?? updatedBase.fontSize ?? 12;
+            const scaleRatio = Math.max(0.25, Math.min(8, Math.max(sx, sy)));
+            return {
+              ...updatedBase,
+              fontSize: Math.max(8, Math.min(96, Math.round(baseFontSize * scaleRatio))),
             };
           }
           return updatedBase;
@@ -3715,6 +3855,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         y: p.y - minY,
         pressure: p.pressure,
       }));
+      const toolByLayer = getEffectiveToolByLayer(toolOptions);
+      const isHighlighter = Boolean(toolOptions.penHighlighter);
+      const strokeByLayer = isHighlighter
+        ? { color: false, strokeStyle: false, strokeWidth: false, opacity: false }
+        : { ...toolByLayer };
       const strokeObj: StrokeObject = {
         id: uid('str'),
         type: 'stroke',
@@ -3724,14 +3869,27 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         width: w,
         height: h,
         rotation: 0,
-        opacity: toolOptions.penOpacity,
+        opacity:
+          strokeByLayer.opacity && activeLayer
+            ? resolveLayerOpacity(activeLayer)
+            : toolOptions.penOpacity,
         locked: false,
         zIndex: nextZIndex,
         points: localPts,
-        color: toolOptions.penColor,
-        strokeWidth: toolOptions.penWidth,
-        strokeStyle: toolOptions.penStyle,
+        color:
+          strokeByLayer.color && activeLayer
+            ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+            : toolOptions.penColor,
+        strokeWidth:
+          strokeByLayer.strokeWidth && activeLayer
+            ? resolveLayerStrokeWidth(activeLayer)
+            : toolOptions.penWidth,
+        strokeStyle:
+          strokeByLayer.strokeStyle && activeLayer
+            ? resolveLayerStrokeStyle(activeLayer)
+            : toolOptions.penStyle,
         isHighlighter: toolOptions.penHighlighter,
+        byLayer: strokeByLayer,
       };
       onAddObject(strokeObj);
     }
@@ -3757,6 +3915,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const minDegenerateTol = Math.max(3, snapOn ? Math.min(stepWorld * 0.5, 6) : 3);
 
       if (width >= minDegenerateTol && height >= minDegenerateTol) {
+        const toolByLayer = getEffectiveToolByLayer(toolOptions);
         const shapeObj: ShapeObject = {
           id: uid('shp'),
           type: 'shape',
@@ -3767,17 +3926,28 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           width,
           height,
           rotation: 0,
-          opacity: 1,
+          opacity:
+            toolByLayer.opacity && activeLayer ? resolveLayerOpacity(activeLayer) : 1,
           locked: false,
           zIndex: nextZIndex,
-          strokeColor: toolOptions.shapeStrokeColor,
+          strokeColor:
+            toolByLayer.color && activeLayer
+              ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+              : toolOptions.shapeStrokeColor,
           fillColor: toolOptions.shapeFillColor,
-          strokeWidth: toolOptions.shapeStrokeWidth,
-          strokeStyle: toolOptions.shapeStrokeStyle,
+          strokeWidth:
+            toolByLayer.strokeWidth && activeLayer
+              ? resolveLayerStrokeWidth(activeLayer)
+              : toolOptions.shapeStrokeWidth,
+          strokeStyle:
+            toolByLayer.strokeStyle && activeLayer
+              ? resolveLayerStrokeStyle(activeLayer)
+              : toolOptions.shapeStrokeStyle,
           cornerRadius: 0,
           polygonSides: toolOptions.polygonSides,
           arcStartAngle: 0,
           arcEndAngle: 220,
+          byLayer: { ...toolByLayer },
         };
         onAddObject(shapeObj);
         onSelectIds([shapeObj.id]);
@@ -3812,6 +3982,22 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         });
         return;
       }
+      const toolByLayer = getEffectiveToolByLayer(toolOptions);
+      const effStrokeWidth =
+        toolByLayer.strokeWidth && activeLayer
+          ? resolveLayerStrokeWidth(activeLayer)
+          : toolOptions.shapeStrokeWidth;
+      const effStrokeColor =
+        toolByLayer.color && activeLayer
+          ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+          : toolOptions.shapeStrokeColor;
+      const effStrokeStyle =
+        toolByLayer.strokeStyle && activeLayer
+          ? resolveLayerStrokeStyle(activeLayer)
+          : toolOptions.shapeStrokeStyle;
+      const effOpacity =
+        toolByLayer.opacity && activeLayer ? resolveLayerOpacity(activeLayer) : 1;
+
       // V1.11.9-20: Envolvente centrada simétricamente para líneas verticales/horizontales delgadas
       const minX = Math.min(p1.x, p2.x);
       const minY = Math.min(p1.y, p2.y);
@@ -3819,7 +4005,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const maxY = Math.max(p1.y, p2.y);
       const rawW = maxX - minX;
       const rawH = maxY - minY;
-      const minExtent = Math.max(4, toolOptions.shapeStrokeWidth || 2);
+      const minExtent = Math.max(4, effStrokeWidth || 2);
       const width = Math.max(minExtent, rawW);
       const height = Math.max(minExtent, rawH);
       const x = minX - (width - rawW) / 2;
@@ -3829,9 +4015,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
       const syncedLine = syncLineKindAndStrokeStyle(
         toolOptions.lineKind,
-        toolOptions.shapeStrokeStyle,
+        effStrokeStyle,
         {}
       );
+      const isForcedDashedVariant = toolOptions.lineKind === 'dashed-line';
       const defCaps = getDefaultCapsForLineKind(syncedLine.lineKind);
       const lineObj: LineObject = {
         id: uid('line'),
@@ -3843,7 +4030,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         width,
         height,
         rotation: 0,
-        opacity: 1,
+        opacity: effOpacity,
         locked: false,
         zIndex: nextZIndex,
         startPoint: startPt,
@@ -3852,12 +4039,18 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           syncedLine.lineKind === 'connector'
             ? { x: (startPt.x + endPt.x) / 2, y: Math.min(startPt.y, endPt.y) - 40 }
             : undefined,
-        strokeColor: toolOptions.shapeStrokeColor,
-        strokeWidth: toolOptions.shapeStrokeWidth,
+        strokeColor: effStrokeColor,
+        strokeWidth: effStrokeWidth,
         strokeStyle: syncedLine.strokeStyle,
         // V1.11.9-11: Puntas inicial y final configuradas antes de insertar
         startCap: toolOptions.lineStartCap ?? defCaps.startCap,
         endCap: toolOptions.lineEndCap ?? defCaps.endCap,
+        byLayer: {
+          color: toolByLayer.color,
+          strokeStyle: isForcedDashedVariant ? false : toolByLayer.strokeStyle,
+          strokeWidth: toolByLayer.strokeWidth,
+          opacity: toolByLayer.opacity,
+        },
       };
       onAddObject(lineObj);
       onSelectIds([lineObj.id]);
@@ -3957,6 +4150,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       const isDragBox = dragDistScreen >= 8 && rawW >= 24;
       const defaultAutoHeight = Math.max(40, Math.round(toolOptions.textFontSize * 1.45 + 18));
 
+      const toolByLayer = getEffectiveToolByLayer(toolOptions);
+      const effTextColor =
+        toolByLayer.color && activeLayer
+          ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+          : toolOptions.textColor;
+      const effTextOpacity =
+        toolByLayer.opacity && activeLayer ? resolveLayerOpacity(activeLayer) : 1;
+
       const textObj: TextObject = {
         id: uid('txt'),
         type: 'text',
@@ -3966,7 +4167,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         width: isDragBox ? Math.max(80, Math.round(rawW)) : 160,
         height: isDragBox ? Math.max(defaultAutoHeight, Math.round(rawH)) : defaultAutoHeight,
         rotation: 0,
-        opacity: 1,
+        opacity: effTextOpacity,
         locked: false,
         zIndex: nextZIndex,
         content: 'Escribe aquí...',
@@ -3977,20 +4178,22 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         italic: false,
         underline: false,
         align: 'left',
-        color: toolOptions.textColor,
+        color: effTextColor,
         backgroundColor: 'transparent',
         listStyle: 'none',
         widthMode: isDragBox ? 'fixed' : 'auto',
         autoWidth: !isDragBox,
         lang: getRememberedTextLang(defaultSpellcheckLang),
+        byLayer: { color: toolByLayer.color, opacity: toolByLayer.opacity },
         paragraphs: createParagraphsFromPlainText(
           'Escribe aquí...',
           {
             bold: false,
             italic: false,
             underline: false,
+            strikethrough: false,
             fontSize: toolOptions.textFontSize,
-            color: toolOptions.textColor,
+            color: effTextColor,
             fontFamily: 'times',
           },
           'left'
@@ -4179,8 +4382,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     forceDragEvenIfEditing = false
   ) => {
     if (areaExportMode || pendingTableSize || pendingMarkerKind) return;
-    if (cadSession.activeCommand || cadSession.pickingOrigin || arrayPickMode) return;
-    if (activeTool !== 'select' || spacePressed) return;
+    if (
+      cadSession.activeCommand ||
+      cadSession.pickingOrigin ||
+      (arrayPickMode && arrayPickMode !== 'select-objects')
+    )
+      return;
+    const isFillSelectionMode =
+      activeTool === 'fill' && (toolOptions.fillApplyMode ?? 'point') === 'selection';
+    if ((activeTool !== 'select' && !isFillSelectionMode) || spacePressed) return;
 
     if (e.button === 1) return;
 
@@ -4263,6 +4473,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     onSelectIds(nextSelected);
+
+    if (isFillSelectionMode) return;
 
     if (isObjLocked(targetObj)) return;
 
@@ -4522,6 +4734,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           isShape: obj.type === 'shape',
           flipX: obj.type === 'shape' ? Boolean(obj.flipX) : undefined,
           flipY: obj.type === 'shape' ? Boolean(obj.flipY) : undefined,
+          fontSize: obj.type === 'equation' ? obj.fontSize : undefined,
           tableColWidths: normalizedTbl ? [...normalizedTbl.colWidths] : undefined,
           tableRowHeights: normalizedTbl ? [...normalizedTbl.rowHeights] : undefined,
           tableMinRowHeights: normalizedTbl
@@ -5082,16 +5295,30 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   // V1.11.9-11: Previsualización elástica con puntas elegidas y estilo activo sin estado adicional
   const renderLiveDrawLinePreview = (p1: Point2D, p2: Point2D) => {
+    const toolByLayer = getEffectiveToolByLayer(toolOptions);
+    const baseStyle =
+      toolByLayer.strokeStyle && activeLayer
+        ? resolveLayerStrokeStyle(activeLayer)
+        : toolOptions.shapeStrokeStyle;
     const synced = syncLineKindAndStrokeStyle(
       toolOptions.lineKind,
-      toolOptions.shapeStrokeStyle,
+      baseStyle,
       {}
     );
     const defCaps = getDefaultCapsForLineKind(synced.lineKind);
     const startCap = toolOptions.lineStartCap ?? defCaps.startCap;
     const endCap = toolOptions.lineEndCap ?? defCaps.endCap;
-    const strokeCol = resolveDisplayStrokeColor(toolOptions.shapeStrokeColor);
-    const sw = toolOptions.shapeStrokeWidth;
+    const rawColor =
+      toolByLayer.color && activeLayer
+        ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+        : toolOptions.shapeStrokeColor;
+    const strokeCol = resolveDisplayStrokeColor(rawColor);
+    const sw =
+      toolByLayer.strokeWidth && activeLayer
+        ? resolveLayerStrokeWidth(activeLayer)
+        : toolOptions.shapeStrokeWidth;
+    const op =
+      toolByLayer.opacity && activeLayer ? resolveLayerOpacity(activeLayer) : 1;
     const dash = resolveLineStrokeDash(synced.strokeStyle, synced.lineKind);
     const [tp1, tp2] = trimSegmentEndpointsForCaps(p1, p2, startCap, endCap, sw);
     return (
@@ -5101,6 +5328,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         className="overflow-visible pointer-events-none absolute top-0 left-0 z-30"
         width={1}
         height={1}
+        style={{ opacity: op }}
       >
         <line
           x1={tp1.x}
@@ -5205,6 +5433,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       if (obj.type === 'equation') {
         const tightEl =
           (host.querySelector('.katex-html') as HTMLElement | null) ||
+          (host.querySelector('.katex-error') as HTMLElement | null) ||
+          (host.querySelector('.katex') as HTMLElement | null) ||
           (host.querySelector('[data-tight-content="eq"]') as HTMLElement | null);
         if (!tightEl) return true;
         return hitRect(tightEl.getBoundingClientRect());
@@ -5597,7 +5827,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   const cursorKind: CanvasCursorKind =
     areaExportMode ||
-    arrayPickMode ||
+    (arrayPickMode && arrayPickMode !== 'select-objects') ||
     pendingTableSize ||
     pendingMarkerKind ||
     cadSession.activeCommand ||
@@ -5611,7 +5841,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         activeTool === 'shape' ||
         activeTool === 'line' ||
         activeTool === 'cut' ||
-        activeTool === 'fill'
+        (activeTool === 'fill' && (toolOptions.fillApplyMode ?? 'point') === 'point')
       ? 'crosshair'
       : activeTool === 'eraser'
       ? 'eraser'
@@ -5834,6 +6064,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     return visibleObjects.filter((o) => selSet.has(o.id));
   }, [visibleObjects, selectedIds]);
 
+  const fillSelectionPreviewFaces = useMemo(() => {
+    if (activeTool !== 'fill' || (toolOptions.fillApplyMode ?? 'point') !== 'selection') {
+      return [];
+    }
+    const unlockedSel = selectedVisibleObjects.filter((o) => !isObjLocked(o));
+    if (unlockedSel.length === 0) return [];
+    return detectClosedRegionsFromSelection(unlockedSel, board.layers, board.layerGroups);
+  }, [
+    activeTool,
+    toolOptions.fillApplyMode,
+    selectedVisibleObjects,
+    board.layers,
+    board.layerGroups,
+  ]);
+
   const groupWorldBox = useMemo(() => {
     if (selectedVisibleObjects.length <= 1) return null;
     return getTightAwareObjectsWorldBoundingBox(selectedVisibleObjects);
@@ -5910,6 +6155,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           e.stopPropagation();
           setFillPreview(null);
           setFillOpenClickNotice(false);
+          onFillOpenNoticeChange?.(false);
           forceResetInteraction();
           onSwitchToSelect();
           return;
@@ -6190,6 +6436,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                         objects={visibleObjects}
                         selectedIdSet={selectedIdSet}
                         layerMap={layerMap}
+                        defaultInk={boardTheme.defaultInk}
                         disablePointerEvents={true}
                         editingTextId={null}
                         editingEquationId={null}
@@ -6459,6 +6706,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                   selectedIdSet={selectedIdSet}
                   draggingIdSet={draggingIdSet}
                   layerMap={layerMap}
+                  defaultInk={boardTheme.defaultInk}
                   disablePointerEvents={
                     activeTool === 'pen' ||
                     activeTool === 'eraser' ||
@@ -6550,6 +6798,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                       selectedIdSet={selectedIdSet}
                       draggingIdSet={draggingIdSet}
                       layerMap={layerMap}
+                      defaultInk={boardTheme.defaultInk}
                       disablePointerEvents={
                         activeTool === 'pen' ||
                         activeTool === 'eraser' ||
@@ -6613,19 +6862,32 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               );
             })}
             {/* Previsualización de trazo/figura/línea activa sin recorte entre hojas */}
-            {interaction.mode === 'pen' && interaction.draftPoints && (
+            {interaction.mode === 'pen' && interaction.draftPoints && (() => {
+              const eff = getEffectiveToolByLayer(toolOptions);
+              const isHl = Boolean(toolOptions.penHighlighter);
+              const col = !isHl && eff.color && activeLayer
+                ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+                : toolOptions.penColor;
+              const sw = !isHl && eff.strokeWidth && activeLayer
+                ? resolveLayerStrokeWidth(activeLayer)
+                : toolOptions.penWidth;
+              const op = !isHl && eff.opacity && activeLayer
+                ? resolveLayerOpacity(activeLayer)
+                : toolOptions.penOpacity;
+              return (
               <svg className="overflow-visible pointer-events-none absolute top-0 left-0" width={1} height={1}>
                 <path
                   d={buildSmoothSvgPath(interaction.draftPoints)}
                   fill="none"
-                  stroke={resolveDisplayStrokeColor(toolOptions.penColor)}
-                  strokeWidth={toolOptions.penWidth}
-                  strokeOpacity={toolOptions.penOpacity}
+                  stroke={resolveDisplayStrokeColor(col)}
+                  strokeWidth={sw}
+                  strokeOpacity={op}
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
               </svg>
-            )}
+              );
+            })()}
             {interaction.mode === 'draw-shape' &&
               interaction.currentWorld &&
               (() => {
@@ -6638,21 +6900,32 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 if (w < 1 && h < 1) return null;
                 const safeW = Math.max(1, w);
                 const safeH = Math.max(1, h);
+                const eff = getEffectiveToolByLayer(toolOptions);
+                const col = eff.color && activeLayer
+                  ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+                  : toolOptions.shapeStrokeColor;
+                const sw = eff.strokeWidth && activeLayer
+                  ? resolveLayerStrokeWidth(activeLayer)
+                  : toolOptions.shapeStrokeWidth;
+                const st = eff.strokeStyle && activeLayer
+                  ? resolveLayerStrokeStyle(activeLayer)
+                  : toolOptions.shapeStrokeStyle;
+                const op = eff.opacity && activeLayer ? resolveLayerOpacity(activeLayer) : 1;
                 return (
                   <svg
                     data-export-ignore="true"
                     shapeRendering="geometricPrecision"
                     className="overflow-visible pointer-events-none absolute top-0 left-0 z-30"
-                    style={{ left: x, top: y }}
+                    style={{ left: x, top: y, opacity: op }}
                     width={safeW}
                     height={safeH}
                     viewBox={`0 0 ${safeW} ${safeH}`}
                   >
                     {renderShapeSvgElement(toolOptions.shapeKind, safeW, safeH, {
-                      strokeColor: resolveDisplayStrokeColor(toolOptions.shapeStrokeColor),
+                      strokeColor: resolveDisplayStrokeColor(col),
                       fillColor: toolOptions.shapeFillColor,
-                      strokeWidth: toolOptions.shapeStrokeWidth,
-                      strokeStyle: toolOptions.shapeStrokeStyle,
+                      strokeWidth: sw,
+                      strokeStyle: st,
                       polygonSides: toolOptions.polygonSides,
                       arcStartAngle: 0,
                       arcEndAngle: 220,
@@ -6703,6 +6976,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           selectedIdSet={selectedIdSet}
           draggingIdSet={draggingIdSet}
           layerMap={layerMap}
+          defaultInk={boardTheme.defaultInk}
           disablePointerEvents={
             activeTool === 'pen' ||
             activeTool === 'eraser' ||
@@ -6770,19 +7044,32 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           onRedo={onRedo}
         />
 
-        {interaction.mode === 'pen' && interaction.draftPoints && (
+        {interaction.mode === 'pen' && interaction.draftPoints && (() => {
+          const eff = getEffectiveToolByLayer(toolOptions);
+          const isHl = Boolean(toolOptions.penHighlighter);
+          const col = !isHl && eff.color && activeLayer
+            ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+            : toolOptions.penColor;
+          const sw = !isHl && eff.strokeWidth && activeLayer
+            ? resolveLayerStrokeWidth(activeLayer)
+            : toolOptions.penWidth;
+          const op = !isHl && eff.opacity && activeLayer
+            ? resolveLayerOpacity(activeLayer)
+            : toolOptions.penOpacity;
+          return (
           <svg className="overflow-visible pointer-events-none absolute top-0 left-0" width={1} height={1}>
             <path
               d={buildSmoothSvgPath(interaction.draftPoints)}
               fill="none"
-              stroke={resolveDisplayStrokeColor(toolOptions.penColor)}
-              strokeWidth={toolOptions.penWidth}
-              strokeOpacity={toolOptions.penOpacity}
+              stroke={resolveDisplayStrokeColor(col)}
+              strokeWidth={sw}
+              strokeOpacity={op}
               strokeLinecap="round"
               strokeLinejoin="round"
             />
           </svg>
-        )}
+          );
+        })()}
 
         {interaction.mode === 'draw-shape' &&
           interaction.currentWorld &&
@@ -6796,21 +7083,32 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             if (w < 1 && h < 1) return null;
             const safeW = Math.max(1, w);
             const safeH = Math.max(1, h);
+            const eff = getEffectiveToolByLayer(toolOptions);
+            const col = eff.color && activeLayer
+              ? resolveLayerDisplayColor(activeLayer, boardTheme.defaultInk)
+              : toolOptions.shapeStrokeColor;
+            const sw = eff.strokeWidth && activeLayer
+              ? resolveLayerStrokeWidth(activeLayer)
+              : toolOptions.shapeStrokeWidth;
+            const st = eff.strokeStyle && activeLayer
+              ? resolveLayerStrokeStyle(activeLayer)
+              : toolOptions.shapeStrokeStyle;
+            const op = eff.opacity && activeLayer ? resolveLayerOpacity(activeLayer) : 1;
             return (
               <svg
                 data-export-ignore="true"
                 shapeRendering="geometricPrecision"
                 className="overflow-visible pointer-events-none absolute top-0 left-0 z-30"
-                style={{ left: x, top: y }}
+                style={{ left: x, top: y, opacity: op }}
                 width={safeW}
                 height={safeH}
                 viewBox={`0 0 ${safeW} ${safeH}`}
               >
                 {renderShapeSvgElement(toolOptions.shapeKind, safeW, safeH, {
-                  strokeColor: resolveDisplayStrokeColor(toolOptions.shapeStrokeColor),
+                  strokeColor: resolveDisplayStrokeColor(col),
                   fillColor: toolOptions.shapeFillColor,
-                  strokeWidth: toolOptions.shapeStrokeWidth,
-                  strokeStyle: toolOptions.shapeStrokeStyle,
+                  strokeWidth: sw,
+                  strokeStyle: st,
                   polygonSides: toolOptions.polygonSides,
                   arcStartAngle: 0,
                   arcEndAngle: 220,
@@ -6931,14 +7229,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             ['sw', 'cursor-nesw-resize', 0, selLocalH],
             ['w', 'cursor-ew-resize', 0, selLocalH / 2],
           ];
-          const visibleResizeDirs = isThinLine
-            ? []
-            : resizePositions.filter(([dir]) => {
-                if (isThinWidth && isThinHeight) return dir === 'se';
-                if (isThinHeight && (dir === 'e' || dir === 'w')) return false;
-                if (isThinWidth && (dir === 'n' || dir === 's')) return false;
-                return true;
-              });
+          const visibleResizeDirs =
+            isThinLine || obj.type === 'table'
+              ? []
+              : resizePositions.filter(([dir]) => {
+                  if (isThinWidth && isThinHeight) return dir === 'se';
+                  if (isThinHeight && (dir === 'e' || dir === 'w')) return false;
+                  if (isThinWidth && (dir === 'n' || dir === 's')) return false;
+                  return true;
+                });
           const resizeWorldPts = visibleResizeDirs.map(([, , lx, ly]) =>
             localToWorld({ x: selLocalX + lx, y: selLocalY + ly }, obj)
           );
@@ -7487,11 +7786,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           resolvedCursor={liveCadCursor}
           toolOptions={toolOptions}
           layerId={board.activeLayerId}
+          activeLayer={activeLayer}
           objects={visibleObjects}
           groups={board.groups ?? []}
           selectedIds={selectedIds}
           livePathArrayDraft={livePathArrayDraft}
           arrayPickMode={arrayPickMode}
+          arrayDrawPathStart={arrayDrawPathStart}
           boardTheme={boardTheme}
           stageSize={stageSize}
           onTrackingError={onTrackingError}
@@ -7599,33 +7900,86 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           </svg>
         )}
 
-        {/* Previsualización de área cerrada para Relleno / Sombreado (Hatch) */}
+        {/* Previsualización en vivo de Relleno / Sombreado (Hatch) por punto interno o selección */}
         {activeTool === 'fill' &&
           interaction.mode === 'none' &&
-          fillPreview?.status === 'closed' &&
-          fillPreview.face && (
-            <svg
-              data-export-ignore="true"
-              className="overflow-visible pointer-events-none absolute top-0 left-0 z-40"
-              width={1}
-              height={1}
-              shapeRendering="geometricPrecision"
-            >
-              <path
-                d={buildPolygonWithHolesSvgPath(
-                  fillPreview.face.polygon,
-                  fillPreview.face.holes
-                )}
-                fillRule="evenodd"
-                fill="var(--ui-accent)"
-                fillOpacity={0.22}
-                stroke="var(--ui-accent)"
-                strokeWidth={2 / Math.max(0.1, board.viewport.zoom)}
-                strokeDasharray={`${6 / Math.max(0.1, board.viewport.zoom)} ${3 / Math.max(0.1, board.viewport.zoom)}`}
-                strokeLinejoin="round"
-              />
-            </svg>
-          )}
+          (() => {
+            const facesToPreview =
+              (toolOptions.fillApplyMode ?? 'point') === 'selection'
+                ? fillSelectionPreviewFaces
+                : fillPreview?.status === 'closed' && fillPreview.face
+                ? [fillPreview.face]
+                : [];
+            if (facesToPreview.length === 0) return null;
+            const liveFillCfg = normalizeFillConfig(
+              toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG
+            );
+            const effMode = liveFillCfg.mode === 'none' ? 'solid' : liveFillCfg.mode;
+            const previewCfg = { ...liveFillCfg, mode: effMode };
+            const rawLayerColor = resolveShapeLayerColor(
+              board.activeLayerId,
+              board.layers,
+              boardTheme.defaultInk
+            );
+            const effLayerColor = resolveDisplayStrokeColor(rawLayerColor);
+            const zoomSafe = Math.max(0.1, board.viewport.zoom);
+            return facesToPreview.map((face, idx) => {
+              const pad = 2;
+              const fx = face.bbox.minX - pad;
+              const fy = face.bbox.minY - pad;
+              const fw = Math.max(10, face.bbox.maxX - face.bbox.minX + pad * 2);
+              const fh = Math.max(10, face.bbox.maxY - face.bbox.minY + pad * 2);
+              const localVerts = face.polygon.map((p) => ({ x: p.x - fx, y: p.y - fy }));
+              const localHoles =
+                face.holes.length > 0
+                  ? face.holes.map((hole) =>
+                      hole.map((p) => ({ x: p.x - fx, y: p.y - fy }))
+                    )
+                  : undefined;
+              return (
+                <React.Fragment key={`fill-preview-${face.id}-${idx}`}>
+                  <svg
+                    data-export-ignore="true"
+                    className="overflow-visible pointer-events-none absolute z-40"
+                    style={{ left: fx, top: fy, width: fw, height: fh }}
+                    viewBox={`0 0 ${fw} ${fh}`}
+                    shapeRendering="geometricPrecision"
+                  >
+                    {renderShapeSvgElement('custom-polygon', fw, fh, {
+                      strokeColor: 'transparent',
+                      fillColor: previewCfg.useLayerColor
+                        ? effLayerColor
+                        : previewCfg.color,
+                      strokeWidth: 0,
+                      strokeStyle: 'solid',
+                      customVertices: localVerts,
+                      customHoles: localHoles,
+                      fillConfig: previewCfg,
+                      layerColor: effLayerColor,
+                      svgUid: `fill-live-preview-${idx}`,
+                    })}
+                  </svg>
+                  <svg
+                    data-export-ignore="true"
+                    className="overflow-visible pointer-events-none absolute top-0 left-0 z-40"
+                    width={1}
+                    height={1}
+                    shapeRendering="geometricPrecision"
+                  >
+                    <path
+                      d={buildPolygonWithHolesSvgPath(face.polygon, face.holes)}
+                      fillRule="evenodd"
+                      fill="none"
+                      stroke="var(--ui-accent)"
+                      strokeWidth={2 / zoomSafe}
+                      strokeDasharray={`${6 / zoomSafe} ${3 / zoomSafe}`}
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </React.Fragment>
+              );
+            });
+          })()}
 
         {/* V1.11.8-11: Capa temporal de guías de alineación durante el arrastre (actualización directa vía refs) */}
         <svg
@@ -7662,6 +8016,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         dragBaseWorld={
           interaction.mode === 'draw-line' || interaction.mode === 'draw-shape'
             ? interaction.startWorld
+            : arrayPickMode === 'path-draw-line' && arrayDrawPathStart
+            ? arrayDrawPathStart
             : interaction.mode === 'drag-line-point' && interaction.initialLinePoints
             ? interaction.linePointRole === 'start'
               ? interaction.initialLinePoints.end
@@ -7683,8 +8039,24 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               ? 'Haz clic en la pizarra para fijar el centro de la matriz polar'
               : arrayPickMode === 'path-base-point'
               ? 'Haz clic en la pizarra (usa RG □ △ ○ ◇) para marcar el punto base de los objetos'
+              : arrayPickMode === 'path-draw-line'
+              ? arrayDrawPathStart
+                ? 'Haz clic en el punto final de la línea de seguimiento (Esc para cancelar)'
+                : 'Haz clic en el punto inicial para trazar la línea de seguimiento en cualquier ángulo'
+              : arrayPickMode === 'select-objects'
+              ? `Haz clic o arrastra para seleccionar elementos · Shift+clic agrega/quita (${selectedIds.length})`
               : 'Haz clic sobre una línea, trazo libre o figura para usarla como camino'}
           </span>
+          {arrayPickMode === 'select-objects' && onFinishArraySelectObjects && (
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={onFinishArraySelectObjects}
+              className="pointer-events-auto h-6 px-2.5 rounded theme-accent-btn font-medium text-[11px]"
+            >
+              Listo ({selectedIds.length})
+            </button>
+          )}
         </div>
       )}
 
@@ -7750,89 +8122,41 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         </div>
       )}
 
-      {/* Barra contextual de herramienta Relleno / Sombreado técnico (adaptada al tema activo) */}
-      {activeTool === 'fill' && !areaExportMode && !arrayPickMode && (() => {
-        const activeFillCfg = normalizeFillConfig(toolOptions.fillOptions ?? DEFAULT_FILL_CONFIG);
-        const setModeQuick = (mode: 'solid' | 'gradient' | 'hatch') => {
-          onUpdateToolOptions?.({
-            fillOptions: {
-              ...activeFillCfg,
-              mode,
-            },
-          });
-        };
-        const showOpenNotice = fillOpenClickNotice || fillPreview?.status === 'open';
-        return (
-          <div
-            data-export-ignore="true"
-            onPointerDown={(e) => e.stopPropagation()}
-            onContextMenu={(e) => e.stopPropagation()}
-            style={{
-              backgroundColor: 'var(--ui-surface)',
-              borderColor: 'var(--ui-border)',
-              color: 'var(--ui-text)',
-            }}
-            className="pointer-events-auto absolute bottom-3 left-1/2 -translate-x-1/2 text-[11px] px-2.5 py-1.5 rounded-xl shadow-lg flex items-center gap-2.5 z-30 border whitespace-nowrap"
-          >
-            <span className="font-semibold flex items-center gap-1.5">
-              <PaintBucket className="w-3.5 h-3.5" style={{ color: 'var(--ui-accent)' }} />
-              <span>Relleno / Sombreado</span>
-            </span>
+      {/* Indicador discreto junto al cursor para la herramienta Relleno / Sombreado (F) */}
+      {activeTool === 'fill' &&
+        !areaExportMode &&
+        !arrayPickMode &&
+        (toolOptions.fillApplyMode ?? 'point') === 'point' &&
+        interaction.mode === 'none' &&
+        fillPreview &&
+        (fillPreview.status === 'closed' || fillOpenClickNotice) && (() => {
+          const sx = fillPreview.worldPt.x * board.viewport.zoom + board.viewport.panX;
+          const sy = fillPreview.worldPt.y * board.viewport.zoom + board.viewport.panY;
+          const left = Math.max(12, Math.min(stageSize.width - 170, sx + 16));
+          const top = Math.max(54, Math.min(stageSize.height - 42, sy + 18));
+          const isClosed = fillPreview.status === 'closed';
+          return (
             <div
+              data-export-ignore="true"
               style={{
-                backgroundColor: 'var(--ui-surface-alt)',
-                borderColor: 'var(--ui-border)',
+                left,
+                top,
+                backgroundColor: 'var(--ui-surface)',
+                borderColor: isClosed ? 'var(--ui-accent)' : 'var(--ui-border)',
+                color: 'var(--ui-text)',
               }}
-              className="flex items-center p-0.5 rounded-lg border gap-0.5"
+              className="pointer-events-none absolute z-40 px-2.5 py-1 rounded-lg border shadow-md text-[11px] font-medium whitespace-nowrap flex items-center gap-1.5"
             >
-              {(
-                [
-                  { id: 'solid', label: 'Sólido' },
-                  { id: 'gradient', label: 'Degradado' },
-                  { id: 'hatch', label: 'Achurado' },
-                ] as const
-              ).map((m) => {
-                const effectiveMode = activeFillCfg.mode === 'none' ? 'solid' : activeFillCfg.mode;
-                const active = effectiveMode === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => setModeQuick(m.id)}
-                    style={
-                      active
-                        ? {
-                            backgroundColor: 'var(--ui-accent)',
-                            color: 'var(--ui-accent-btn-text)',
-                          }
-                        : { color: 'var(--ui-text-muted)' }
-                    }
-                    className="px-2 py-0.5 rounded text-[11px] font-medium transition cursor-pointer"
-                  >
-                    {m.label}
-                  </button>
-                );
-              })}
-            </div>
-            {showOpenNotice ? (
               <span
-                className="text-[11px] font-medium px-2 py-0.5 rounded border"
+                className="w-1.5 h-1.5 rounded-full shrink-0"
                 style={{
-                  borderColor: 'var(--ui-border)',
-                  backgroundColor: 'var(--ui-surface-alt)',
-                  color: 'var(--ui-text-muted)',
+                  backgroundColor: isClosed ? 'var(--ui-accent)' : 'var(--ui-text-muted)',
                 }}
-              >
-                Contorno abierto: no se detectó un área cerrada
-              </span>
-            ) : (
-              <span style={{ color: 'var(--ui-text-muted)' }}>
-                Clic dentro de un área cerrada · Esc o clic derecho para salir
-              </span>
-            )}
-          </div>
-        );
-      })()}
+              />
+              <span>{isClosed ? 'Clic para rellenar' : 'Contorno abierto'}</span>
+            </div>
+          );
+        })()}
 
       {/* Area Export Interactive Crop Overlay */}
       {areaExportMode && (
@@ -7982,6 +8306,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         autoTransparentPanels={autoTransparentPanels}
         cleanWorkMode={cleanWorkMode}
         canPaste={canPaste}
+        layers={board.layers}
+        activeLayerId={board.activeLayerId}
+        isolatedLayerState={board.isolatedLayerState}
+        defaultInk={boardTheme.defaultInk}
         actions={contextActions}
       />
 

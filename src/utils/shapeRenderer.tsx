@@ -277,7 +277,7 @@ function resolveShapeSvgFillPaint(
 
   // Hatch / technical pattern
   const patId = `abaco-hatch-${uid}`;
-  const step = Math.max(4, Math.min(64, cfg.hatchSpacing));
+  const step = Math.max(4, Math.min(80, cfg.hatchSpacing));
   const sw = Math.max(0.5, Math.min(8, cfg.hatchStrokeWidth));
   const angle =
     cfg.hatchPattern === 'horizontal'
@@ -295,6 +295,77 @@ function resolveShapeSvgFillPaint(
         <defs>
           <pattern id={patId} width={step} height={step} patternUnits="userSpaceOnUse">
             <circle cx={step / 2} cy={step / 2} r={r} fill={primaryColor} fillOpacity={opacity} />
+          </pattern>
+        </defs>
+      ),
+    };
+  }
+
+  if (cfg.hatchPattern === 'structural') {
+    const tw = step * 1.5;
+    const th = step;
+    return {
+      fill: `url(#${patId})`,
+      fillOpacity: 1,
+      defs: (
+        <defs>
+          <pattern
+            id={patId}
+            width={tw}
+            height={th}
+            patternUnits="userSpaceOnUse"
+            patternTransform={`rotate(${-cfg.hatchAngle})`}
+          >
+            <line
+              x1={0}
+              y1={0}
+              x2={tw}
+              y2={0}
+              stroke={primaryColor}
+              strokeWidth={sw}
+              strokeOpacity={opacity}
+              strokeLinecap="square"
+            />
+            <line
+              x1={0}
+              y1={th}
+              x2={tw}
+              y2={th}
+              stroke={primaryColor}
+              strokeWidth={sw}
+              strokeOpacity={opacity}
+              strokeLinecap="square"
+            />
+            <line
+              x1={0}
+              y1={0}
+              x2={0}
+              y2={th}
+              stroke={primaryColor}
+              strokeWidth={sw}
+              strokeOpacity={opacity}
+              strokeLinecap="square"
+            />
+            <line
+              x1={tw}
+              y1={0}
+              x2={tw}
+              y2={th}
+              stroke={primaryColor}
+              strokeWidth={sw}
+              strokeOpacity={opacity}
+              strokeLinecap="square"
+            />
+            <line
+              x1={0}
+              y1={th}
+              x2={tw}
+              y2={0}
+              stroke={primaryColor}
+              strokeWidth={sw}
+              strokeOpacity={opacity}
+              strokeLinecap="square"
+            />
           </pattern>
         </defs>
       ),
