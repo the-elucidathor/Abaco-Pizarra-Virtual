@@ -62,12 +62,27 @@ const NAMED_COLORS: Record<string, string> = {
 };
 
 function decodeXmlEntities(raw: string): string {
-  return raw
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+  return raw.replace(
+    /&(#[xX][0-9a-fA-F]+|#[0-9]+|lt|gt|amp|quot|apos);/g,
+    (match, entity: string) => {
+      if (entity === 'lt') return '<';
+      if (entity === 'gt') return '>';
+      if (entity === 'amp') return '&';
+      if (entity === 'quot') return '"';
+      if (entity === 'apos') return "'";
+      const isHex = entity[1] === 'x' || entity[1] === 'X';
+      const codePoint = parseInt(entity.slice(isHex ? 2 : 1), isHex ? 16 : 10);
+      if (
+        !Number.isFinite(codePoint) ||
+        codePoint < 0 ||
+        codePoint > 0x10ffff ||
+        (codePoint >= 0xd800 && codePoint <= 0xdfff)
+      ) {
+        return match;
+      }
+      return String.fromCodePoint(codePoint);
+    }
+  );
 }
 
 function parseAttributes(rawAttrs: string): Record<string, string> {

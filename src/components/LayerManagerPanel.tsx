@@ -198,7 +198,10 @@ export const LayerManagerPanel: React.FC<LayerManagerPanelProps> = ({
   // Sincroniza selección cuando se eliminan capas
   useEffect(() => {
     const valid = new Set(layers.map((l) => l.id));
-    setSelectedLayerIds((prev) => prev.filter((id) => valid.has(id)));
+    setSelectedLayerIds((prev) => {
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
   }, [layers]);
 
   // Cierra popovers flotantes al hacer clic fuera o presionar Escape

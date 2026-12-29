@@ -1,0 +1,157 @@
+Ábaco Pizarra Virtual — Notas de parche v1.11.18
+Fecha: 2026-12-28
+Cierre oficial de versión: Gestor de Archivos, optimizaciones de rendimiento y estabilidad PDF
+=============================================================================================
+
+Bloque 1: Estabilidad, persistencia del árbol y renombrado directo en el Gestor de Archivos
+-------------------------------------------------------------------------------------------
+
+1. Persistencia del estado expandido/compactado del árbol
+---------------------------------------------------------
+- Se agregó almacenamiento persistente (`abaco_pm_tree_state_v1`) para recordar el estado
+  exacto de expansión/colapso de cada carpeta (incluido todo compactado o despliegue parcial),
+  el filtro activo (`Todos`, `Favoritos` o carpeta específica) y la carpeta seleccionada.
+- El estado se restaura de forma síncrona antes del primer renderizado al abrir el Gestor
+  de Archivos o iniciar la aplicación, evitando el destello de "todo expandido".
+- Al crear, editar, guardar o reconciliar proyectos/carpetas se respetan estrictamente los
+  valores `true`/`false` elegidos por el usuario. La búsqueda expande temporalmente ramas
+  coincidentes sin sobrescribir la preferencia guardada.
+
+2. Sincronización estricta de proyectos y pizarras por carpeta (sin datos cruzados)
+-----------------------------------------------------------------------------------
+- Los proyectos se agrupan en una única pasada memoizada (`Map<folderId, ProjectSummary[]>`)
+  por `id` real de carpeta.
+- El proyecto activo (`activeProjectId`) se acota estrictamente al conjunto visible
+  (`filteredProjects`): al seleccionar una carpeta vacía se limpia inmediatamente la
+  selección, la columna central de tableros y la vista previa derecha, evitando que queden
+  visibles tableros o resaltados de otra carpeta/proyecto.
+- Se incorporaron secuenciadores monotónicos para descartar lecturas asíncronas desfasadas
+  al cambiar rápidamente entre carpetas o proyectos, además de estado de carga limpio en la
+  columna central mientras llega un proyecto no cacheado.
+- Se añadieron `key` estables por `activeProjectId` en los paneles de tableros y detalles.
+
+3. Edición de nombres desde clic derecho ("Editar nombre")
+----------------------------------------------------------
+- Se implementó menú contextual (clic derecho) adaptado a los 9 temas mediante variables CSS
+  (`--pm-*` / `--ui-*`) y ajustado a los límites del viewport para:
+  * Carpetas: Editar nombre, Nuevo proyecto aquí, Eliminar carpeta (excepto General).
+  * Proyectos (árbol y Recientes): Abrir proyecto, Editar nombre, Duplicar, Favorito,
+    Eliminar proyecto.
+  * Tableros / pizarras: Abrir tablero, Editar nombre, Duplicar tablero, Eliminar tablero.
+- Edición inline directa en el árbol/lista con `Enter` para confirmar, `Escape` para
+  cancelar (sin cerrar el modal) y guardado seguro al perder foco (`blur`) protegido contra
+  doble envío.
+- Saneamiento de caracteres inválidos en disco (`< > : " / \ | ? *` y caracteres de control),
+  eliminación de puntos/espacios finales y validación contra nombres vacíos o duplicados.
+- Sincronización inmediata en memoria, IndexedDB y servidor local (`PATCH/PUT /api/folders/:id`
+  y `PUT /api/projects/:id`). Si se renombra el proyecto o tablero abierto actualmente, la
+  aplicación se actualiza en vivo mediante `onSyncOpenProject` sin limpiar el historial de
+  deshacer/rehacer ni la hoja activa.
+
+4. Optimización y compatibilidad
+--------------------------------
+- Componentes memoizados (`React.memo`): `PmFolderNode`, `PmProjectRow`, `PmBoardRow`,
+  `PmInlineRenameInput` y `PmContextMenu`.
+- Deduplicación en vuelo de lecturas concurrentes (`listFolders`, `listProjectSummaries`,
+  `listSnapshots`, `loadProject`) e invalidación dirigida en mutaciones.
+- Actualizaciones incrementales en memoria tras crear, renombrar, duplicar, mover o eliminar
+  elementos en lugar de recargas completas redundantes.
+- Se mantienen los 9 temas con variables CSS y `"main": "electron/main.cjs"` en `package.json`.
+
+Bloque 2: Optimizaciones de rendimiento del lienzo (sin cambios visuales ni funcionales)
+----------------------------------------------------------------------------------------
+
+5. Estabilización de callbacks en `src/App.tsx` (Fases 1 y 1B)
+--------------------------------------------------------------
+- **Fase 1:** `handleUpdateObjects` se estabilizó con referencias (`activeBoardRef` y
+  `cadConfigRef`) manteniendo sus dependencias mínimas (`[mutateActiveBoard, pushHistory]`),
+  de modo que el historial utiliza siempre los objetos, grupos, hojas y configuración CAD
+  vigentes incluso ante múltiples actualizaciones seguidas antes del siguiente render.
+- **Fase 1B:** Se estabilizaron con el mismo patrón de refs las 7 callbacks restantes pasadas
+  a `CanvasObjectItem`: `handleTableCopyCells`, `handleTableCutCells`,
+  `handleTablePasteCells`, `handleToggleTableFormatPainter`,
+  `handleTableApplyFormatPainter`, `handlePushTextParagraphsSnapshot` y
+  `handleConvertDocumentToTable`.
+- No se modificaron `mutateActiveBoard` ni el comparador de `React.memo` en
+  `CanvasStageLayers.tsx`.
+
+6. Arrastre fluido de objetos mediante refs y CSS `transform` (`src/components/CanvasStage.tsx`)
+-----------------------------------------------------------------------------------------------
+- Durante `interaction.mode === 'drag-objects'`, el desplazamiento se previsualiza con
+  `dragPreviewRef` y `translate3d(ddx, ddy, 0)` (preservando `rotate(...)` alrededor del centro)
+  sobre los objetos (`[data-canvas-obj-id]`), sus overlays de selección (`[data-sel-obj-id]`)
+  y el marco de grupo (`[data-group-sel-frame="true"]`), eliminando llamadas a
+  `onUpdateObjects` y `setProject` en cada fotograma.
+- Al soltar (`pointerup`), las posiciones finales se confirman una sola vez mediante
+  `applyDragDeltas` (trasladando `x, y` y, en cotas libres/co-seleccionadas, `p1, p2, p3,
+  offsetPt`), generando un único paso en `Ctrl+Z` / `Ctrl+Y` y una única marca de autoguardado.
+- Se conservan sin cambios snap a cuadrícula, OSNAP, guías de alineación, ortho/polar, grupos,
+  y la restauración limpia ante `pointercancel`, `onLostPointerCapture`, `Escape`, `blur` y
+  `visibilitychange` mediante `clearDragTransformPreview()` dentro de `forceResetInteraction`.
+- **Excepciones preservadas en vivo (`onUpdateObjects`):** cotas arrastradas con ancla externa
+  no seleccionada, cotas externas dependientes de un objeto arrastrado y cotas ancladas
+  arrastradas con `snapToGrid` activo, ya que requieren deformar extensiones o recalcular su
+  medida en tiempo real.
+
+7. Estabilización de `filterVisibleObjectsInViewport` (Fase 2)
+--------------------------------------------------------------
+- `src/utils/viewportCulling.ts` incorpora el parámetro opcional `previousVisible` y
+  `hasSameObjectRefs`, reutilizando el arreglo anterior únicamente si coincide en longitud y
+  cada elemento es la misma referencia de objeto (`===`) en el mismo orden (nunca solo por ID).
+- `src/components/CanvasStage.tsx` aísla la caché por pizarra mediante
+  `prevRenderedObjectsRef` (`{ boardId, objects }`), la omite y limpia cuando
+  `exportOrPrintActive` es `true`, y respeta el flag `viewportCulling`.
+- No afecta exportaciones, impresión ni miniaturas (`BoardPreviewCanvas` no usa
+  `filterVisibleObjectsInViewport`), y conserva las actualizaciones de visibilidad, orden,
+  bloqueo, herencia `Por capa` y tema en `StaticObjectsLayer` / `CanvasObjectItem`.
+
+Bloque 3: Estabilidad de React y fidelidad en exportación PDF vectorial
+-----------------------------------------------------------------------
+
+8. Corrección de bucle de renderizado (`Maximum update depth exceeded`)
+-----------------------------------------------------------------------
+- `src/components/modals/ArrayModal.tsx`: referencias estables para callbacks, deduplicación
+  por `payloadKey` y guarda al cambiar de grupo editado.
+- `src/components/nodes/EquationNodeView.tsx`: `onAutoResizeRef` fuera de dependencias y guarda
+  contra oscilaciones repetidas en el redimensionado automático de ecuaciones.
+- `src/components/CanvasStageLayers.tsx`: guardas en `useLayoutEffect` para sincronización de
+  altura y medición ceñida de texto (`onSyncTextHeight`, `onTextTightBoundsMeasured`).
+- `src/components/LayerManagerPanel.tsx`: evita actualizaciones de estado redundantes cuando
+  la selección de capas filtradas no cambia.
+
+9. Decodificación segura de entidades XML en PDF vectorial (`src/utils/svgToPdfVector.ts`)
+------------------------------------------------------------------------------------------
+- `decodeXmlEntities` ahora decodifica en una sola pasada tanto entidades XML nombradas
+  (`&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`) como numéricas decimales y hexadecimales
+  (`&#39;`, `&#x27;`, `&#X27;`, `&#34;`, etc.).
+- Evita la doble decodificación (`&amp;#x27;` permanece como el texto literal `&#x27;`) y
+  protege puntos de código inválidos o sustitutos (`0xd800–0xdfff`).
+- Verificado con caracteres `' " < > &` en salidas tipo `renderToStaticMarkup` → `renderSvgToPdf`
+  y en el PDF del manual de usuario (`buildUserManualPdf`: 15 páginas, 17 ilustraciones SVG,
+  332 llamadas a `doc.text`, 0 entidades XML sin decodificar).
+- Se retiró por completo la instrumentación temporal de medición de tiempos de exportación PDF
+  en `src/utils/pdfVectorExporter.ts` y `src/utils/exportEngine.ts`.
+
+Lista de verificación final de cierre — v1.11.18
+------------------------------------------------
+[x] Bloque 1: Persistencia del árbol de carpetas, aislamiento estricto por carpeta y renombrado
+    inline desde clic derecho operativos en los 9 temas.
+[x] Bloque 2 (Fase 1 y 1B): `handleUpdateObjects` y las 7 callbacks de tabla/texto/documento
+    estabilizadas con refs sin alterar `React.memo` ni `mutateActiveBoard`.
+[x] Bloque 2 (`drag-objects`): Vista previa con CSS `translate3d`, confirmación única al soltar,
+    cancelación limpia y 3 excepciones de cotas asociativas conservadas en vivo.
+[x] Bloque 2 (Fase 2): `filterVisibleObjectsInViewport` reutiliza el arreglo previo solo con
+    igual longitud y referencias exactas (`===`), aislado por `board.id` y fuera de exportación.
+[x] Bloque 3: Resuelto `Maximum update depth exceeded` en `ArrayModal`, `EquationNodeView`,
+    `CanvasStageLayers` y `LayerManagerPanel`.
+[x] Bloque 3: `decodeXmlEntities` decodifica entidades decimales/hexadecimales en una sola
+    pasada sin doble decodificación; manual PDF verificado (15 páginas, 0 entidades residuales).
+[x] Retirada la medición temporal de exportación PDF de `pdfVectorExporter.ts` y
+    `exportEngine.ts` (verificado sin residuos).
+[x] Compilación (`vite build`) y verificación de tipos (`tsc --noEmit`) sin errores.
+[x] `package.json` mantiene `"version": "1.11.18"` y `"main": "electron/main.cjs"`;
+    `src/version.ts` mantiene `APP_VERSION = '1.11.18'`.
+[x] Compatibilidad preservada con archivos `.pizarra`, proyectos existentes y los 9 temas.
+[ ] Pendiente de validación manual en navegador / Electron (fluidez percibida en pizarras densas,
+    arrastre con `Escape`/`pointercancel`/`blur`, cotas y exportación PDF real con `' " < > &`).
+

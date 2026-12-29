@@ -484,10 +484,17 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
     // V1.11.10-2 / V1.11.15: Mide límites ceñidos y sincroniza la altura real del cuadro de texto con su contenido
     const textTightKey =
       obj.type === 'text' && !isEditingText ? buildTextTightMeasureKey(obj, katexReady) : '';
+    const lastTextHeightSyncRef = React.useRef<{
+      key: string;
+      lastH: number;
+      count: number;
+    } | null>(null);
+    const lastTightNotifyKeyRef = React.useRef<string>('');
     React.useLayoutEffect(() => {
       if (obj.type !== 'text' || isEditingText || isDragging) return;
       const host = itemRef.current;
       if (!host) return;
+      const syncKey = `${obj.id}|${textTightKey}`;
       const measureEl = host.querySelector<HTMLElement>('[data-rt-content-measure="true"]');
       if (measureEl && !locked && onSyncTextHeight) {
         const measuredH = Math.max(28, Math.ceil(measureEl.offsetHeight));
@@ -495,7 +502,18 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
           Number.isFinite(measuredH) &&
           Math.abs(measuredH - (Number.isFinite(obj.height) ? obj.height : 0)) > 1
         ) {
-          onSyncTextHeight(obj.id, measuredH);
+          const prevSync = lastTextHeightSyncRef.current;
+          const shouldSkip =
+            prevSync &&
+            prevSync.key === syncKey &&
+            (prevSync.lastH === measuredH || prevSync.count >= 2);
+          if (!shouldSkip) {
+            lastTextHeightSyncRef.current =
+              prevSync && prevSync.key === syncKey
+                ? { key: syncKey, lastH: measuredH, count: prevSync.count + 1 }
+                : { key: syncKey, lastH: measuredH, count: 1 };
+            onSyncTextHeight(obj.id, measuredH);
+          }
         }
       }
       const curZoom = measureZoomRef?.current ?? 1;
@@ -504,7 +522,11 @@ const CanvasObjectItem = React.memo<CanvasObjectItemProps>(
       if (measured) {
         setCachedTextTightLocalBox(obj, measured, katexReady);
         if (isSelected && !tightLocalBoxesEqual(prev, measured)) {
-          onTextTightBoundsMeasured?.();
+          const notifyKey = `${syncKey}|${Math.round(curZoom * 100)}|${Math.round(measured.x)},${Math.round(measured.y)},${Math.round(measured.width)}x${Math.round(measured.height)}`;
+          if (lastTightNotifyKeyRef.current !== notifyKey) {
+            lastTightNotifyKeyRef.current = notifyKey;
+            onTextTightBoundsMeasured?.();
+          }
         }
       }
     }, [

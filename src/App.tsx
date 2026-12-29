@@ -841,6 +841,16 @@ export default function App() {
   // V1.11.10-1: Referencia vigente del tablero activo, IDs recién creados y snapshots previos a edición para confirmar 1 paso al cerrar
   const activeBoardRef = useRef<Board>(activeBoard);
   activeBoardRef.current = activeBoard;
+  const cadConfigRef = useRef<CadDraftingConfig>(cadConfig);
+  cadConfigRef.current = cadConfig;
+  const toolOptionsRef = useRef<ToolOptions>(toolOptions);
+  toolOptionsRef.current = toolOptions;
+  const editingTableCellRef = useRef(editingTableCell);
+  editingTableCellRef.current = editingTableCell;
+  const selectedTableCellsByTableIdRef = useRef(selectedTableCellsByTableId);
+  selectedTableCellsByTableIdRef.current = selectedTableCellsByTableId;
+  const tableFormatPainterRef = useRef<TableCellFormatSnapshot | null>(tableFormatPainter);
+  tableFormatPainterRef.current = tableFormatPainter;
   const newlyCreatedObjectIdsRef = useRef<Set<string>>(new Set());
   const equationEditSnapRef = useRef<{
     id: string;
@@ -871,6 +881,8 @@ export default function App() {
     const selectedSet = new Set(selectedIds);
     return activeBoard.objects.filter((o) => selectedSet.has(o.id));
   }, [activeBoard.objects, selectedIds]);
+  const selectedObjectsRef = useRef<CanvasObject[]>(selectedObjects);
+  selectedObjectsRef.current = selectedObjects;
 
   const selectedFillObjects = useMemo(() => {
     if (activeTool === 'fill' || selectedObjects.length === 0) return [];
@@ -1462,18 +1474,20 @@ export default function App() {
     (ids: string[], updater: (obj: CanvasObject) => CanvasObject, recordHistory = true) => {
       if (ids.length === 0) return;
       if (recordHistory) {
-        pushHistory(activeBoard.objects, activeBoard.groups);
+        const currentBoard = activeBoardRef.current;
+        pushHistory(currentBoard.objects, currentBoard.groups, currentBoard.sheets);
       }
       const idSet = new Set(ids);
+      const currentCadConfig = cadConfigRef.current;
       mutateActiveBoard((b) => ({
         ...b,
         objects: recomputeAssociativeDimensions(
           b.objects.map((o) => (idSet.has(o.id) ? updater(o) : o)),
-          cadConfig
+          currentCadConfig
         ),
       }));
     },
-    [activeBoard.objects, activeBoard.groups, cadConfig, mutateActiveBoard, pushHistory]
+    [mutateActiveBoard, pushHistory]
   );
 
   const pushTableSelectionSync = useCallback((tableId: string, cells: TableCellCoord[]) => {
@@ -1487,7 +1501,7 @@ export default function App() {
 
   const handleTableCopyCells = useCallback(
     (tableId: string, coords: TableCellCoord[]) => {
-      const tbl = activeBoard.objects.find(
+      const tbl = activeBoardRef.current.objects.find(
         (o): o is TableObject => o.id === tableId && o.type === 'table'
       );
       if (!tbl || coords.length === 0) return;
@@ -1500,12 +1514,12 @@ export default function App() {
         void navigator.clipboard.writeText(clip.tsv).catch(() => {});
       }
     },
-    [activeBoard.objects]
+    []
   );
 
   const handleTableCutCells = useCallback(
     (tableId: string, coords: TableCellCoord[]) => {
-      const tbl = activeBoard.objects.find(
+      const tbl = activeBoardRef.current.objects.find(
         (o): o is TableObject => o.id === tableId && o.type === 'table'
       );
       if (!tbl || coords.length === 0) return;
@@ -1523,14 +1537,14 @@ export default function App() {
         true
       );
     },
-    [activeBoard.objects, handleUpdateObjects]
+    [handleUpdateObjects]
   );
 
   const handleTablePasteCells = useCallback(
     (tableId: string, target: TableCellCoord) => {
       const clip = tableCellClipboardRef.current?.data;
       if (!clip) return;
-      const tbl = activeBoard.objects.find(
+      const tbl = activeBoardRef.current.objects.find(
         (o): o is TableObject => o.id === tableId && o.type === 'table'
       );
       if (!tbl) return;
@@ -1540,38 +1554,53 @@ export default function App() {
         pushTableSelectionSync(tableId, res.pastedCoords);
       }
     },
-    [activeBoard.objects, handleUpdateObjects, pushTableSelectionSync]
+    [handleUpdateObjects, pushTableSelectionSync]
   );
 
   const handleToggleTableFormatPainter = useCallback(() => {
-    setTableFormatPainter((prev) => {
-      if (prev) return null;
-      const selTbl =
-        selectedObjects.length === 1 && selectedObjects[0].type === 'table'
-          ? (selectedObjects[0] as TableObject)
-          : null;
-      if (!selTbl) return null;
-      const coords = selectedTableCellsByTableId[selTbl.id] || [];
-      const pt =
-        editingTableCell?.objectId === selTbl.id
-          ? { r: editingTableCell.r, c: editingTableCell.c }
-          : coords[0] || { r: 0, c: 0 };
-      return captureCellFormatSnapshot(selTbl, pt);
-    });
-  }, [selectedObjects, selectedTableCellsByTableId, editingTableCell]);
+    if (tableFormatPainterRef.current) {
+      tableFormatPainterRef.current = null;
+      setTableFormatPainter(null);
+      return;
+    }
+    const currentSelectedObjects = selectedObjectsRef.current;
+    const selTbl =
+      currentSelectedObjects.length === 1 && currentSelectedObjects[0].type === 'table'
+        ? (currentSelectedObjects[0] as TableObject)
+        : null;
+    if (!selTbl) {
+      tableFormatPainterRef.current = null;
+      setTableFormatPainter(null);
+      return;
+    }
+    const latestTbl =
+      activeBoardRef.current.objects.find(
+        (o): o is TableObject => o.id === selTbl.id && o.type === 'table'
+      ) ?? selTbl;
+    const coords = selectedTableCellsByTableIdRef.current[latestTbl.id] || [];
+    const curEditCell = editingTableCellRef.current;
+    const pt =
+      curEditCell?.objectId === latestTbl.id
+        ? { r: curEditCell.r, c: curEditCell.c }
+        : coords[0] || { r: 0, c: 0 };
+    const nextSnap = captureCellFormatSnapshot(latestTbl, pt);
+    tableFormatPainterRef.current = nextSnap;
+    setTableFormatPainter(nextSnap);
+  }, []);
 
   const handleTableApplyFormatPainter = useCallback(
     (tableId: string, coords: TableCellCoord[]) => {
-      const snap = tableFormatPainter;
+      const snap = tableFormatPainterRef.current;
       if (!snap || coords.length === 0) return;
       handleUpdateObjects(
         [tableId],
         (o) => applyCellFormatSnapshot(o as TableObject, coords, snap),
         true
       );
+      tableFormatPainterRef.current = null;
       setTableFormatPainter(null);
     },
-    [tableFormatPainter, handleUpdateObjects]
+    [handleUpdateObjects]
   );
 
   const handleDeleteObjects = useCallback(
@@ -1644,17 +1673,18 @@ export default function App() {
     (objId: string, snapshotParagraphs: TextObject['paragraphs']) => {
       try {
         if (!snapshotParagraphs) return;
-        const snapObjs = activeBoard.objects.map((o) =>
+        const currentBoard = activeBoardRef.current;
+        const snapObjs = currentBoard.objects.map((o) =>
           o.id === objId && o.type === 'text'
             ? syncTextObjectFromParagraphs(o, snapshotParagraphs)
             : o
         );
-        pushHistory(snapObjs, activeBoard.groups);
+        pushHistory(snapObjs, currentBoard.groups, currentBoard.sheets);
       } catch {
         // noop
       }
     },
-    [activeBoard.objects, activeBoard.groups, pushHistory]
+    [pushHistory]
   );
 
   // Repara un cuadro de texto dañado de forma aislada sin perder el resto del tablero
@@ -4584,6 +4614,8 @@ export default function App() {
           o.id === docId && o.type === 'document' && o.docKind === 'xlsx'
       );
       if (!doc || doc.locked || doc.isReferenceBackground) return;
+      const textColor = toolOptionsRef.current.textColor;
+      const defaultSpellcheckLang = settingsRef.current.spellcheckDefaultLang;
       try {
         const { createTableObjectFromDocumentSheet } = await import('./utils/documentImporter');
         const maxZ = board.objects.reduce((m, o) => Math.max(m, o.zIndex), 0) + 1;
@@ -4594,22 +4626,23 @@ export default function App() {
           {
             fontFamily: 'times',
             fontSize: 10,
-            color: toolOptions.textColor,
-            lang: getRememberedTextLang(settings.spellcheckDefaultLang),
+            color: textColor,
+            lang: getRememberedTextLang(defaultSpellcheckLang),
           }
         );
         const curBoard = activeBoardRef.current;
         if (!curBoard.objects.some((o) => o.id === docId)) return;
+        const currentCadConfig = cadConfigRef.current;
         handleSetEditingTextId(null);
         handleSetEditingEquationId(null);
         setEditingDimensionId(null);
         handleSetEditingTableCell(null, null);
-        pushHistory(curBoard.objects, curBoard.groups);
+        pushHistory(curBoard.objects, curBoard.groups, curBoard.sheets);
         mutateActiveBoard((b) => ({
           ...b,
           objects: recomputeAssociativeDimensions(
             b.objects.map((o) => (o.id === docId ? table : o)),
-            cadConfig
+            currentCadConfig
           ),
         }));
         setSelectedIds([table.id]);
@@ -4623,14 +4656,11 @@ export default function App() {
       }
     },
     [
-      cadConfig,
       handleSetEditingEquationId,
       handleSetEditingTableCell,
       handleSetEditingTextId,
       mutateActiveBoard,
       pushHistory,
-      settings.spellcheckDefaultLang,
-      toolOptions.textColor,
     ]
   );
 
@@ -8425,6 +8455,13 @@ export default function App() {
               viewportDirtyRef.current = false;
               clearScheduledAutosave();
               clearScheduledViewportPersist();
+              setSaveStatus('saved');
+              setLastSavedAt(validated.updatedAt);
+            }}
+            onSyncOpenProject={(updated) => {
+              const validated = applyProjectValidation(updated);
+              setProject((prev) => (prev.id === validated.id ? validated : prev));
+              dirtyRef.current = false;
               setSaveStatus('saved');
               setLastSavedAt(validated.updatedAt);
             }}

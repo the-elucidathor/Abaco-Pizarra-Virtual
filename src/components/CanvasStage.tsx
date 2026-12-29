@@ -781,6 +781,14 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   // V1.11.8-7b: Identificadores en arrastre sin provocar setState por cada frame de pointermove
   const draggingIdsRef = useRef<Set<string> | null>(null);
   const [draggingIdSet, setDraggingIdSet] = useState<Set<string> | null>(null);
+  const dragPreviewRef = useRef<{
+    usesTransformPreview: boolean;
+    nodes: Map<string, { el: HTMLElement; baseTransform: string; baseWillChange: string }>;
+    groupEl: HTMLElement | null;
+    groupBaseTransform: string;
+    groupBaseWillChange: string;
+    deltas: Map<string, { dx: number; dy: number }>;
+  } | null>(null);
   const preTransformSnapshotRef = useRef<CanvasObject[] | null>(null);
   const resizeTextMinHeightRef = useRef<number>(36);
   const hoverRefSegmentRef = useRef<[Point2D, Point2D] | null>(null);
@@ -960,6 +968,22 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const interactionModeRef = useRef<InteractionState['mode']>('none');
   interactionModeRef.current = interaction.mode;
 
+  const clearDragTransformPreview = useCallback(() => {
+    const preview = dragPreviewRef.current;
+    if (!preview) return;
+    for (const entry of preview.nodes.values()) {
+      if (entry.el.isConnected) {
+        entry.el.style.transform = entry.baseTransform;
+        entry.el.style.willChange = entry.baseWillChange;
+      }
+    }
+    if (preview.groupEl && preview.groupEl.isConnected) {
+      preview.groupEl.style.transform = preview.groupBaseTransform;
+      preview.groupEl.style.willChange = preview.groupBaseWillChange;
+    }
+    dragPreviewRef.current = null;
+  }, []);
+
   const forceResetInteraction = useCallback(() => {
     try {
       releaseCapturedPointer();
@@ -971,6 +995,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       pendingPenSamplesRef.current = [];
       clearAcquireDwellTimer();
       clearDragAlignmentGuides();
+      clearDragTransformPreview();
       snapHysteresisRef.current = {};
       preTransformSnapshotRef.current = null;
       dragVertexLatestRef.current = null;
@@ -1005,7 +1030,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     } catch {
       // fallback silencioso
     }
-  }, [clearDragAlignmentGuides, releaseCapturedPointer]);
+  }, [clearDragAlignmentGuides, clearDragTransformPreview, releaseCapturedPointer]);
 
   // Geometría y ajustes normalizados de hoja fija y marco (protegido contra datos incompletos)
   const fixedPage = isFixedSizeBoard(board)
@@ -1553,27 +1578,37 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     return pinned;
   }, [selectedIds, editingTextId, editingEquationId, editingDimensionId, editingTableId]);
 
-  const renderedObjects = useMemo(
-    () =>
-      filterVisibleObjectsInViewport(
-        visibleObjects,
-        board.viewport,
-        stageSize.width,
-        stageSize.height,
-        pinnedVisibleIds,
-        exportOrPrintActive
-      ),
-    [
+  const prevRenderedObjectsRef = useRef<{ boardId: string; objects: CanvasObject[] } | null>(null);
+
+  const renderedObjects = useMemo(() => {
+    const previousForBoard =
+      !exportOrPrintActive && prevRenderedObjectsRef.current?.boardId === board.id
+        ? prevRenderedObjectsRef.current.objects
+        : undefined;
+    const next = filterVisibleObjectsInViewport(
       visibleObjects,
-      board.viewport.panX,
-      board.viewport.panY,
-      board.viewport.zoom,
+      board.viewport,
       stageSize.width,
       stageSize.height,
       pinnedVisibleIds,
       exportOrPrintActive,
-    ]
-  );
+      previousForBoard
+    );
+    prevRenderedObjectsRef.current = exportOrPrintActive
+      ? null
+      : { boardId: board.id, objects: next };
+    return next;
+  }, [
+    board.id,
+    visibleObjects,
+    board.viewport.panX,
+    board.viewport.panY,
+    board.viewport.zoom,
+    stageSize.width,
+    stageSize.height,
+    pinnedVisibleIds,
+    exportOrPrintActive,
+  ]);
 
   useEffect(() => {
     setPerfCounts(visibleObjects.length, renderedObjects.length);
@@ -2881,6 +2916,104 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         } else {
           guideSvg.style.display = 'none';
         }
+      }
+
+      const dragPreview = dragPreviewRef.current;
+      if (dragPreview && dragPreview.usesTransformPreview) {
+        const stageEl = stageRef.current;
+        const escapeAttr = (val: string) =>
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(val)
+            : val.replace(/["\\]/g, '\\$&');
+        let initMinX = Infinity;
+        let initMinY = Infinity;
+        let movedMinX = Infinity;
+        let movedMinY = Infinity;
+
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          const init = interaction.initialObjects[id];
+          if (!init) continue;
+          const nx =
+            useResolvedDelta || !board.snapToGrid
+              ? init.x + dx
+              : snapValue(init.x + dx, gSize, true, snapOffsetX);
+          const ny =
+            useResolvedDelta || !board.snapToGrid
+              ? init.y + dy
+              : snapValue(init.y + dy, gSize, true, getSnapOffsetYForWorld(init.y + dy));
+          const ddx = nx - init.x;
+          const ddy = ny - init.y;
+          dragPreview.deltas.set(id, { dx: ddx, dy: ddy });
+
+          if (init.x < initMinX) initMinX = init.x;
+          if (init.y < initMinY) initMinY = init.y;
+          if (nx < movedMinX) movedMinX = nx;
+          if (ny < movedMinY) movedMinY = ny;
+
+          if (stageEl) {
+            const escapedId = escapeAttr(id);
+            const objKey = `obj:${id}`;
+            let objEntry = dragPreview.nodes.get(objKey);
+            if (!objEntry || !objEntry.el.isConnected) {
+              const el = stageEl.querySelector<HTMLElement>(`[data-canvas-obj-id="${escapedId}"]`);
+              if (el) {
+                objEntry = {
+                  el,
+                  baseTransform: el.style.transform || '',
+                  baseWillChange: el.style.willChange || '',
+                };
+                el.style.willChange = 'transform';
+                dragPreview.nodes.set(objKey, objEntry);
+              }
+            }
+            if (objEntry) {
+              objEntry.el.style.transform = objEntry.baseTransform
+                ? `translate3d(${ddx}px, ${ddy}px, 0) ${objEntry.baseTransform}`
+                : `translate3d(${ddx}px, ${ddy}px, 0)`;
+            }
+
+            const selKey = `sel:${id}`;
+            let selEntry = dragPreview.nodes.get(selKey);
+            if (!selEntry || !selEntry.el.isConnected) {
+              const selEl = stageEl.querySelector<HTMLElement>(`[data-sel-obj-id="${escapedId}"]`);
+              if (selEl) {
+                selEntry = {
+                  el: selEl,
+                  baseTransform: selEl.style.transform || '',
+                  baseWillChange: selEl.style.willChange || '',
+                };
+                selEl.style.willChange = 'transform';
+                dragPreview.nodes.set(selKey, selEntry);
+              }
+            }
+            if (selEntry) {
+              selEntry.el.style.transform = selEntry.baseTransform
+                ? `translate3d(${ddx}px, ${ddy}px, 0) ${selEntry.baseTransform}`
+                : `translate3d(${ddx}px, ${ddy}px, 0)`;
+            }
+          }
+        }
+
+        if (ids.length > 1 && stageEl && Number.isFinite(initMinX) && Number.isFinite(movedMinX)) {
+          if (!dragPreview.groupEl || !dragPreview.groupEl.isConnected) {
+            const grpEl = stageEl.querySelector<HTMLElement>('[data-group-sel-frame="true"]');
+            if (grpEl) {
+              dragPreview.groupEl = grpEl;
+              dragPreview.groupBaseTransform = grpEl.style.transform || '';
+              dragPreview.groupBaseWillChange = grpEl.style.willChange || '';
+              grpEl.style.willChange = 'transform';
+            }
+          }
+          if (dragPreview.groupEl) {
+            const gdx = movedMinX - initMinX;
+            const gdy = movedMinY - initMinY;
+            dragPreview.groupEl.style.transform = dragPreview.groupBaseTransform
+              ? `translate3d(${gdx}px, ${gdy}px, 0) ${dragPreview.groupBaseTransform}`
+              : `translate3d(${gdx}px, ${gdy}px, 0)`;
+          }
+        }
+        return;
       }
 
       onUpdateObjects(
@@ -4295,6 +4428,41 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         }
       }
 
+      const dragPreview = dragPreviewRef.current;
+      const finalDragDeltas =
+        interaction.mode === 'drag-objects' &&
+        hasMovedRef.current &&
+        dragPreview &&
+        dragPreview.usesTransformPreview &&
+        dragPreview.deltas.size > 0
+          ? new Map(dragPreview.deltas)
+          : null;
+      const dragInitSnapshot = finalDragDeltas ? interaction.initialObjects : undefined;
+      const applyDragDeltas = (obj: CanvasObject): CanvasObject => {
+        if (!finalDragDeltas || !dragInitSnapshot) return obj;
+        const delta = finalDragDeltas.get(obj.id);
+        const init = dragInitSnapshot[obj.id];
+        if (!delta || !init) return obj;
+        const nx = init.x + delta.dx;
+        const ny = init.y + delta.dy;
+        if (obj.type === 'dimension' && init.p1 && init.p2 && init.offsetPt) {
+          return {
+            ...obj,
+            x: nx,
+            y: ny,
+            p1: { x: init.p1.x + delta.dx, y: init.p1.y + delta.dy },
+            p2: { x: init.p2.x + delta.dx, y: init.p2.y + delta.dy },
+            p3: init.p3 ? { x: init.p3.x + delta.dx, y: init.p3.y + delta.dy } : undefined,
+            offsetPt: { x: init.offsetPt.x + delta.dx, y: init.offsetPt.y + delta.dy },
+          };
+        }
+        return {
+          ...obj,
+          x: nx,
+          y: ny,
+        };
+      };
+
       if (preSnap && onPushHistorySnapshot) {
         onPushHistorySnapshot(preSnap);
         if (closedPolylineVerts && closedPolylineVerts.length >= 3 && interaction.targetId) {
@@ -4311,7 +4479,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             false
           );
         } else {
-          onUpdateObjects(ids, (o) => o, false);
+          onUpdateObjects(ids, applyDragDeltas, false);
         }
       } else if (closedPolylineVerts && closedPolylineVerts.length >= 3 && interaction.targetId) {
         onUpdateObjects(
@@ -4327,10 +4495,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           true
         );
       } else {
-        onUpdateObjects(ids, (o) => o, true);
+        onUpdateObjects(ids, applyDragDeltas, true);
       }
     }
 
+    clearDragTransformPreview();
     preTransformSnapshotRef.current = null;
     dragVertexLatestRef.current = null;
     if (draggingIdsRef.current) {
@@ -4609,6 +4778,37 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         dragGuideSessionRef.current = null;
       }
     }
+
+    // Cotas ancladas a objetos externos o cotas externas dependientes de un objeto movido requieren recálculo/deformación en vivo
+    const hasExternalAnchoredDraggedDim = draggedObjs.some(
+      (o) => o.type === 'dimension' && Boolean(initialObjects[o.id]?.dimAnchoredExternal)
+    );
+    const hasExternalDependentDim = board.objects.some(
+      (o) =>
+        o.type === 'dimension' &&
+        !nextSelectedSet.has(o.id) &&
+        ((o.anchor1 && nextSelectedSet.has(o.anchor1.objectId)) ||
+          (o.anchor2 && nextSelectedSet.has(o.anchor2.objectId)) ||
+          (o.anchor3 && nextSelectedSet.has(o.anchor3.objectId)))
+    );
+    const hasDraggedAnchoredDimWithGridSnap =
+      board.snapToGrid &&
+      draggedObjs.some(
+        (o) => o.type === 'dimension' && Boolean(o.anchor1 || o.anchor2 || o.anchor3)
+      );
+    const usesTransformPreview =
+      !hasExternalAnchoredDraggedDim &&
+      !hasExternalDependentDim &&
+      !hasDraggedAnchoredDimWithGridSnap;
+    clearDragTransformPreview();
+    dragPreviewRef.current = {
+      usesTransformPreview,
+      nodes: new Map(),
+      groupEl: null,
+      groupBaseTransform: '',
+      groupBaseWillChange: '',
+      deltas: new Map(),
+    };
 
     preTransformSnapshotRef.current = captureBoardHistorySnapshot(
       board.objects,
@@ -7245,6 +7445,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           return (
             <div
               key={`sel-${obj.id}`}
+              data-sel-obj-id={obj.id}
               data-export-ignore="true"
               style={{
                 position: 'absolute',
@@ -7701,6 +7902,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             return (
               <div
                 key="group-selection-frame"
+                data-group-sel-frame="true"
                 data-export-ignore="true"
                 style={{
                   position: 'absolute',

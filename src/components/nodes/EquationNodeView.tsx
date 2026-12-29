@@ -261,11 +261,20 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
     }
   }, [obj.latex, isEditing, cursor, selection, katexReady]);
 
+  const onAutoResizeRef = useRef(onAutoResize);
+  onAutoResizeRef.current = onAutoResize;
+  const lastAutoResizeRef = useRef<{
+    key: string;
+    lastW: number;
+    lastH: number;
+    count: number;
+  } | null>(null);
+
   // V1.11.9-4 / V1.11.17: Recalcula dimensiones reales del contenedor KaTeX tanto en vista como en edición sin desplazar el origen (x, y)
   useLayoutEffect(() => {
     const el = katexWrapRef.current;
     const rootEl = rootRef.current;
-    if (!el || !rootEl || !onAutoResize) return;
+    if (!el || !rootEl || !onAutoResizeRef.current) return;
 
     const ssRaw = !isEditing
       ? window.getComputedStyle(el).getPropertyValue('--abaco-eq-ss')
@@ -330,9 +339,29 @@ export const EquationNodeView = React.memo(React.forwardRef<EquationNodeEditorHa
     const neededW = Math.min(MAX_EQ_WIDTH, Math.max(MIN_EQ_WIDTH, rawW));
     const neededH = Math.min(MAX_EQ_HEIGHT, Math.max(MIN_EQ_HEIGHT, rawH));
     if (Math.abs(neededW - obj.width) > 1 || Math.abs(neededH - obj.height) > 1) {
-      onAutoResize(neededW, neededH);
+      const key = `${obj.id}|${html}|${isEditing ? 1 : 0}|${obj.fontSize}|${obj.rotation || 0}|${katexReady ? 1 : 0}`;
+      const prevEmit = lastAutoResizeRef.current;
+      if (prevEmit && prevEmit.key === key) {
+        if ((prevEmit.lastW === neededW && prevEmit.lastH === neededH) || prevEmit.count >= 2) {
+          return;
+        }
+        lastAutoResizeRef.current = {
+          key,
+          lastW: neededW,
+          lastH: neededH,
+          count: prevEmit.count + 1,
+        };
+      } else {
+        lastAutoResizeRef.current = {
+          key,
+          lastW: neededW,
+          lastH: neededH,
+          count: 1,
+        };
+      }
+      onAutoResizeRef.current(neededW, neededH);
     }
-  }, [html, isEditing, obj.fontSize, obj.width, obj.height, obj.rotation, katexReady, onAutoResize]);
+  }, [obj.id, html, isEditing, obj.fontSize, obj.width, obj.height, obj.rotation, katexReady]);
 
   // V1.11.8-7d / V1.11.16: Resuelve punto del AST bajo coordenadas de puntero para clic y arrastre bidireccional
   const resolveAtomPoint = useCallback(

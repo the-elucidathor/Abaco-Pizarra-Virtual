@@ -24,7 +24,111 @@ const RECENT_PROJECTS_KEY = 'abaco_recent_projects_v1';
 const LAST_BACKUP_AT_KEY = 'abaco_last_backup_at_v1';
 const VIEWPORT_CACHE_KEY = 'abaco_viewport_cache_v1';
 const CUSTOM_BLOCKS_FALLBACK_KEY = 'abaco_custom_blocks_v1';
+const PM_TREE_STATE_KEY = 'abaco_pm_tree_state_v1';
 const MAX_CACHED_VIEWPORT_PROJECTS = 50;
+
+export type ProjectManagerViewFilter = 'all' | 'favorites' | 'folder';
+
+export interface ProjectManagerTreeState {
+  expandedFolders: Record<string, boolean>;
+  viewFilter: ProjectManagerViewFilter;
+  activeFolderFilterId: string;
+}
+
+const DEFAULT_PM_TREE_STATE: ProjectManagerTreeState = {
+  expandedFolders: {},
+  viewFilter: 'all',
+  activeFolderFilterId: 'general',
+};
+
+export function sanitizeFileSystemDisplayName(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/g, '')
+    .trim();
+}
+
+export function loadProjectManagerTreeState(): ProjectManagerTreeState {
+  try {
+    const raw = localStorage.getItem(PM_TREE_STATE_KEY);
+    if (!raw) return { ...DEFAULT_PM_TREE_STATE, expandedFolders: {} };
+    const parsed = JSON.parse(raw) as Partial<ProjectManagerTreeState> | null;
+    if (!parsed || typeof parsed !== 'object') {
+      return { ...DEFAULT_PM_TREE_STATE, expandedFolders: {} };
+    }
+    const expandedFolders: Record<string, boolean> = {};
+    if (parsed.expandedFolders && typeof parsed.expandedFolders === 'object') {
+      for (const [key, val] of Object.entries(parsed.expandedFolders)) {
+        if (typeof key === 'string' && key.trim() && typeof val === 'boolean') {
+          expandedFolders[key] = val;
+        }
+      }
+    }
+    const viewFilter: ProjectManagerViewFilter =
+      parsed.viewFilter === 'favorites' || parsed.viewFilter === 'folder'
+        ? parsed.viewFilter
+        : 'all';
+    const activeFolderFilterId =
+      typeof parsed.activeFolderFilterId === 'string' && parsed.activeFolderFilterId.trim()
+        ? parsed.activeFolderFilterId.trim()
+        : 'general';
+    return {
+      expandedFolders,
+      viewFilter,
+      activeFolderFilterId,
+    };
+  } catch {
+    return { ...DEFAULT_PM_TREE_STATE, expandedFolders: {} };
+  }
+}
+
+export function saveProjectManagerTreeState(state: ProjectManagerTreeState): void {
+  try {
+    const sanitizedExpanded: Record<string, boolean> = {};
+    for (const [key, val] of Object.entries(state.expandedFolders || {})) {
+      if (typeof key === 'string' && key.trim() && typeof val === 'boolean') {
+        sanitizedExpanded[key] = val;
+      }
+    }
+    const payload: ProjectManagerTreeState = {
+      expandedFolders: sanitizedExpanded,
+      viewFilter:
+        state.viewFilter === 'favorites' || state.viewFilter === 'folder'
+          ? state.viewFilter
+          : 'all',
+      activeFolderFilterId:
+        typeof state.activeFolderFilterId === 'string' && state.activeFolderFilterId.trim()
+          ? state.activeFolderFilterId.trim()
+          : 'general',
+    };
+    localStorage.setItem(PM_TREE_STATE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignorar error de cuota en localStorage
+  }
+}
+
+// V1.11.18: Deduplicación en vuelo de lecturas IPC/HTTP para evitar llamadas redundantes
+let inFlightFoldersPromise: Promise<FolderRecord[]> | null = null;
+let inFlightSummariesPromise: Promise<ProjectSummary[]> | null = null;
+const inFlightLoadProjectPromises = new Map<string, Promise<WhiteboardProject | null>>();
+const inFlightSnapshotsPromises = new Map<string, Promise<ProjectSnapshotMeta[]>>();
+
+export function invalidateProjectReadCache(projectId?: string): void {
+  inFlightSummariesPromise = null;
+  if (projectId) {
+    inFlightLoadProjectPromises.delete(projectId);
+    inFlightSnapshotsPromises.delete(projectId);
+  } else {
+    inFlightLoadProjectPromises.clear();
+    inFlightSnapshotsPromises.clear();
+  }
+}
+
+export function invalidateFolderReadCache(): void {
+  inFlightFoldersPromise = null;
+}
 
 interface StoredSnapshot {
   snapshotId: string;
@@ -494,37 +598,50 @@ function canSyncWithLocalServer(): boolean {
 }
 
 export async function listFolders(): Promise<FolderRecord[]> {
-  if (canSyncWithLocalServer()) {
-    try {
-      const res = await fetch('/api/folders');
-    if (res.ok) {
-      const data: FolderRecord[] = await res.json();
-      for (const f of data) {
-        await idbPut(STORE_FOLDERS, f).catch(() => {});
+  if (inFlightFoldersPromise) {
+    return inFlightFoldersPromise;
+  }
+  const task = (async () => {
+    if (canSyncWithLocalServer()) {
+      try {
+        const res = await fetch('/api/folders');
+        if (res.ok) {
+          const data: FolderRecord[] = await res.json();
+          for (const f of data) {
+            await idbPut(STORE_FOLDERS, f).catch(() => {});
+          }
+          return data.length > 0 ? data : DEFAULT_FOLDERS;
+        }
+      } catch {
+        // Offline fallback to IndexedDB
       }
-      return data.length > 0 ? data : DEFAULT_FOLDERS;
     }
-    } catch {
-      // Offline fallback to IndexedDB
+    const local = await idbGetAll<FolderRecord>(STORE_FOLDERS);
+    if (local.length === 0) {
+      for (const f of DEFAULT_FOLDERS) {
+        await idbPut(STORE_FOLDERS, f);
+      }
+      return DEFAULT_FOLDERS;
     }
-  }
-  const local = await idbGetAll<FolderRecord>(STORE_FOLDERS);
-  if (local.length === 0) {
-    for (const f of DEFAULT_FOLDERS) {
-      await idbPut(STORE_FOLDERS, f);
+    return local;
+  })().finally(() => {
+    if (inFlightFoldersPromise === task) {
+      inFlightFoldersPromise = null;
     }
-    return DEFAULT_FOLDERS;
-  }
-  return local;
+  });
+  inFlightFoldersPromise = task;
+  return task;
 }
 
 export async function createFolder(name: string): Promise<FolderRecord> {
+  const cleanName = sanitizeFileSystemDisplayName(name);
   const folder: FolderRecord = {
     id: `fld_${Date.now().toString(36)}`,
-    name: name.trim(),
+    name: cleanName || name.trim(),
     createdAt: Date.now(),
   };
   await idbPut(STORE_FOLDERS, folder);
+  invalidateFolderReadCache();
   if (canSyncWithLocalServer()) {
     try {
       await fetch('/api/folders', {
@@ -539,8 +656,39 @@ export async function createFolder(name: string): Promise<FolderRecord> {
   return folder;
 }
 
+export async function renameFolder(id: string, nextName: string): Promise<FolderRecord> {
+  const cleanName = sanitizeFileSystemDisplayName(nextName);
+  if (!cleanName) {
+    throw new Error('El nombre de la carpeta no puede estar vacío.');
+  }
+  const existing = await idbGet<FolderRecord>(STORE_FOLDERS, id);
+  const updated: FolderRecord = existing
+    ? { ...existing, name: cleanName }
+    : { id, name: cleanName, createdAt: Date.now() };
+  await idbPut(STORE_FOLDERS, updated);
+  invalidateFolderReadCache();
+  if (canSyncWithLocalServer()) {
+    try {
+      const res = await fetch(`/api/folders/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: cleanName }),
+      });
+      if (res.ok) {
+        const serverFolder = (await res.json()) as FolderRecord;
+        await idbPut(STORE_FOLDERS, serverFolder).catch(() => {});
+        return serverFolder;
+      }
+    } catch {
+      // Offline safe
+    }
+  }
+  return updated;
+}
+
 export async function deleteFolder(id: string): Promise<void> {
   await idbDelete(STORE_FOLDERS, id);
+  invalidateFolderReadCache();
   if (canSyncWithLocalServer()) {
     try {
       await fetch(`/api/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -551,42 +699,53 @@ export async function deleteFolder(id: string): Promise<void> {
 }
 
 export async function listProjectSummaries(): Promise<ProjectSummary[]> {
-  const localProjects = await idbGetAll<WhiteboardProject>(STORE_PROJECTS);
-  const map = new Map<string, ProjectSummary>();
-
-  for (const p of localProjects) {
-    const sizeBytes = new Blob([JSON.stringify(p)]).size;
-    map.set(p.id, {
-      id: p.id,
-      name: p.name,
-      folderId: p.folderId || 'general',
-      color: p.color,
-      favorite: Boolean(p.favorite),
-      boardCount: p.boards.length,
-      updatedAt: p.updatedAt,
-      createdAt: p.createdAt,
-      sizeBytes,
-    });
+  if (inFlightSummariesPromise) {
+    return inFlightSummariesPromise;
   }
+  const task = (async () => {
+    const localProjects = await idbGetAll<WhiteboardProject>(STORE_PROJECTS);
+    const map = new Map<string, ProjectSummary>();
 
-  if (canSyncWithLocalServer()) {
-    try {
-      const res = await fetch('/api/projects');
-      if (res.ok) {
-        const serverList: ProjectSummary[] = await res.json();
-        for (const s of serverList) {
-          const existing = map.get(s.id);
-          if (!existing || s.updatedAt > existing.updatedAt) {
-            map.set(s.id, s);
+    for (const p of localProjects) {
+      const sizeBytes = new Blob([JSON.stringify(p)]).size;
+      map.set(p.id, {
+        id: p.id,
+        name: p.name,
+        folderId: p.folderId || 'general',
+        color: p.color,
+        favorite: Boolean(p.favorite),
+        boardCount: p.boards.length,
+        updatedAt: p.updatedAt,
+        createdAt: p.createdAt,
+        sizeBytes,
+      });
+    }
+
+    if (canSyncWithLocalServer()) {
+      try {
+        const res = await fetch('/api/projects');
+        if (res.ok) {
+          const serverList: ProjectSummary[] = await res.json();
+          for (const s of serverList) {
+            const existing = map.get(s.id);
+            if (!existing || s.updatedAt > existing.updatedAt) {
+              map.set(s.id, { ...s, folderId: s.folderId || 'general' });
+            }
           }
         }
+      } catch {
+        // Offline fallback uses local IndexedDB
       }
-    } catch {
-      // Offline fallback uses local IndexedDB
     }
-  }
 
-  return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+    return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  })().finally(() => {
+    if (inFlightSummariesPromise === task) {
+      inFlightSummariesPromise = null;
+    }
+  });
+  inFlightSummariesPromise = task;
+  return task;
 }
 
 export interface SaveProjectOptions {
@@ -723,6 +882,7 @@ export async function saveProjectDetailed(
   let storageError: string | null = null;
   try {
     await idbPut(STORE_PROJECTS, updated);
+    invalidateProjectReadCache(updated.id);
     setLastOpenedProjectId(updated.id);
     saveProjectViewportCacheSync(updated);
   } catch (err) {
@@ -835,25 +995,38 @@ export async function saveProject(
 }
 
 export async function loadProject(id: string): Promise<WhiteboardProject | null> {
-  const local = await idbGet<WhiteboardProject>(STORE_PROJECTS, id);
-  if (canSyncWithLocalServer()) {
-    try {
-      const res = await fetch(`/api/projects/${encodeURIComponent(id)}`);
-      if (res.ok) {
-        const serverProj: WhiteboardProject = await res.json();
-        if (!local || serverProj.updatedAt >= local.updatedAt) {
-          await idbPut(STORE_PROJECTS, serverProj);
-          return applyCachedViewportsToProject(validateAndNormalizeProject(serverProj).project);
+  if (!id) return null;
+  const existing = inFlightLoadProjectPromises.get(id);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const local = await idbGet<WhiteboardProject>(STORE_PROJECTS, id);
+    if (canSyncWithLocalServer()) {
+      try {
+        const res = await fetch(`/api/projects/${encodeURIComponent(id)}`);
+        if (res.ok) {
+          const serverProj: WhiteboardProject = await res.json();
+          if (!local || serverProj.updatedAt >= local.updatedAt) {
+            await idbPut(STORE_PROJECTS, serverProj);
+            return applyCachedViewportsToProject(validateAndNormalizeProject(serverProj).project);
+          }
         }
+      } catch {
+        // Offline safe
       }
-    } catch {
-      // Offline safe
     }
-  }
-  return local ? applyCachedViewportsToProject(validateAndNormalizeProject(local).project) : null;
+    return local ? applyCachedViewportsToProject(validateAndNormalizeProject(local).project) : null;
+  })().finally(() => {
+    if (inFlightLoadProjectPromises.get(id) === task) {
+      inFlightLoadProjectPromises.delete(id);
+    }
+  });
+  inFlightLoadProjectPromises.set(id, task);
+  return task;
 }
 
 export async function deleteProject(id: string): Promise<void> {
+  invalidateProjectReadCache(id);
   deleteProjectViewportCacheSync(id);
   await idbDelete(STORE_PROJECTS, id);
   try {
@@ -876,41 +1049,53 @@ export async function deleteProject(id: string): Promise<void> {
 }
 
 export async function listSnapshots(projectId: string): Promise<ProjectSnapshotMeta[]> {
-  const localMap = new Map<string, ProjectSnapshotMeta>();
+  if (!projectId) return [];
+  const existing = inFlightSnapshotsPromises.get(projectId);
+  if (existing) return existing;
 
-  try {
-    const allLocal = await idbGetAll<StoredSnapshot>(STORE_SNAPSHOTS);
-    for (const s of allLocal) {
-      if (!s || s.projectId !== projectId) continue;
-      const normalized = normalizeSnapshotMeta(s);
-      if (normalized) {
-        localMap.set(normalized.snapshotId, normalized);
-      }
-    }
-  } catch (err) {
-    console.error('[Ábaco] Error al leer historial local de versiones:', err);
-  }
+  const task = (async () => {
+    const localMap = new Map<string, ProjectSnapshotMeta>();
 
-  if (canSyncWithLocalServer()) {
     try {
-      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/snapshots`);
-      if (res.ok) {
-        const serverSnaps: unknown = await res.json();
-        if (Array.isArray(serverSnaps)) {
-          for (const s of serverSnaps) {
-            const normalized = normalizeSnapshotMeta(s as Partial<ProjectSnapshotMeta>);
-            if (normalized) {
-              localMap.set(normalized.snapshotId, normalized);
+      const allLocal = await idbGetAll<StoredSnapshot>(STORE_SNAPSHOTS);
+      for (const s of allLocal) {
+        if (!s || s.projectId !== projectId) continue;
+        const normalized = normalizeSnapshotMeta(s);
+        if (normalized) {
+          localMap.set(normalized.snapshotId, normalized);
+        }
+      }
+    } catch (err) {
+      console.error('[Ábaco] Error al leer historial local de versiones:', err);
+    }
+
+    if (canSyncWithLocalServer()) {
+      try {
+        const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/snapshots`);
+        if (res.ok) {
+          const serverSnaps: unknown = await res.json();
+          if (Array.isArray(serverSnaps)) {
+            for (const s of serverSnaps) {
+              const normalized = normalizeSnapshotMeta(s as Partial<ProjectSnapshotMeta>);
+              if (normalized) {
+                localMap.set(normalized.snapshotId, normalized);
+              }
             }
           }
         }
+      } catch {
+        // Offline safe
       }
-    } catch {
-      // Offline safe
     }
-  }
 
-  return Array.from(localMap.values()).sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+    return Array.from(localMap.values()).sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+  })().finally(() => {
+    if (inFlightSnapshotsPromises.get(projectId) === task) {
+      inFlightSnapshotsPromises.delete(projectId);
+    }
+  });
+  inFlightSnapshotsPromises.set(projectId, task);
+  return task;
 }
 
 export async function loadSnapshot(
@@ -1028,6 +1213,7 @@ export async function restoreBackupJson(rawJson: string): Promise<number> {
     for (const f of parsed.folders as FolderRecord[]) {
       await idbPut(STORE_FOLDERS, f);
     }
+    invalidateFolderReadCache();
   }
   let count = 0;
   if (Array.isArray(parsed.projects)) {
@@ -1038,6 +1224,7 @@ export async function restoreBackupJson(rawJson: string): Promise<number> {
       }
     }
   }
+  invalidateProjectReadCache();
   setLastBackupTimestamp(Date.now());
   return count;
 }

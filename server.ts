@@ -46,13 +46,21 @@ function resolveSafeSubpath(baseDir: string, ...segments: string[]): string | nu
   return target;
 }
 
+function sanitizeFolderDisplayName(raw: string): string {
+  return raw
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/g, '')
+    .trim();
+}
+
 async function readAppVersion(): Promise<string> {
   try {
     const pkgRaw = await fs.readFile(path.resolve(__dirname, 'package.json'), 'utf-8');
     const pkg = JSON.parse(pkgRaw) as { version?: string };
-    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '1.11.8';
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '1.11.18';
   } catch {
-    return '1.11.8';
+    return '1.11.18';
   }
 }
 
@@ -97,6 +105,45 @@ async function createApp() {
       res.status(500).json({ error: String(err) });
     }
   });
+
+  const handleRenameFolderRoute = async (req: express.Request, res: express.Response) => {
+    try {
+      const targetId = sanitizeId(String(req.params.id || ''));
+      const rawName = typeof req.body?.name === 'string' ? req.body.name : '';
+      const cleanName = sanitizeFolderDisplayName(rawName);
+      if (!targetId) {
+        res.status(400).json({ error: 'ID de carpeta inválido' });
+        return;
+      }
+      if (!cleanName) {
+        res.status(400).json({ error: 'El nombre de la carpeta no puede estar vacío' });
+        return;
+      }
+      const raw = await fs.readFile(FOLDERS_FILE, 'utf-8').catch(() => '[]');
+      const folders: FolderRecord[] = JSON.parse(raw);
+      const idx = folders.findIndex((f) => f.id === targetId);
+      if (idx < 0) {
+        res.status(404).json({ error: 'Carpeta no encontrada' });
+        return;
+      }
+      const duplicate = folders.some(
+        (f, i) => i !== idx && f.name.trim().toLowerCase() === cleanName.toLowerCase()
+      );
+      if (duplicate) {
+        res.status(409).json({ error: 'Ya existe una carpeta con ese nombre' });
+        return;
+      }
+      const updated: FolderRecord = { ...folders[idx], name: cleanName };
+      folders[idx] = updated;
+      await fs.writeFile(FOLDERS_FILE, JSON.stringify(folders, null, 2), 'utf-8');
+      res.json(updated);
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  };
+
+  app.patch('/api/folders/:id', handleRenameFolderRoute);
+  app.put('/api/folders/:id', handleRenameFolderRoute);
 
   app.delete('/api/folders/:id', async (req, res) => {
     try {

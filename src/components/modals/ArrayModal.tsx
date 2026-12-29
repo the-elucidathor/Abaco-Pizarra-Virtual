@@ -284,15 +284,24 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
     totalAngleDeg,
   ]);
 
+  const onPathDraftChangeRef = useRef(onPathDraftChange);
+  onPathDraftChangeRef.current = onPathDraftChange;
+  const onLiveUpdateMatrixRef = useRef(onLiveUpdateMatrix);
+  onLiveUpdateMatrixRef.current = onLiveUpdateMatrix;
+  const lastLivePayloadKeyRef = useRef<string>('');
+  const editingGroupId = editingGroup?.id ?? null;
+
   // Carga los parámetros de la matriz paramétrica existente al abrir en modo edición
   useEffect(() => {
     if (!open) {
       loadedGroupIdRef.current = null;
+      lastLivePayloadKeyRef.current = '';
       return;
     }
     const matrix = editingGroup?.matrix;
     if (!editingGroup || !matrix) {
       loadedGroupIdRef.current = null;
+      lastLivePayloadKeyRef.current = '';
       return;
     }
     if (loadedGroupIdRef.current === editingGroup.id) return;
@@ -407,13 +416,13 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
 
   // Sincroniza previsualización en vivo cuando el modal está en modo Camino (MC)
   useEffect(() => {
-    if (!open || kind !== 'path' || !onPathDraftChange) return;
+    if (!open || kind !== 'path' || !onPathDraftChangeRef.current) return;
     const customBaseWorld =
       pathBasePointMode === 'custom'
         ? cadToWorld({ x: customBaseXCad, y: customBaseYCad }, cadConfig)
         : null;
     const spacingWorld = cadDistToWorldDist(Math.max(1, pathSpacingCad || 1), cadConfig);
-    onPathDraftChange({
+    onPathDraftChangeRef.current({
       basePointMode: pathBasePointMode,
       customBasePointWorld: customBaseWorld,
       pathObjectId: pathId || null,
@@ -436,16 +445,12 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
     alignToPath,
     includeOriginalAtStart,
     cadConfig,
-    onPathDraftChange,
   ]);
 
   // Actualización paramétrica en tiempo real cuando se edita una matriz ya agrupada
   useEffect(() => {
-    if (!open || !editingGroup || !onLiveUpdateMatrix) return;
-    if (skipNextLiveEmitRef.current) {
-      skipNextLiveEmitRef.current = false;
-      return;
-    }
+    if (!open || !editingGroupId || !onLiveUpdateMatrixRef.current) return;
+    if (loadedGroupIdRef.current !== editingGroupId) return;
     if (kind === 'path' && !pathId) return;
     const payload = buildPayload();
     if (
@@ -457,8 +462,16 @@ export const ArrayModal: React.FC<ArrayModalProps> = ({
     ) {
       return;
     }
-    onLiveUpdateMatrix(editingGroup.id, payload);
-  }, [open, editingGroup, onLiveUpdateMatrix, kind, pathId, buildPayload]);
+    const payloadKey = `${editingGroupId}|${JSON.stringify(payload)}`;
+    if (skipNextLiveEmitRef.current) {
+      skipNextLiveEmitRef.current = false;
+      lastLivePayloadKeyRef.current = payloadKey;
+      return;
+    }
+    if (lastLivePayloadKeyRef.current === payloadKey) return;
+    lastLivePayloadKeyRef.current = payloadKey;
+    onLiveUpdateMatrixRef.current(editingGroupId, payload);
+  }, [open, editingGroupId, kind, pathId, buildPayload]);
 
   if (!open) return null;
 

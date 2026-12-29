@@ -79,19 +79,30 @@ export function getCachedObjectBBox(obj: CanvasObject): WorldBBox {
   return box;
 }
 
+function hasSameObjectRefs(a: CanvasObject[], b: CanvasObject[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export function filterVisibleObjectsInViewport(
   objects: CanvasObject[],
   viewport: { panX: number; panY: number; zoom: number },
   stageWidth: number,
   stageHeight: number,
   pinnedIds: Set<string>,
-  bypassCulling = false
+  bypassCulling = false,
+  previousVisible?: CanvasObject[]
 ): CanvasObject[] {
-  if (bypassCulling || objects.length <= 24 || stageWidth <= 0 || stageHeight <= 0) {
+  if (bypassCulling || !isOptEnabled('viewportCulling')) {
     return objects;
   }
-  if (!isOptEnabled('viewportCulling')) {
-    return objects;
+  if (objects.length <= 24 || stageWidth <= 0 || stageHeight <= 0) {
+    return previousVisible && hasSameObjectRefs(previousVisible, objects)
+      ? previousVisible
+      : objects;
   }
 
   return safeRunOpt(
@@ -116,6 +127,9 @@ export function filterVisibleObjectsInViewport(
         if (b.maxX >= viewMinX && b.minX <= viewMaxX && b.maxY >= viewMinY && b.minY <= viewMaxY) {
           visible.push(obj);
         }
+      }
+      if (previousVisible && hasSameObjectRefs(previousVisible, visible)) {
+        return previousVisible;
       }
       return visible;
     },

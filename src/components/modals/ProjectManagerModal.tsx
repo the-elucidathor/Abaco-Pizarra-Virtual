@@ -1,14 +1,14 @@
+// V1.11.18 — Bloque 1: Gestor de Archivos con persistencia de árbol, sincronización estricta y renombrado inline
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowUpDown,
   Check,
-  ChevronDown,
-  ChevronRight,
   Clock,
   Copy,
   Download,
-  FolderPlus,
+  ExternalLink,
+  FolderOpen,
   History,
   Home,
   MoreHorizontal,
@@ -39,26 +39,43 @@ import {
   deleteProject,
   exportAllBackupJson,
   getRecentOpenedProjectIds,
+  invalidateProjectReadCache,
   listFolders,
   listProjectSummaries,
   listSnapshots,
   loadProject,
+  loadProjectManagerTreeState,
   MAX_PROJECT_VERSIONS,
+  type ProjectManagerViewFilter,
+  renameFolder,
   restoreBackupJson,
   restoreSnapshotWithCheckpoint,
+  sanitizeFileSystemDisplayName,
   saveProject,
   saveProjectDetailed,
+  saveProjectManagerTreeState,
 } from '../../services/storageService';
 import { createEmptyBoard, createNewProject } from '../../data/defaultTemplates';
 import { getPresetInfo, isFixedSizeBoard } from '../../utils/boardSizes';
 import { formatBytes, formatDateTime, uid } from '../../utils/id';
 import { BoardPreviewCanvas } from './BoardPreviewCanvas';
+import {
+  PmBoardRow,
+  PmContextMenu,
+  type PmContextMenuItem,
+  type PmContextMenuState,
+  PmFolderNode,
+  PmInlineRenameInput,
+  type PmInlineRenameTarget,
+} from './ProjectManagerTreeNodes';
 
 interface ProjectManagerModalProps {
   currentProject: WhiteboardProject;
   settings?: AppSettings;
   cadConfig?: CadDraftingConfig;
   onSelectProject: (project: WhiteboardProject) => void;
+  /** Actualización en vivo de metadatos/tableros del proyecto abierto sin limpiar undo/redo */
+  onSyncOpenProject?: (project: WhiteboardProject) => void;
   onBeforeSwitchProject?: () => Promise<void>;
   onRequestNewProject?: (folderId: string) => void;
   onNotifyToast?: (message: string, kind?: 'info' | 'error') => void;
@@ -126,70 +143,78 @@ function formatHeaderModifiedDate(ts: number): string {
   })}`;
 }
 
-const NotebookFolderGlyph: React.FC = () => (
-  <svg
-    width="16"
-    height="16"
-    viewBox="0 0 16 16"
-    fill="none"
-    aria-hidden="true"
-    className="shrink-0"
-  >
-    <rect
-      x="2"
-      y="1.5"
-      width="12"
-      height="13"
-      rx="2"
-      fill="var(--pm-folder-fill)"
-    />
-    <rect
-      x="2"
-      y="1.5"
-      width="2.6"
-      height="13"
-      rx="1"
-      fill="var(--pm-folder-ink)"
-      opacity="0.28"
-    />
-    <path
-      d="M6.6 5.3h3.6M6.6 8h3.6M6.6 10.7h2.4"
-      stroke="var(--pm-folder-ink)"
-      strokeWidth="1.25"
-      strokeLinecap="round"
-    />
-  </svg>
-);
+function buildProjectSummaryFromFull(
+  proj: WhiteboardProject,
+  fallbackSize?: number
+): ProjectSummary {
+  let sizeBytes = fallbackSize;
+  try {
+    sizeBytes = new Blob([JSON.stringify(proj)]).size;
+  } catch {
+    // Mantener tamaño previo si falla la serialización
+  }
+  return {
+    id: proj.id,
+    name: proj.name,
+    folderId: proj.folderId || 'general',
+    color: proj.color,
+    favorite: Boolean(proj.favorite),
+    boardCount: Array.isArray(proj.boards) ? proj.boards.length : 0,
+    updatedAt: proj.updatedAt,
+    createdAt: proj.createdAt,
+    sizeBytes,
+  };
+}
 
 export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
   currentProject,
   settings,
   cadConfig = DEFAULT_CAD_CONFIG,
   onSelectProject,
+  onSyncOpenProject,
   onBeforeSwitchProject,
   onRequestNewProject,
   onNotifyToast,
   onClose,
 }) => {
+  // V1.11.18: Restaurar síncronamente el estado persistido del árbol antes del primer render
+  const initialTreeState = useMemo(() => loadProjectManagerTreeState(), []);
+
   const [tab, setTab] = useState<'projects' | 'versions'>('projects');
   const [folders, setFolders] = useState<FolderRecord[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [hasLoadedCatalog, setHasLoadedCatalog] = useState(false);
+
   const [selectedProjectId, setSelectedProjectId] = useState<string>(currentProject.id);
-  const [selectedProjectFull, setSelectedProjectFull] =
-    useState<WhiteboardProject>(currentProject);
+  const [loadedProjectMap, setLoadedProjectMap] = useState<Map<string, WhiteboardProject>>(() => {
+    const m = new Map<string, WhiteboardProject>();
+    m.set(currentProject.id, currentProject);
+    return m;
+  });
+  const [loadingProjectId, setLoadingProjectId] = useState<string | null>(null);
   const [selectedBoardId, setSelectedBoardId] = useState<string>(currentProject.activeBoardId);
   const [snapshots, setSnapshots] = useState<ProjectSnapshotMeta[]>([]);
+  const [snapshotsProjectId, setSnapshotsProjectId] = useState<string>('');
 
-  const [viewFilter, setViewFilter] = useState<'all' | 'favorites' | 'folder'>('all');
-  const [activeFolderFilterId, setActiveFolderFilterId] = useState<string>('general');
-  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
+  const [viewFilter, setViewFilter] = useState<ProjectManagerViewFilter>(
+    initialTreeState.viewFilter
+  );
+  const [activeFolderFilterId, setActiveFolderFilterId] = useState<string>(
+    initialTreeState.activeFolderFilterId
+  );
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>(
+    initialTreeState.expandedFolders
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [boardSortAlpha, setBoardSortAlpha] = useState(false);
 
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
-  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renamingTarget, setRenamingTarget] = useState<PmInlineRenameTarget | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<PmContextMenuState | null>(null);
+
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -209,84 +234,281 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
   const backupInputRef = useRef<HTMLInputElement>(null);
   const pizarraInputRef = useRef<HTMLInputElement>(null);
   const actionsMenuRef = useRef<HTMLDivElement>(null);
-
   const projectButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const selectedProjectIdRef = useRef<string>(selectedProjectId);
+
+  // Secuenciadores para cancelar/descartar lecturas asíncronas desfasadas
+  const refreshSeqRef = useRef(0);
+  const loadProjectSeqRef = useRef(0);
+  const snapshotsSeqRef = useRef(0);
+
+  // Refs estables para callbacks memoizados
+  const foldersRef = useRef(folders);
+  foldersRef.current = folders;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const currentProjectRef = useRef(currentProject);
+  currentProjectRef.current = currentProject;
+  const viewFilterRef = useRef(viewFilter);
+  viewFilterRef.current = viewFilter;
+  const activeFolderFilterIdRef = useRef(activeFolderFilterId);
+  activeFolderFilterIdRef.current = activeFolderFilterId;
+  const loadedProjectMapRef = useRef(loadedProjectMap);
+  loadedProjectMapRef.current = loadedProjectMap;
+  const selectedProjectIdRef = useRef(selectedProjectId);
   selectedProjectIdRef.current = selectedProjectId;
+  const draggingBoardIdRef = useRef(draggingBoardId);
+  draggingBoardIdRef.current = draggingBoardId;
+
+  // Persistir inmediatamente cualquier cambio del árbol (expandido/colapsado + filtro activo)
+  useEffect(() => {
+    saveProjectManagerTreeState({
+      expandedFolders,
+      viewFilter,
+      activeFolderFilterId,
+    });
+  }, [expandedFolders, viewFilter, activeFolderFilterId]);
+
+  // Mantener la copia en memoria del proyecto abierto sincronizada
+  useEffect(() => {
+    setLoadedProjectMap((prev) => {
+      if (prev.get(currentProject.id) === currentProject) return prev;
+      const next = new Map(prev);
+      next.set(currentProject.id, currentProject);
+      return next;
+    });
+  }, [currentProject]);
+
+  const syncOpenProjectInApp = useCallback(
+    (updated: WhiteboardProject) => {
+      if (updated.id !== currentProjectRef.current.id) return;
+      if (onSyncOpenProject) {
+        onSyncOpenProject(updated);
+      } else {
+        onSelectProject(updated);
+      }
+    },
+    [onSyncOpenProject, onSelectProject]
+  );
+
+  const upsertProjectSummary = useCallback((summary: ProjectSummary) => {
+    setProjects((prev) => {
+      const idx = prev.findIndex((p) => p.id === summary.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = summary;
+        return next;
+      }
+      return [summary, ...prev];
+    });
+  }, []);
+
+  const cacheLoadedProject = useCallback((proj: WhiteboardProject) => {
+    setLoadedProjectMap((prev) => {
+      const next = new Map(prev);
+      next.set(proj.id, proj);
+      return next;
+    });
+  }, []);
 
   const refreshData = useCallback(async (focusProjectId?: string) => {
+    const seq = ++refreshSeqRef.current;
     try {
-      const targetId = focusProjectId || selectedProjectIdRef.current;
+      const targetSnapId =
+        focusProjectId !== undefined ? focusProjectId : selectedProjectIdRef.current;
       const [fList, pList, sList] = await Promise.all([
         listFolders(),
         listProjectSummaries(),
-        listSnapshots(targetId),
+        targetSnapId ? listSnapshots(targetSnapId) : Promise.resolve([] as ProjectSnapshotMeta[]),
       ]);
+      if (seq !== refreshSeqRef.current) return;
+
       const safeFolders = Array.isArray(fList) ? fList : [];
       const safeProjects = Array.isArray(pList) ? pList : [];
       setFolders(safeFolders);
       setProjects(safeProjects);
-      if (targetId === selectedProjectIdRef.current) {
-        setSnapshots(Array.isArray(sList) ? sList : []);
-      }
+      setHasLoadedCatalog(true);
       setRecentIds(getRecentOpenedProjectIds());
 
+      if (targetSnapId && targetSnapId === selectedProjectIdRef.current) {
+        setSnapshots(Array.isArray(sList) ? sList : []);
+        setSnapshotsProjectId(targetSnapId);
+      }
+
+      // Reconciliación estricta del filtro si la carpeta guardada ya no existe
+      if (
+        viewFilterRef.current === 'folder' &&
+        safeFolders.length > 0 &&
+        !safeFolders.some((f) => f.id === activeFolderFilterIdRef.current)
+      ) {
+        setViewFilter('all');
+        setActiveFolderFilterId('general');
+      }
+
+      // Preservar estrictamente true/false guardados; solo inicializar carpetas nuevas no vistas
       setExpandedFolders((prev) => {
-        const next = { ...prev };
+        let changed = false;
+        const next: Record<string, boolean> = { ...prev };
         for (const f of safeFolders) {
-          if (next[f.id] === undefined) next[f.id] = true;
+          if (typeof next[f.id] !== 'boolean') {
+            next[f.id] = true;
+            changed = true;
+          }
         }
-        return next;
+        return changed ? next : prev;
       });
     } catch {
-      setStatusMessage('No se pudo actualizar completamente la lista local.');
+      if (seq === refreshSeqRef.current) {
+        setStatusMessage('No se pudo actualizar completamente la lista local.');
+        setHasLoadedCatalog(true);
+      }
     }
   }, []);
 
   useEffect(() => {
-    refreshData(selectedProjectIdRef.current);
+    void refreshData(selectedProjectIdRef.current);
   }, [refreshData]);
 
-  // Keep selectedProjectFull and snapshots synced cleanly on selectedProjectId change (race-safe)
-  useEffect(() => {
-    let cancelled = false;
-    listSnapshots(selectedProjectId)
-      .then((sList) => {
-        if (!cancelled) {
-          setSnapshots(Array.isArray(sList) ? sList : []);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setSnapshots([]);
-      });
+  // Agrupación estricta de proyectos por folderId (una sola pasada memoizada)
+  const projectsByFolderId = useMemo(() => {
+    const map = new Map<string, ProjectSummary[]>();
+    for (const f of folders) {
+      map.set(f.id, []);
+    }
+    const validFolderIds = new Set(folders.map((f) => f.id));
+    for (const p of projects) {
+      const rawFolderId = p.folderId || 'general';
+      const targetKey = validFolderIds.has(rawFolderId) || folders.length === 0 ? rawFolderId : 'general';
+      const bucket = map.get(targetKey);
+      if (bucket) {
+        bucket.push(p);
+      } else {
+        map.set(targetKey, [p]);
+      }
+    }
+    return map;
+  }, [folders, projects]);
 
-    if (selectedProjectId === currentProject.id) {
-      setSelectedProjectFull(currentProject);
-      setSelectedBoardId((prev) =>
-        currentProject.boards.some((b) => b.id === prev)
-          ? prev
-          : currentProject.activeBoardId || currentProject.boards[0]?.id || ''
-      );
-      return () => {
-        cancelled = true;
-      };
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const filteredProjects = useMemo(() => {
+    if (normalizedQuery) {
+      return projects.filter((p) => p.name.toLowerCase().includes(normalizedQuery));
+    }
+    if (viewFilter === 'favorites') {
+      return projects.filter((p) => Boolean(p.favorite));
+    }
+    if (viewFilter === 'folder') {
+      return projectsByFolderId.get(activeFolderFilterId) || [];
+    }
+    return projects;
+  }, [projects, projectsByFolderId, viewFilter, activeFolderFilterId, normalizedQuery]);
+
+  // V1.11.18: El proyecto activo SIEMPRE está estrictamente acotado al alcance visible (filteredProjects)
+  const activeProjectId = useMemo(() => {
+    if (!hasLoadedCatalog) {
+      // Mientras carga inicialmente el catálogo, mantener el proyecto abierto solo si no hay filtro de carpeta vacía
+      return viewFilter === 'folder' ? '' : selectedProjectId;
+    }
+    if (filteredProjects.length === 0) return '';
+    if (filteredProjects.some((p) => p.id === selectedProjectId)) {
+      return selectedProjectId;
+    }
+    return filteredProjects[0].id;
+  }, [hasLoadedCatalog, filteredProjects, selectedProjectId, viewFilter]);
+
+  // Sincronizar selectedProjectId con activeProjectId cuando cambia el filtro o se vacía una carpeta
+  useEffect(() => {
+    if (!hasLoadedCatalog) return;
+    if (activeProjectId !== selectedProjectId) {
+      setSelectedProjectId(activeProjectId);
+    }
+  }, [hasLoadedCatalog, activeProjectId, selectedProjectId]);
+
+  const activeProjectFull: WhiteboardProject | null = useMemo(() => {
+    if (!activeProjectId) return null;
+    const hit = loadedProjectMap.get(activeProjectId);
+    if (hit && hit.id === activeProjectId) return hit;
+    if (activeProjectId === currentProject.id) return currentProject;
+    return null;
+  }, [activeProjectId, loadedProjectMap, currentProject]);
+
+  // Carga cancelable/race-safe del proyecto activo y sus snapshots
+  useEffect(() => {
+    if (!activeProjectId) {
+      loadProjectSeqRef.current += 1;
+      snapshotsSeqRef.current += 1;
+      setLoadingProjectId(null);
+      setSnapshots([]);
+      setSnapshotsProjectId('');
+      setSelectedBoardId('');
+      return;
     }
 
-    loadProject(selectedProjectId).then((loaded) => {
-      if (cancelled || !loaded) return;
-      setSelectedProjectFull(loaded);
-      setSelectedBoardId((prev) =>
-        loaded.boards.some((b) => b.id === prev)
-          ? prev
-          : loaded.activeBoardId || loaded.boards[0]?.id || ''
-      );
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedProjectId, currentProject]);
+    const snapSeq = ++snapshotsSeqRef.current;
+    listSnapshots(activeProjectId)
+      .then((sList) => {
+        if (snapSeq !== snapshotsSeqRef.current) return;
+        setSnapshots(Array.isArray(sList) ? sList : []);
+        setSnapshotsProjectId(activeProjectId);
+      })
+      .catch(() => {
+        if (snapSeq !== snapshotsSeqRef.current) return;
+        setSnapshots([]);
+        setSnapshotsProjectId(activeProjectId);
+      });
 
-  // Close overflow menu on outside click
+    if (activeProjectId === currentProjectRef.current.id) {
+      loadProjectSeqRef.current += 1;
+      setLoadingProjectId(null);
+      const openProj = currentProjectRef.current;
+      setSelectedBoardId((prev) =>
+        openProj.boards.some((b) => b.id === prev)
+          ? prev
+          : openProj.activeBoardId || openProj.boards[0]?.id || ''
+      );
+      return;
+    }
+
+    const cached = loadedProjectMapRef.current.get(activeProjectId);
+    if (cached && cached.id === activeProjectId) {
+      setLoadingProjectId(null);
+      setSelectedBoardId((prev) =>
+        cached.boards.some((b) => b.id === prev)
+          ? prev
+          : cached.activeBoardId || cached.boards[0]?.id || ''
+      );
+    } else {
+      setLoadingProjectId(activeProjectId);
+    }
+
+    const projSeq = ++loadProjectSeqRef.current;
+    loadProject(activeProjectId)
+      .then((loaded) => {
+        if (projSeq !== loadProjectSeqRef.current) return;
+        setLoadingProjectId(null);
+        if (!loaded || loaded.id !== activeProjectId) return;
+        cacheLoadedProject(loaded);
+        setSelectedBoardId((prev) =>
+          loaded.boards.some((b) => b.id === prev)
+            ? prev
+            : loaded.activeBoardId || loaded.boards[0]?.id || ''
+        );
+      })
+      .catch(() => {
+        if (projSeq !== loadProjectSeqRef.current) return;
+        setLoadingProjectId(null);
+      });
+  }, [activeProjectId, cacheLoadedProject]);
+
+  // Mantener selectedBoardId coherente con activeProjectFull
+  useEffect(() => {
+    if (!activeProjectFull) return;
+    if (!activeProjectFull.boards.some((b) => b.id === selectedBoardId)) {
+      setSelectedBoardId(activeProjectFull.activeBoardId || activeProjectFull.boards[0]?.id || '');
+    }
+  }, [activeProjectFull, selectedBoardId]);
+
+  // Cerrar menú overflow (⋯) al hacer clic fuera
   useEffect(() => {
     if (!actionsMenuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -298,7 +520,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
     return () => window.removeEventListener('mousedown', onPointerDown);
   }, [actionsMenuOpen]);
 
-  // Global keyboard shortcuts inside modal: Ctrl/Cmd+K, Escape
+  // Atajos globales dentro del modal: Ctrl/Cmd+K y Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -312,6 +534,10 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
         return;
       }
       if (e.key === 'Escape') {
+        if (contextMenu) {
+          setContextMenu(null);
+          return;
+        }
         if (actionsMenuOpen) {
           setActionsMenuOpen(false);
           return;
@@ -320,8 +546,9 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
           setConfirmDeleteId(null);
           return;
         }
-        if (renamingId) {
-          setRenamingId(null);
+        if (renamingTarget) {
+          setRenamingTarget(null);
+          setRenameError(null);
           return;
         }
         if (creatingFolder) {
@@ -333,24 +560,8 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [actionsMenuOpen, confirmDeleteId, renamingId, creatingFolder, onClose]);
+  }, [contextMenu, actionsMenuOpen, confirmDeleteId, renamingTarget, creatingFolder, onClose]);
 
-  const normalizedQuery = searchQuery.trim().toLowerCase();
-
-  const filteredProjects = useMemo(() => {
-    return projects.filter((p) => {
-      if (normalizedQuery) {
-        return p.name.toLowerCase().includes(normalizedQuery);
-      }
-      if (viewFilter === 'favorites' && !p.favorite) return false;
-      if (viewFilter === 'folder' && (p.folderId || 'general') !== activeFolderFilterId) {
-        return false;
-      }
-      return true;
-    });
-  }, [projects, viewFilter, activeFolderFilterId, normalizedQuery]);
-
-  // Lista ordenada visualmente para navegación con flechas (↑/↓) y búsqueda
   const navigableProjects = useMemo(() => {
     if (viewFilter === 'favorites' && !normalizedQuery) {
       return filteredProjects;
@@ -358,12 +569,9 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
     const ordered: ProjectSummary[] = [];
     const seen = new Set<string>();
     for (const folder of folders) {
-      const matches = projects.filter(
-        (p) =>
-          (p.folderId || 'general') === folder.id &&
-          (!normalizedQuery || p.name.toLowerCase().includes(normalizedQuery))
-      );
-      for (const p of matches) {
+      const list = projectsByFolderId.get(folder.id) || [];
+      for (const p of list) {
+        if (normalizedQuery && !p.name.toLowerCase().includes(normalizedQuery)) continue;
         if (!seen.has(p.id)) {
           seen.add(p.id);
           ordered.push(p);
@@ -377,20 +585,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
       }
     }
     return ordered;
-  }, [folders, projects, filteredProjects, viewFilter, normalizedQuery]);
-
-  // Mantener un proyecto válido seleccionado cuando cambia un filtro o búsqueda
-  useEffect(() => {
-    if (filteredProjects.length === 0) return;
-    if (!filteredProjects.some((p) => p.id === selectedProjectId)) {
-      const nextProj = filteredProjects[0];
-      const nextFolderId = nextProj.folderId || 'general';
-      setSelectedProjectId(nextProj.id);
-      setExpandedFolders((prev) =>
-        prev[nextFolderId] === true ? prev : { ...prev, [nextFolderId]: true }
-      );
-    }
-  }, [filteredProjects, selectedProjectId]);
+  }, [folders, projectsByFolderId, filteredProjects, viewFilter, normalizedQuery]);
 
   const favoritesCount = useMemo(
     () => projects.filter((p) => Boolean(p.favorite)).length,
@@ -425,198 +620,457 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
   }, [folders]);
 
   const displayedBoards = useMemo(() => {
-    const list = Array.isArray(selectedProjectFull?.boards) ? selectedProjectFull.boards : [];
+    if (!activeProjectFull) return [] as Board[];
+    const list = Array.isArray(activeProjectFull.boards) ? activeProjectFull.boards : [];
     if (!boardSortAlpha) return list;
     return [...list].sort((a, b) => a.name.localeCompare(b.name, 'es'));
-  }, [selectedProjectFull?.boards, boardSortAlpha]);
+  }, [activeProjectFull, boardSortAlpha]);
 
   const selectedBoardIndex = useMemo(() => {
-    const raw = selectedProjectFull?.boards || [];
+    const raw = activeProjectFull?.boards || [];
     const idx = raw.findIndex((b) => b.id === selectedBoardId);
     return idx >= 0 ? idx : 0;
-  }, [selectedProjectFull?.boards, selectedBoardId]);
+  }, [activeProjectFull, selectedBoardId]);
 
   const selectedBoard: Board | null = useMemo(() => {
-    const raw = selectedProjectFull?.boards || [];
+    const raw = activeProjectFull?.boards || [];
     return raw.find((b) => b.id === selectedBoardId) || raw[0] || null;
-  }, [selectedProjectFull?.boards, selectedBoardId]);
+  }, [activeProjectFull, selectedBoardId]);
 
-  const persistProjectMutation = async (
-    updatedProject: WhiteboardProject,
-    createSnap = false
-  ): Promise<WhiteboardProject> => {
-    const saved = await saveProject(updatedProject, createSnap);
-    setSelectedProjectFull(saved);
-    if (saved.id === currentProject.id) {
-      onSelectProject(saved);
+  const activeSnapshots = snapshotsProjectId === activeProjectId ? snapshots : [];
+
+  const persistProjectMutation = useCallback(
+    async (
+      updatedProject: WhiteboardProject,
+      createSnap = false
+    ): Promise<WhiteboardProject> => {
+      const saved = await saveProject(updatedProject, createSnap);
+      cacheLoadedProject(saved);
+      upsertProjectSummary(buildProjectSummaryFromFull(saved));
+      syncOpenProjectInApp(saved);
+      if (createSnap && saved.id === selectedProjectIdRef.current) {
+        const snapSeq = ++snapshotsSeqRef.current;
+        listSnapshots(saved.id)
+          .then((list) => {
+            if (snapSeq !== snapshotsSeqRef.current) return;
+            setSnapshots(Array.isArray(list) ? list : []);
+            setSnapshotsProjectId(saved.id);
+          })
+          .catch(() => {});
+      }
+      return saved;
+    },
+    [cacheLoadedProject, upsertProjectSummary, syncOpenProjectInApp]
+  );
+
+  const registerProjectRef = useCallback((id: string, el: HTMLButtonElement | null) => {
+    if (el) {
+      projectButtonRefs.current.set(id, el);
+    } else {
+      projectButtonRefs.current.delete(id);
     }
-    await refreshData(saved.id);
-    return saved;
-  };
+  }, []);
+
+  const handleToggleFolderExpand = useCallback((folderId: string) => {
+    setExpandedFolders((prev) => {
+      const current = prev[folderId] !== false;
+      return { ...prev, [folderId]: !current };
+    });
+  }, []);
+
+  const handleSelectFolderFilter = useCallback((folderId: string) => {
+    setViewFilter('folder');
+    setActiveFolderFilterId(folderId);
+    setActionsMenuOpen(false);
+    setConfirmDeleteId(null);
+    setContextMenu(null);
+    setRenamingTarget(null);
+    setRenameError(null);
+    // Actualizar selección inmediatamente según los proyectos REALES de esa carpeta
+    const folderProjects = projectsRef.current.filter(
+      (p) => (p.folderId || 'general') === folderId
+    );
+    if (folderProjects.length === 0) {
+      setSelectedProjectId('');
+      setSelectedBoardId('');
+    } else if (!folderProjects.some((p) => p.id === selectedProjectIdRef.current)) {
+      setSelectedProjectId(folderProjects[0].id);
+    }
+  }, []);
 
   const handleSelectProjectRow = useCallback(
     (id: string, options?: { keepDrawer?: boolean }) => {
-      const target = projects.find((p) => p.id === id);
+      const target = projectsRef.current.find((p) => p.id === id);
       const targetFolderId = target?.folderId || 'general';
       setSelectedProjectId(id);
-      setExpandedFolders((prev) =>
-        prev[targetFolderId] === true ? prev : { ...prev, [targetFolderId]: true }
-      );
-      if (viewFilter === 'folder' && activeFolderFilterId !== targetFolderId) {
+      if (viewFilterRef.current === 'folder' && activeFolderFilterIdRef.current !== targetFolderId) {
         setActiveFolderFilterId(targetFolderId);
-      } else if (viewFilter === 'favorites' && target && !target.favorite) {
+      } else if (viewFilterRef.current === 'favorites' && target && !target.favorite) {
         setViewFilter('all');
       }
       setActionsMenuOpen(false);
       setConfirmDeleteId(null);
-      setRenamingId(null);
+      setContextMenu(null);
+      setRenamingTarget(null);
+      setRenameError(null);
       if (!options?.keepDrawer) {
         setMobileSidebarOpen(false);
       }
     },
-    [projects, viewFilter, activeFolderFilterId]
+    []
   );
 
-  const handleOpenProject = async (id: string, boardIdToActivate?: string) => {
-    await onBeforeSwitchProject?.();
-    let loaded = id === currentProject.id ? selectedProjectFull : await loadProject(id);
-    if (!loaded) return;
-    if (
-      boardIdToActivate &&
-      loaded.boards.some((b) => b.id === boardIdToActivate) &&
-      loaded.activeBoardId !== boardIdToActivate
-    ) {
-      loaded = await saveProject({ ...loaded, activeBoardId: boardIdToActivate }, false);
-    }
-    onSelectProject(loaded);
-    onClose();
-  };
+  const handleOpenProject = useCallback(
+    async (id: string, boardIdToActivate?: string) => {
+      if (!id) return;
+      await onBeforeSwitchProject?.();
+      let loaded =
+        id === currentProjectRef.current.id
+          ? currentProjectRef.current
+          : loadedProjectMapRef.current.get(id) || (await loadProject(id));
+      if (!loaded) return;
+      if (
+        boardIdToActivate &&
+        loaded.boards.some((b) => b.id === boardIdToActivate) &&
+        loaded.activeBoardId !== boardIdToActivate
+      ) {
+        loaded = await saveProject({ ...loaded, activeBoardId: boardIdToActivate }, false);
+      }
+      onSelectProject(loaded);
+      onClose();
+    },
+    [onBeforeSwitchProject, onSelectProject, onClose]
+  );
 
   const handleCreateFolder = async () => {
-    if (!newFolderName.trim()) {
+    const clean = sanitizeFileSystemDisplayName(newFolderName);
+    if (!clean) {
       setCreatingFolder(false);
+      setNewFolderName('');
       return;
     }
-    const created = await createFolder(newFolderName.trim());
+    if (folders.some((f) => f.name.trim().toLowerCase() === clean.toLowerCase())) {
+      setStatusMessage(`Ya existe una carpeta llamada «${clean}».`);
+      return;
+    }
+    const created = await createFolder(clean);
     setNewFolderName('');
     setCreatingFolder(false);
+    setFolders((prev) => [...prev, created]);
     setExpandedFolders((prev) => ({ ...prev, [created.id]: true }));
-    await refreshData();
+    setStatusMessage(`Carpeta «${created.name}» creada.`);
   };
 
-  const handleDeleteFolder = async (folderId: string) => {
-    if (folderId === 'general') return;
-    const inFolder = projects.filter((p) => p.folderId === folderId);
-    for (const summary of inFolder) {
-      const full = await loadProject(summary.id);
-      if (full) {
-        const moved = { ...full, folderId: 'general' };
-        await saveProject(moved, false);
-        if (moved.id === currentProject.id) onSelectProject(moved);
+  const handleDeleteFolder = useCallback(
+    async (folderId: string) => {
+      if (folderId === 'general') return;
+      const inFolder = projectsRef.current.filter(
+        (p) => (p.folderId || 'general') === folderId
+      );
+      for (const summary of inFolder) {
+        const full =
+          summary.id === currentProjectRef.current.id
+            ? currentProjectRef.current
+            : await loadProject(summary.id);
+        if (full) {
+          const moved = { ...full, folderId: 'general' };
+          const saved = await saveProject(moved, false);
+          cacheLoadedProject(saved);
+          upsertProjectSummary(buildProjectSummaryFromFull(saved));
+          syncOpenProjectInApp(saved);
+        }
       }
-    }
-    await deleteFolder(folderId);
-    if (viewFilter === 'folder' && activeFolderFilterId === folderId) {
-      setViewFilter('all');
-    }
-    await refreshData();
-  };
+      await deleteFolder(folderId);
+      setFolders((prev) => prev.filter((f) => f.id !== folderId));
+      setExpandedFolders((prev) => {
+        if (!(folderId in prev)) return prev;
+        const next = { ...prev };
+        delete next[folderId];
+        return next;
+      });
+      if (viewFilterRef.current === 'folder' && activeFolderFilterIdRef.current === folderId) {
+        setViewFilter('all');
+        setActiveFolderFilterId('general');
+      }
+      setStatusMessage('Carpeta eliminada. Sus proyectos se movieron a General.');
+    },
+    [cacheLoadedProject, upsertProjectSummary, syncOpenProjectInApp]
+  );
 
-  const handleCreateProject = async (overrideFolderId?: string) => {
-    const targetFolder =
-      overrideFolderId ||
-      (viewFilter === 'folder' ? activeFolderFilterId : selectedProjectFull?.folderId || 'general');
-    await onBeforeSwitchProject?.();
-    if (onRequestNewProject) {
+  const handleCreateProject = useCallback(
+    async (overrideFolderId?: string) => {
+      const fallbackFolder =
+        activeProjectFull?.folderId ||
+        (viewFilterRef.current === 'folder' ? activeFolderFilterIdRef.current : 'general');
+      const targetFolder = overrideFolderId || fallbackFolder || 'general';
+      await onBeforeSwitchProject?.();
+      if (onRequestNewProject) {
+        onClose();
+        onRequestNewProject(targetFolder);
+        return;
+      }
+      const proj = createNewProject(`Proyecto ${projectsRef.current.length + 1}`, targetFolder);
+      await saveProject(proj, true);
+      onSelectProject(proj);
       onClose();
-      onRequestNewProject(targetFolder);
-      return;
-    }
-    const proj = createNewProject(`Proyecto ${projects.length + 1}`, targetFolder);
-    await saveProject(proj, true);
-    onSelectProject(proj);
-    onClose();
-  };
+    },
+    [activeProjectFull?.folderId, onBeforeSwitchProject, onRequestNewProject, onSelectProject, onClose]
+  );
 
-  const handleDuplicateProject = async (id: string) => {
-    const orig = id === currentProject.id ? currentProject : await loadProject(id);
-    if (!orig) return;
-    const copy: WhiteboardProject = {
-      ...JSON.parse(JSON.stringify(orig)),
-      id: uid('proj'),
-      name: `${orig.name} (Copia)`,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    await saveProject(copy, true);
-    setStatusMessage(`Proyecto duplicado: ${copy.name}`);
-    setSelectedProjectId(copy.id);
-    await refreshData(copy.id);
-  };
-
-  const handleRenameCommit = async (id: string) => {
-    const trimmed = renameValue.trim();
-    if (!trimmed) {
-      setRenamingId(null);
-      return;
-    }
-    const orig = id === currentProject.id ? currentProject : await loadProject(id);
-    if (orig && orig.name !== trimmed) {
-      await persistProjectMutation({ ...orig, name: trimmed }, false);
-    }
-    setRenamingId(null);
-  };
-
-  const handleMoveFolder = async (id: string, folderId: string) => {
-    const orig = id === currentProject.id ? currentProject : await loadProject(id);
-    if (!orig || orig.folderId === folderId) return;
-    await persistProjectMutation({ ...orig, folderId }, false);
-    const destName = folderMap.get(folderId)?.name || folderId;
-    setStatusMessage(`Proyecto movido a «${destName}».`);
-    setActionsMenuOpen(false);
-  };
-
-  const handleToggleFavorite = async (id: string) => {
-    const orig = id === currentProject.id ? currentProject : await loadProject(id);
-    if (!orig) return;
-    const nextFav = !orig.favorite;
-    await persistProjectMutation({ ...orig, favorite: nextFav }, false);
-    setActionsMenuOpen(false);
-  };
-
-  const handleChangeProjectColor = async (id: string, color: ProjectTabColor) => {
-    const orig = id === currentProject.id ? currentProject : await loadProject(id);
-    if (!orig) return;
-    await persistProjectMutation({ ...orig, color }, false);
-  };
-
-  const handleDeleteProject = async (id: string) => {
-    if (projects.length <= 1) {
-      setStatusMessage('Debe existir al menos un proyecto local.');
-      setConfirmDeleteId(null);
-      return;
-    }
-    await deleteProject(id);
-    const remaining = projects.filter((p) => p.id !== id);
-    if (id === currentProject.id && remaining.length > 0) {
-      const nextProj = await loadProject(remaining[0].id);
-      if (nextProj) {
-        onSelectProject(nextProj);
-        setSelectedProjectId(nextProj.id);
+  const handleDuplicateProject = useCallback(
+    async (id: string) => {
+      const orig =
+        id === currentProjectRef.current.id ? currentProjectRef.current : await loadProject(id);
+      if (!orig) return;
+      const copy: WhiteboardProject = {
+        ...JSON.parse(JSON.stringify(orig)),
+        id: uid('proj'),
+        name: `${orig.name} (Copia)`,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      const saved = await saveProject(copy, true);
+      cacheLoadedProject(saved);
+      upsertProjectSummary(buildProjectSummaryFromFull(saved));
+      setStatusMessage(`Proyecto duplicado: ${saved.name}`);
+      if (viewFilterRef.current === 'folder' && activeFolderFilterIdRef.current !== (saved.folderId || 'general')) {
+        setActiveFolderFilterId(saved.folderId || 'general');
       }
-    } else if (remaining.length > 0) {
-      setSelectedProjectId(remaining[0].id);
-    }
-    setConfirmDeleteId(null);
-    setActionsMenuOpen(false);
-    await refreshData(remaining[0]?.id);
-  };
+      setSelectedProjectId(saved.id);
+    },
+    [cacheLoadedProject, upsertProjectSummary]
+  );
 
-  const handleAddBoard = async () => {
+  const startInlineRename = useCallback(
+    (target: PmInlineRenameTarget, initialName: string) => {
+      setContextMenu(null);
+      setActionsMenuOpen(false);
+      setRenameError(null);
+      setRenameValue(initialName);
+      setRenamingTarget(target);
+    },
+    []
+  );
+
+  const cancelInlineRename = useCallback(() => {
+    setRenamingTarget(null);
+    setRenameError(null);
+  }, []);
+
+  const handleRenameChange = useCallback((next: string) => {
+    setRenameValue(next);
+    setRenameError(null);
+  }, []);
+
+  const handleInlineRenameCommit = useCallback(
+    async (rawInput: string) => {
+      const target = renamingTarget;
+      if (!target) return;
+
+      const clean = sanitizeFileSystemDisplayName(rawInput);
+      if (!clean) {
+        const msg = 'El nombre no puede estar vacío.';
+        setRenameError(msg);
+        setStatusMessage(msg);
+        setRenamingTarget(null);
+        setRenameError(null);
+        return;
+      }
+
+      if (target.kind === 'folder') {
+        const currentFolder = foldersRef.current.find((f) => f.id === target.id);
+        if (!currentFolder) {
+          setRenamingTarget(null);
+          return;
+        }
+        if (currentFolder.name === clean) {
+          setRenamingTarget(null);
+          return;
+        }
+        const dup = foldersRef.current.some(
+          (f) => f.id !== target.id && f.name.trim().toLowerCase() === clean.toLowerCase()
+        );
+        if (dup) {
+          const msg = `Ya existe una carpeta llamada «${clean}».`;
+          setStatusMessage(msg);
+          onNotifyToast?.(msg, 'error');
+          setRenamingTarget(null);
+          setRenameError(null);
+          return;
+        }
+        // Actualización optimista inmediata en memoria
+        setFolders((prev) => prev.map((f) => (f.id === target.id ? { ...f, name: clean } : f)));
+        setRenamingTarget(null);
+        setRenameError(null);
+        try {
+          const savedFolder = await renameFolder(target.id, clean);
+          setFolders((prev) => prev.map((f) => (f.id === target.id ? savedFolder : f)));
+          setStatusMessage(`Carpeta renombrada a «${savedFolder.name}».`);
+        } catch {
+          setFolders((prev) =>
+            prev.map((f) => (f.id === target.id ? currentFolder : f))
+          );
+          setStatusMessage('No se pudo renombrar la carpeta.');
+        }
+        return;
+      }
+
+      if (target.kind === 'project' || target.kind === 'detail-project') {
+        const summary = projectsRef.current.find((p) => p.id === target.id);
+        if (!summary) {
+          setRenamingTarget(null);
+          return;
+        }
+        if (summary.name === clean) {
+          setRenamingTarget(null);
+          return;
+        }
+        const folderId = summary.folderId || 'general';
+        const dup = projectsRef.current.some(
+          (p) =>
+            p.id !== target.id &&
+            (p.folderId || 'general') === folderId &&
+            p.name.trim().toLowerCase() === clean.toLowerCase()
+        );
+        if (dup) {
+          const msg = `Ya existe un proyecto llamado «${clean}» en esta carpeta.`;
+          setStatusMessage(msg);
+          onNotifyToast?.(msg, 'error');
+          setRenamingTarget(null);
+          setRenameError(null);
+          return;
+        }
+        setRenamingTarget(null);
+        setRenameError(null);
+        const orig =
+          target.id === currentProjectRef.current.id
+            ? currentProjectRef.current
+            : loadedProjectMapRef.current.get(target.id) || (await loadProject(target.id));
+        if (!orig) return;
+        const saved = await persistProjectMutation({ ...orig, name: clean }, false);
+        setStatusMessage(`Proyecto renombrado a «${saved.name}».`);
+        return;
+      }
+
+      if (target.kind === 'board') {
+        const proj = activeProjectFull;
+        if (!proj) {
+          setRenamingTarget(null);
+          return;
+        }
+        const board = proj.boards.find((b) => b.id === target.id);
+        if (!board || board.name === clean) {
+          setRenamingTarget(null);
+          return;
+        }
+        const dup = proj.boards.some(
+          (b) => b.id !== target.id && b.name.trim().toLowerCase() === clean.toLowerCase()
+        );
+        if (dup) {
+          const msg = `Ya existe un tablero llamado «${clean}» en este proyecto.`;
+          setStatusMessage(msg);
+          onNotifyToast?.(msg, 'error');
+          setRenamingTarget(null);
+          setRenameError(null);
+          return;
+        }
+        setRenamingTarget(null);
+        setRenameError(null);
+        const freshProj =
+          proj.id === currentProjectRef.current.id
+            ? currentProjectRef.current
+            : loadedProjectMapRef.current.get(proj.id) || (await loadProject(proj.id));
+        if (!freshProj) return;
+        const nextBoards = freshProj.boards.map((b) =>
+          b.id === target.id ? { ...b, name: clean } : b
+        );
+        await persistProjectMutation({ ...freshProj, boards: nextBoards }, false);
+        setStatusMessage(`Tablero renombrado a «${clean}».`);
+      }
+    },
+    [renamingTarget, activeProjectFull, persistProjectMutation, onNotifyToast]
+  );
+
+  const handleMoveFolder = useCallback(
+    async (id: string, folderId: string) => {
+      const orig =
+        id === currentProjectRef.current.id
+          ? currentProjectRef.current
+          : loadedProjectMapRef.current.get(id) || (await loadProject(id));
+      if (!orig || (orig.folderId || 'general') === folderId) return;
+      await persistProjectMutation({ ...orig, folderId }, false);
+      const destName = folderMap.get(folderId)?.name || folderId;
+      setStatusMessage(`Proyecto movido a «${destName}».`);
+      setActionsMenuOpen(false);
+    },
+    [folderMap, persistProjectMutation]
+  );
+
+  const handleToggleFavorite = useCallback(
+    async (id: string) => {
+      const orig =
+        id === currentProjectRef.current.id
+          ? currentProjectRef.current
+          : loadedProjectMapRef.current.get(id) || (await loadProject(id));
+      if (!orig) return;
+      await persistProjectMutation({ ...orig, favorite: !orig.favorite }, false);
+      setActionsMenuOpen(false);
+    },
+    [persistProjectMutation]
+  );
+
+  const handleChangeProjectColor = useCallback(
+    async (id: string, color: ProjectTabColor) => {
+      const orig =
+        id === currentProjectRef.current.id
+          ? currentProjectRef.current
+          : loadedProjectMapRef.current.get(id) || (await loadProject(id));
+      if (!orig) return;
+      await persistProjectMutation({ ...orig, color }, false);
+    },
+    [persistProjectMutation]
+  );
+
+  const handleDeleteProject = useCallback(
+    async (id: string) => {
+      if (projectsRef.current.length <= 1) {
+        setStatusMessage('Debe existir al menos un proyecto local.');
+        setConfirmDeleteId(null);
+        return;
+      }
+      await deleteProject(id);
+      const remaining = projectsRef.current.filter((p) => p.id !== id);
+      setProjects(remaining);
+      setLoadedProjectMap((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Map(prev);
+        next.delete(id);
+        return next;
+      });
+      if (id === currentProjectRef.current.id && remaining.length > 0) {
+        const nextProj = await loadProject(remaining[0].id);
+        if (nextProj) {
+          cacheLoadedProject(nextProj);
+          onSelectProject(nextProj);
+          setSelectedProjectId(nextProj.id);
+        }
+      } else if (remaining.length > 0 && selectedProjectIdRef.current === id) {
+        setSelectedProjectId(remaining[0].id);
+      }
+      setConfirmDeleteId(null);
+      setActionsMenuOpen(false);
+      setStatusMessage('Proyecto eliminado.');
+    },
+    [cacheLoadedProject, onSelectProject]
+  );
+
+  const handleAddBoard = useCallback(async () => {
+    if (!activeProjectFull) return;
     const proj =
-      selectedProjectFull.id === currentProject.id
-        ? currentProject
-        : await loadProject(selectedProjectFull.id);
+      activeProjectFull.id === currentProjectRef.current.id
+        ? currentProjectRef.current
+        : loadedProjectMapRef.current.get(activeProjectFull.id) ||
+          (await loadProject(activeProjectFull.id));
     if (!proj) return;
     const newBoard = createEmptyBoard(
       `Tablero ${proj.boards.length + 1}`,
@@ -631,24 +1085,283 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
     setBoardSortAlpha(false);
     setSelectedBoardId(newBoard.id);
     setStatusMessage(`Tablero «${newBoard.name}» agregado a ${proj.name}.`);
-  };
+  }, [activeProjectFull, settings?.defaultGridSize, persistProjectMutation]);
 
-  const handleReorderBoard = async (sourceId: string, targetId: string) => {
-    if (!sourceId || !targetId || sourceId === targetId) return;
-    const proj =
-      selectedProjectFull.id === currentProject.id
-        ? currentProject
-        : await loadProject(selectedProjectFull.id);
-    if (!proj) return;
-    const list = [...proj.boards];
-    const fromIdx = list.findIndex((b) => b.id === sourceId);
-    const toIdx = list.findIndex((b) => b.id === targetId);
-    if (fromIdx < 0 || toIdx < 0) return;
-    const [moved] = list.splice(fromIdx, 1);
-    list.splice(toIdx, 0, moved);
-    setBoardSortAlpha(false);
-    await persistProjectMutation({ ...proj, boards: list }, false);
-  };
+  const handleDuplicateBoard = useCallback(
+    async (boardId: string) => {
+      if (!activeProjectFull) return;
+      const proj =
+        activeProjectFull.id === currentProjectRef.current.id
+          ? currentProjectRef.current
+          : loadedProjectMapRef.current.get(activeProjectFull.id) ||
+            (await loadProject(activeProjectFull.id));
+      if (!proj) return;
+      const idx = proj.boards.findIndex((b) => b.id === boardId);
+      if (idx < 0) return;
+      const origBoard = proj.boards[idx];
+      const copyBoard: Board = {
+        ...JSON.parse(JSON.stringify(origBoard)),
+        id: uid('brd'),
+        name: `${origBoard.name} (Copia)`,
+      };
+      const nextBoards = [...proj.boards];
+      nextBoards.splice(idx + 1, 0, copyBoard);
+      await persistProjectMutation(
+        { ...proj, boards: nextBoards, activeBoardId: copyBoard.id },
+        false
+      );
+      setSelectedBoardId(copyBoard.id);
+      setStatusMessage(`Tablero duplicado: «${copyBoard.name}».`);
+    },
+    [activeProjectFull, persistProjectMutation]
+  );
+
+  const handleDeleteBoard = useCallback(
+    async (boardId: string) => {
+      if (!activeProjectFull) return;
+      const proj =
+        activeProjectFull.id === currentProjectRef.current.id
+          ? currentProjectRef.current
+          : loadedProjectMapRef.current.get(activeProjectFull.id) ||
+            (await loadProject(activeProjectFull.id));
+      if (!proj || proj.boards.length <= 1) {
+        setStatusMessage('Cada proyecto debe conservar al menos un tablero.');
+        return;
+      }
+      const nextBoards = proj.boards.filter((b) => b.id !== boardId);
+      const nextActive =
+        proj.activeBoardId === boardId ? nextBoards[0].id : proj.activeBoardId;
+      await persistProjectMutation({ ...proj, boards: nextBoards, activeBoardId: nextActive }, false);
+      setSelectedBoardId(nextActive);
+      setStatusMessage('Tablero eliminado.');
+    },
+    [activeProjectFull, persistProjectMutation]
+  );
+
+  const handleReorderBoard = useCallback(
+    async (sourceId: string, targetId: string) => {
+      if (!activeProjectFull || !sourceId || !targetId || sourceId === targetId) return;
+      const proj =
+        activeProjectFull.id === currentProjectRef.current.id
+          ? currentProjectRef.current
+          : loadedProjectMapRef.current.get(activeProjectFull.id) ||
+            (await loadProject(activeProjectFull.id));
+      if (!proj) return;
+      const list = [...proj.boards];
+      const fromIdx = list.findIndex((b) => b.id === sourceId);
+      const toIdx = list.findIndex((b) => b.id === targetId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      setBoardSortAlpha(false);
+      await persistProjectMutation({ ...proj, boards: list }, false);
+    },
+    [activeProjectFull, persistProjectMutation]
+  );
+
+  // Handlers de menú contextual (clic derecho)
+  const handleContextMenuFolder = useCallback(
+    (e: React.MouseEvent, folder: FolderRecord) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const items: PmContextMenuItem[] = [
+        {
+          id: 'rename',
+          label: 'Editar nombre',
+          icon: <Pencil className="w-3.5 h-3.5" />,
+          onSelect: () => startInlineRename({ kind: 'folder', id: folder.id }, folder.name),
+        },
+        {
+          id: 'new-project',
+          label: 'Nuevo proyecto aquí',
+          icon: <Plus className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            void handleCreateProject(folder.id);
+          },
+        },
+      ];
+      if (folder.id !== 'general') {
+        items.push({
+          id: 'delete',
+          label: 'Eliminar carpeta',
+          icon: <Trash2 className="w-3.5 h-3.5" />,
+          danger: true,
+          dividerBefore: true,
+          onSelect: () => {
+            void handleDeleteFolder(folder.id);
+          },
+        });
+      }
+      setContextMenu({ x: e.clientX, y: e.clientY, title: folder.name, items });
+    },
+    [startInlineRename, handleCreateProject, handleDeleteFolder]
+  );
+
+  const handleContextMenuProject = useCallback(
+    (e: React.MouseEvent, project: ProjectSummary) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const items: PmContextMenuItem[] = [
+        {
+          id: 'open',
+          label: 'Abrir proyecto',
+          icon: <FolderOpen className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            void handleOpenProject(project.id);
+          },
+        },
+        {
+          id: 'rename',
+          label: 'Editar nombre',
+          icon: <Pencil className="w-3.5 h-3.5" />,
+          onSelect: () => startInlineRename({ kind: 'project', id: project.id }, project.name),
+        },
+        {
+          id: 'duplicate',
+          label: 'Duplicar',
+          icon: <Copy className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            void handleDuplicateProject(project.id);
+          },
+        },
+        {
+          id: 'favorite',
+          label: project.favorite ? 'Quitar de favoritos' : 'Marcar como favorito',
+          icon: (
+            <Star
+              className="w-3.5 h-3.5"
+              fill={project.favorite ? 'currentColor' : 'none'}
+            />
+          ),
+          onSelect: () => {
+            void handleToggleFavorite(project.id);
+          },
+        },
+        {
+          id: 'delete',
+          label: 'Eliminar proyecto',
+          icon: <Trash2 className="w-3.5 h-3.5" />,
+          danger: true,
+          dividerBefore: true,
+          disabled: projectsRef.current.length <= 1,
+          onSelect: () => {
+            void handleDeleteProject(project.id);
+          },
+        },
+      ];
+      setContextMenu({ x: e.clientX, y: e.clientY, title: project.name, items });
+    },
+    [
+      handleOpenProject,
+      startInlineRename,
+      handleDuplicateProject,
+      handleToggleFavorite,
+      handleDeleteProject,
+    ]
+  );
+
+  const handleContextMenuBoard = useCallback(
+    (e: React.MouseEvent, board: Board) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!activeProjectFull) return;
+      const canDelete = activeProjectFull.boards.length > 1;
+      const items: PmContextMenuItem[] = [
+        {
+          id: 'open',
+          label: 'Abrir tablero',
+          icon: <ExternalLink className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            void handleOpenProject(activeProjectFull.id, board.id);
+          },
+        },
+        {
+          id: 'rename',
+          label: 'Editar nombre',
+          icon: <Pencil className="w-3.5 h-3.5" />,
+          onSelect: () => startInlineRename({ kind: 'board', id: board.id }, board.name),
+        },
+        {
+          id: 'duplicate',
+          label: 'Duplicar tablero',
+          icon: <Copy className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            void handleDuplicateBoard(board.id);
+          },
+        },
+        {
+          id: 'delete',
+          label: 'Eliminar tablero',
+          icon: <Trash2 className="w-3.5 h-3.5" />,
+          danger: true,
+          dividerBefore: true,
+          disabled: !canDelete,
+          onSelect: () => {
+            void handleDeleteBoard(board.id);
+          },
+        },
+      ];
+      setContextMenu({ x: e.clientX, y: e.clientY, title: board.name, items });
+    },
+    [activeProjectFull, handleOpenProject, startInlineRename, handleDuplicateBoard, handleDeleteBoard]
+  );
+
+  // Drag & drop callbacks memoizados
+  const handleDragOverFolder = useCallback((folderId: string) => {
+    setDragOverFolderId((prev) => (prev === folderId ? prev : folderId));
+  }, []);
+
+  const handleDragLeaveFolder = useCallback((folderId: string) => {
+    setDragOverFolderId((prev) => (prev === folderId ? null : prev));
+  }, []);
+
+  const handleDropProjectOnFolder = useCallback(
+    (projectId: string, folderId: string) => {
+      setDragOverFolderId(null);
+      setDraggingProjectId(null);
+      void handleMoveFolder(projectId, folderId);
+    },
+    [handleMoveFolder]
+  );
+
+  const handleDragStartProject = useCallback((id: string) => {
+    setDraggingProjectId(id);
+  }, []);
+
+  const handleDragEndProject = useCallback(() => {
+    setDraggingProjectId(null);
+    setDragOverFolderId(null);
+  }, []);
+
+  const handleDragStartBoard = useCallback((boardId: string) => {
+    setDraggingBoardId(boardId);
+  }, []);
+
+  const handleDragOverBoard = useCallback((boardId: string) => {
+    if (!draggingBoardIdRef.current) return;
+    setDragOverBoardId((prev) => (prev === boardId ? prev : boardId));
+  }, []);
+
+  const handleDragLeaveBoard = useCallback((boardId: string) => {
+    setDragOverBoardId((prev) => (prev === boardId ? null : prev));
+  }, []);
+
+  const handleDropBoard = useCallback(
+    (sourceFromTransfer: string, targetBoardId: string) => {
+      const src = sourceFromTransfer || draggingBoardIdRef.current || '';
+      setDraggingBoardId(null);
+      setDragOverBoardId(null);
+      if (src) {
+        void handleReorderBoard(src, targetBoardId);
+      }
+    },
+    [handleReorderBoard]
+  );
+
+  const handleDragEndBoard = useCallback(() => {
+    setDraggingBoardId(null);
+    setDragOverBoardId(null);
+  }, []);
 
   const handleExportFullBackup = async () => {
     const json = await exportAllBackupJson();
@@ -668,6 +1381,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
     try {
       const text = await file.text();
       const restoredCount = await restoreBackupJson(text);
+      invalidateProjectReadCache();
       setStatusMessage(`Se restauraron ${restoredCount} proyecto(s) desde la copia de seguridad.`);
       await refreshData();
     } catch {
@@ -700,10 +1414,11 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
   };
 
   const handleCreateManualSnapshot = async () => {
+    if (!activeProjectFull) return;
     const targetProj =
-      selectedProjectFull.id === currentProject.id
+      activeProjectFull.id === currentProject.id
         ? currentProject
-        : await loadProject(selectedProjectFull.id);
+        : loadedProjectMap.get(activeProjectFull.id) || (await loadProject(activeProjectFull.id));
     if (!targetProj) return;
     try {
       const res = await saveProjectDetailed(targetProj, true, { snapshotKind: 'manual' });
@@ -734,10 +1449,11 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
   };
 
   const handleRestoreSnapshot = async (snapshotId: string) => {
+    if (!activeProjectFull) return;
     const targetProj =
-      selectedProjectFull.id === currentProject.id
+      activeProjectFull.id === currentProject.id
         ? currentProject
-        : await loadProject(selectedProjectFull.id);
+        : loadedProjectMap.get(activeProjectFull.id) || (await loadProject(activeProjectFull.id));
     if (!targetProj) return;
     try {
       const res = await restoreSnapshotWithCheckpoint(targetProj, snapshotId);
@@ -750,7 +1466,8 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
         return;
       }
 
-      setSelectedProjectFull(res.restoredProject);
+      cacheLoadedProject(res.restoredProject);
+      upsertProjectSummary(buildProjectSummaryFromFull(res.restoredProject));
       if (res.restoredProject.id === currentProject.id) {
         onSelectProject(res.restoredProject);
       }
@@ -801,7 +1518,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
 
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      const curIdx = list.findIndex((p) => p.id === selectedProjectId);
+      const curIdx = list.findIndex((p) => p.id === activeProjectId);
       const delta = e.key === 'ArrowDown' ? 1 : -1;
       const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
       const nextProj = list[nextIdx];
@@ -818,7 +1535,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
 
     if (e.key === 'Enter' && isSearchInput) {
       e.preventDefault();
-      const match = list.find((p) => p.id === selectedProjectId) || list[0];
+      const match = list.find((p) => p.id === activeProjectId) || list[0];
       if (match) {
         handleSelectProjectRow(match.id);
         requestAnimationFrame(() => {
@@ -831,6 +1548,8 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
   };
 
   const handleBoardListKeyDown = (e: React.KeyboardEvent) => {
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl && (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA')) return;
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
     if (displayedBoards.length === 0) return;
     e.preventDefault();
@@ -842,28 +1561,33 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
   };
 
   const selectedSummary = useMemo(
-    () => projects.find((p) => p.id === selectedProjectId),
-    [projects, selectedProjectId]
+    () => (activeProjectId ? projects.find((p) => p.id === activeProjectId) : undefined),
+    [projects, activeProjectId]
   );
 
   const selectedSizeBytes = useMemo(() => {
     if (selectedSummary?.sizeBytes) return selectedSummary.sizeBytes;
+    if (!activeProjectFull) return 0;
     try {
-      return new Blob([JSON.stringify(selectedProjectFull)]).size;
+      return new Blob([JSON.stringify(activeProjectFull)]).size;
     } catch {
       return 0;
     }
-  }, [selectedSummary?.sizeBytes, selectedProjectFull]);
+  }, [selectedSummary?.sizeBytes, activeProjectFull]);
 
-  const selectedProjectColorHex = resolveProjectColorHex(
-    selectedProjectFull.id,
-    selectedProjectFull.color ?? selectedSummary?.color
-  );
+  const selectedProjectColorHex = activeProjectFull
+    ? resolveProjectColorHex(activeProjectFull.id, activeProjectFull.color ?? selectedSummary?.color)
+    : '';
 
-  const selectedFolderName =
-    folderMap.get(selectedProjectFull.folderId || 'general')?.name || 'General';
+  const selectedFolderName = activeProjectFull
+    ? folderMap.get(activeProjectFull.folderId || 'general')?.name || 'General'
+    : '';
 
-  const isSelectedCurrentOpen = selectedProjectFull.id === currentProject.id;
+  const isSelectedCurrentOpen = Boolean(activeProjectFull && activeProjectFull.id === currentProject.id);
+
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+
+  const isProjectLoading = Boolean(activeProjectId && loadingProjectId === activeProjectId && !activeProjectFull);
 
   return (
     <div
@@ -961,7 +1685,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                     color: 'var(--pm-muted)',
                   }}
                 >
-                  {snapshots.length} de {MAX_PROJECT_VERSIONS}
+                  {activeSnapshots.length} de {MAX_PROJECT_VERSIONS}
                 </span>
               </button>
             </nav>
@@ -1119,7 +1843,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                     </div>
                     <div className="space-y-0.5">
                       {recentProjects.map((rp) => {
-                        const isSel = rp.id === selectedProjectId;
+                        const isSel = rp.id === activeProjectId;
                         const barColor = resolveProjectColorHex(rp.id, rp.color);
                         return (
                           <button
@@ -1127,6 +1851,8 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                             type="button"
                             onClick={() => handleSelectProjectRow(rp.id)}
                             onDoubleClick={() => handleOpenProject(rp.id)}
+                            onContextMenu={(e) => handleContextMenuProject(e, rp)}
+                            title={`${rp.name} (clic derecho para opciones)`}
                             className={`pm-row-btn pm-focus w-full min-h-[34px] px-2.5 rounded-lg flex items-center gap-2.5 text-xs text-left ${
                               isSel ? 'pm-row-selected font-semibold' : 'font-medium'
                             }`}
@@ -1178,7 +1904,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                         value={newFolderName}
                         onChange={(e) => setNewFolderName(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter') handleCreateFolder();
+                          if (e.key === 'Enter') void handleCreateFolder();
                           if (e.key === 'Escape') {
                             e.stopPropagation();
                             setCreatingFolder(false);
@@ -1191,7 +1917,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                       />
                       <button
                         type="button"
-                        onClick={handleCreateFolder}
+                        onClick={() => void handleCreateFolder()}
                         aria-label="Confirmar carpeta"
                         className="theme-accent-btn pm-focus w-8 h-8 rounded-md flex items-center justify-center shrink-0"
                       >
@@ -1202,192 +1928,56 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
 
                   <div className="space-y-1">
                     {folders.map((folder) => {
-                      const folderProjects = projects.filter(
-                        (p) =>
-                          (p.folderId || 'general') === folder.id &&
-                          (!normalizedQuery || p.name.toLowerCase().includes(normalizedQuery))
-                      );
-                      const totalInFolder = projects.filter(
-                        (p) => (p.folderId || 'general') === folder.id
-                      ).length;
+                      const rawFolderProjects = projectsByFolderId.get(folder.id) || [];
+                      const visibleFolderProjects = normalizedQuery
+                        ? rawFolderProjects.filter((p) =>
+                            p.name.toLowerCase().includes(normalizedQuery)
+                          )
+                        : rawFolderProjects;
                       const isExpanded = normalizedQuery
-                        ? folderProjects.length > 0
+                        ? visibleFolderProjects.length > 0
                         : expandedFolders[folder.id] !== false;
                       const isFolderSelected =
                         viewFilter === 'folder' && activeFolderFilterId === folder.id;
-                      const isDragTarget = dragOverFolderId === folder.id;
 
                       return (
-                        <div
+                        <PmFolderNode
                           key={folder.id}
-                          onDragOver={(e) => {
-                            if (!draggingProjectId) return;
-                            e.preventDefault();
-                            if (dragOverFolderId !== folder.id) {
-                              setDragOverFolderId(folder.id);
-                            }
-                          }}
-                          onDragLeave={() => {
-                            if (dragOverFolderId === folder.id) setDragOverFolderId(null);
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            const pid = e.dataTransfer.getData('text/abaco-project') || draggingProjectId;
-                            setDragOverFolderId(null);
-                            setDraggingProjectId(null);
-                            if (pid) handleMoveFolder(pid, folder.id);
-                          }}
-                          className="rounded-lg transition-colors"
-                          style={{
-                            boxShadow: isDragTarget
-                              ? 'inset 0 0 0 2px var(--pm-accent)'
-                              : undefined,
-                            backgroundColor: isDragTarget ? 'var(--pm-selected-bg)' : undefined,
-                          }}
-                        >
-                          <div className="group flex items-center gap-0.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setExpandedFolders((prev) => ({
-                                  ...prev,
-                                  [folder.id]: !isExpanded,
-                                }));
-                              }}
-                              aria-label={
-                                isExpanded ? `Contraer ${folder.name}` : `Expandir ${folder.name}`
-                              }
-                              className="pm-row-btn pm-focus w-6 h-8 rounded flex items-center justify-center shrink-0"
-                              style={{ color: 'var(--pm-muted)' }}
-                            >
-                              {isExpanded ? (
-                                <ChevronDown className="w-3.5 h-3.5" />
-                              ) : (
-                                <ChevronRight className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setViewFilter('folder');
-                                setActiveFolderFilterId(folder.id);
-                                setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
-                              }}
-                              className={`pm-row-btn pm-focus flex-1 min-w-0 min-h-[34px] px-1.5 rounded-lg flex items-center justify-between gap-2 text-xs ${
-                                isFolderSelected ? 'pm-row-selected font-semibold' : 'font-medium'
-                              }`}
-                            >
-                              <span className="flex items-center gap-2 min-w-0">
-                                <NotebookFolderGlyph />
-                                <span className="truncate">{folder.name}</span>
-                              </span>
-                              <span
-                                className="tabular-nums text-[11px] shrink-0"
-                                style={{ color: 'var(--pm-muted)' }}
-                              >
-                                {totalInFolder}
-                              </span>
-                            </button>
-
-                            {folder.id !== 'general' && (
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteFolder(folder.id)}
-                                aria-label={`Eliminar carpeta ${folder.name}`}
-                                title="Eliminar carpeta (mueve sus proyectos a General)"
-                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 pm-focus w-7 h-7 rounded flex items-center justify-center shrink-0"
-                                style={{ color: 'var(--pm-danger-text)' }}
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
-                            )}
-                          </div>
-
-                          {isExpanded && (
-                            <div className="pl-5 pr-0.5 py-0.5 space-y-0.5">
-                              {folderProjects.map((proj) => {
-                                const isSel = proj.id === selectedProjectId;
-                                const isOpen = proj.id === currentProject.id;
-                                const barHex = resolveProjectColorHex(proj.id, proj.color);
-                                return (
-                                  <button
-                                    key={proj.id}
-                                    ref={(el) => {
-                                      if (el) {
-                                        projectButtonRefs.current.set(proj.id, el);
-                                      } else {
-                                        projectButtonRefs.current.delete(proj.id);
-                                      }
-                                    }}
-                                    type="button"
-                                    draggable
-                                    onDragStart={(e) => {
-                                      setDraggingProjectId(proj.id);
-                                      e.dataTransfer.setData('text/abaco-project', proj.id);
-                                      e.dataTransfer.effectAllowed = 'move';
-                                    }}
-                                    onDragEnd={() => {
-                                      setDraggingProjectId(null);
-                                      setDragOverFolderId(null);
-                                    }}
-                                    onClick={() => handleSelectProjectRow(proj.id)}
-                                    onDoubleClick={() => handleOpenProject(proj.id)}
-                                    className={`pm-row-btn pm-focus w-full min-h-[34px] px-2 rounded-lg flex items-center justify-between gap-2 text-xs text-left ${
-                                      isSel ? 'pm-row-selected font-semibold' : 'font-medium'
-                                    }`}
-                                  >
-                                    <span className="flex items-center gap-2 min-w-0">
-                                      <span
-                                        className="w-1 h-4 rounded-full shrink-0"
-                                        style={{ backgroundColor: barHex }}
-                                        aria-hidden="true"
-                                      />
-                                      <span className="truncate">{proj.name}</span>
-                                    </span>
-                                    <span className="flex items-center gap-1.5 shrink-0">
-                                      {proj.favorite && (
-                                        <Star
-                                          className="w-3 h-3"
-                                          style={{ color: 'var(--pm-accent-text)' }}
-                                          fill="currentColor"
-                                          aria-label="Favorito"
-                                        />
-                                      )}
-                                      {isOpen && (
-                                        <span
-                                          className="w-2 h-2 rounded-full"
-                                          style={{ backgroundColor: 'var(--pm-accent)' }}
-                                          title="Proyecto abierto actualmente"
-                                        />
-                                      )}
-                                      <span
-                                        className="tabular-nums text-[11px]"
-                                        style={{ color: 'var(--pm-muted)' }}
-                                      >
-                                        {proj.boardCount}
-                                      </span>
-                                    </span>
-                                  </button>
-                                );
-                              })}
-
-                              {folderProjects.length === 0 && !normalizedQuery && (
-                                <div className="px-2 py-1.5 flex items-center justify-between text-[11px]">
-                                  <span style={{ color: 'var(--pm-muted)' }}>Carpeta vacía</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCreateProject(folder.id)}
-                                    className="pm-focus font-medium hover:underline"
-                                    style={{ color: 'var(--pm-accent-text)' }}
-                                  >
-                                    Crear aquí
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
+                          folder={folder}
+                          folderProjects={visibleFolderProjects}
+                          totalInFolder={rawFolderProjects.length}
+                          isExpanded={isExpanded}
+                          isFolderSelected={isFolderSelected}
+                          isDragTarget={dragOverFolderId === folder.id}
+                          isRenamingFolder={
+                            renamingTarget?.kind === 'folder' && renamingTarget.id === folder.id
+                          }
+                          activeProjectId={activeProjectId}
+                          openProjectId={currentProject.id}
+                          renamingTarget={renamingTarget}
+                          renameValue={renameValue}
+                          renameError={renameError}
+                          hasSearchQuery={Boolean(normalizedQuery)}
+                          draggingProjectId={draggingProjectId}
+                          resolveColorHex={resolveProjectColorHex}
+                          onToggleExpand={handleToggleFolderExpand}
+                          onSelectFolder={handleSelectFolderFilter}
+                          onDeleteFolder={(fid) => void handleDeleteFolder(fid)}
+                          onCreateProjectInFolder={(fid) => void handleCreateProject(fid)}
+                          onDragOverFolder={handleDragOverFolder}
+                          onDragLeaveFolder={handleDragLeaveFolder}
+                          onDropProjectOnFolder={handleDropProjectOnFolder}
+                          onContextMenuFolder={handleContextMenuFolder}
+                          onRegisterProjectRef={registerProjectRef}
+                          onSelectProject={handleSelectProjectRow}
+                          onOpenProject={(pid) => void handleOpenProject(pid)}
+                          onDragStartProject={handleDragStartProject}
+                          onDragEndProject={handleDragEndProject}
+                          onContextMenuProject={handleContextMenuProject}
+                          onRenameChange={handleRenameChange}
+                          onRenameCommit={(val) => void handleInlineRenameCommit(val)}
+                          onRenameCancel={cancelInlineRename}
+                        />
                       );
                     })}
                   </div>
@@ -1395,7 +1985,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                   {/* + Nuevo proyecto */}
                   <button
                     type="button"
-                    onClick={() => handleCreateProject()}
+                    onClick={() => void handleCreateProject()}
                     className="pm-row-btn pm-focus w-full min-h-[38px] mt-2 px-3 rounded-lg flex items-center gap-2 text-xs font-medium"
                     style={{ color: 'var(--pm-accent-text)' }}
                   >
@@ -1418,7 +2008,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                   <div className="grid grid-cols-2 gap-2 mt-2.5">
                     <button
                       type="button"
-                      onClick={handleExportFullBackup}
+                      onClick={() => void handleExportFullBackup()}
                       title="Descargar copia de seguridad de todos los proyectos"
                       className="pm-row-btn pm-focus min-h-[36px] px-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap"
                       style={{ borderColor: 'var(--pm-border)' }}
@@ -1441,8 +2031,9 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
               </div>
             </aside>
 
-            {/* CENTER PANEL: Boards of Selected Project (~250 px) */}
+            {/* CENTER PANEL: Boards strictly scoped to the selected project (~250 px) */}
             <section
+              key={`boards-pane-${activeProjectId || 'empty'}`}
               aria-label="Tableros del proyecto seleccionado"
               className="pm-center w-[250px] max-sm:w-[200px] shrink-0 border-r flex flex-col min-h-0"
               onKeyDown={handleBoardListKeyDown}
@@ -1453,8 +2044,9 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
               >
                 <button
                   type="button"
-                  onClick={handleAddBoard}
-                  className="pm-row-btn pm-focus flex-1 min-h-[40px] px-3 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap"
+                  disabled={!activeProjectFull}
+                  onClick={() => void handleAddBoard()}
+                  className="pm-row-btn pm-focus flex-1 min-h-[40px] px-3 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-45 disabled:pointer-events-none"
                   style={{
                     backgroundColor: 'var(--pm-card-bg)',
                     borderColor: 'var(--pm-border)',
@@ -1465,6 +2057,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={!activeProjectFull}
                   onClick={() => setBoardSortAlpha((v) => !v)}
                   aria-label="Ordenar tableros"
                   title={
@@ -1472,7 +2065,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                       ? 'Orden alfabético activo (clic para orden original)'
                       : 'Ordenar tableros alfabéticamente'
                   }
-                  className={`pm-row-btn pm-focus w-10 h-10 rounded-lg border flex items-center justify-center shrink-0 ${
+                  className={`pm-row-btn pm-focus w-10 h-10 rounded-lg border flex items-center justify-center shrink-0 disabled:opacity-45 disabled:pointer-events-none ${
                     boardSortAlpha ? 'pm-row-selected' : ''
                   }`}
                   style={{ borderColor: 'var(--pm-border)' }}
@@ -1482,101 +2075,108 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
               </div>
 
               <div className="flex-1 overflow-y-auto panel-scroll p-2.5 space-y-1.5">
-                {displayedBoards.map((board) => {
-                  const originalIdx = selectedProjectFull.boards.findIndex(
-                    (b) => b.id === board.id
-                  );
-                  const isActiveBoard = board.id === selectedBoard?.id;
-                  const isDropTarget = dragOverBoardId === board.id && draggingBoardId !== board.id;
-
-                  return (
-                    <button
-                      key={board.id}
-                      type="button"
-                      draggable={!boardSortAlpha}
-                      onDragStart={(e) => {
-                        setDraggingBoardId(board.id);
-                        e.dataTransfer.setData('text/abaco-board', board.id);
-                        e.dataTransfer.effectAllowed = 'move';
-                      }}
-                      onDragOver={(e) => {
-                        if (!draggingBoardId || boardSortAlpha) return;
-                        e.preventDefault();
-                        if (dragOverBoardId !== board.id) setDragOverBoardId(board.id);
-                      }}
-                      onDragLeave={() => {
-                        if (dragOverBoardId === board.id) setDragOverBoardId(null);
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        const src = e.dataTransfer.getData('text/abaco-board') || draggingBoardId;
-                        setDraggingBoardId(null);
-                        setDragOverBoardId(null);
-                        if (src) handleReorderBoard(src, board.id);
-                      }}
-                      onDragEnd={() => {
-                        setDraggingBoardId(null);
-                        setDragOverBoardId(null);
-                      }}
-                      onClick={() => setSelectedBoardId(board.id)}
-                      onDoubleClick={() => handleOpenProject(selectedProjectFull.id, board.id)}
-                      className={`pm-row-btn pm-focus w-full min-h-[54px] px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-left ${
-                        isActiveBoard ? 'pm-row-selected' : ''
-                      }`}
-                      style={{
-                        boxShadow: isDropTarget
-                          ? 'inset 0 2px 0 0 var(--pm-accent)'
-                          : undefined,
-                      }}
+                {!activeProjectId ? (
+                  <div className="h-full min-h-[160px] flex flex-col items-center justify-center text-center px-3 gap-1.5">
+                    <FolderOpen
+                      className="w-5 h-5"
+                      style={{ color: 'var(--pm-muted)', opacity: 0.7 }}
+                    />
+                    <p className="text-xs font-medium" style={{ color: 'var(--pm-muted)' }}>
+                      Sin proyecto seleccionado
+                    </p>
+                    <p
+                      className="text-[11px] leading-snug"
+                      style={{ color: 'var(--pm-muted)', opacity: 0.8 }}
                     >
+                      {viewFilter === 'folder'
+                        ? 'Esta carpeta no contiene tableros todavía.'
+                        : 'Selecciona un proyecto para ver sus tableros.'}
+                    </p>
+                  </div>
+                ) : isProjectLoading ? (
+                  <div className="space-y-1.5 py-1" aria-busy="true">
+                    {[0, 1, 2].map((i) => (
                       <div
-                        className="w-[46px] h-[34px] rounded-md border overflow-hidden shrink-0"
-                        style={{ borderColor: 'var(--pm-border)' }}
-                      >
-                        <BoardPreviewCanvas
+                        key={i}
+                        className="h-[54px] rounded-lg border animate-pulse"
+                        style={{
+                          backgroundColor: 'var(--pm-card-bg)',
+                          borderColor: 'var(--pm-border-subtle)',
+                        }}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <>
+                    {displayedBoards.map((board) => {
+                      const originalIdx = activeProjectFull
+                        ? activeProjectFull.boards.findIndex((b) => b.id === board.id)
+                        : 0;
+                      return (
+                        <PmBoardRow
+                          key={`${activeProjectId}-${board.id}`}
                           board={board}
+                          originalIndex={originalIdx >= 0 ? originalIdx : 0}
+                          projectId={activeProjectId}
                           settings={settings}
                           cadConfig={cadConfig}
-                          variant="thumb"
+                          isActive={board.id === selectedBoard?.id}
+                          isDropTarget={
+                            dragOverBoardId === board.id && draggingBoardId !== board.id
+                          }
+                          isDraggable={!boardSortAlpha}
+                          isRenaming={
+                            renamingTarget?.kind === 'board' && renamingTarget.id === board.id
+                          }
+                          renameValue={renameValue}
+                          renameError={
+                            renamingTarget?.kind === 'board' && renamingTarget.id === board.id
+                              ? renameError
+                              : null
+                          }
+                          onSelect={setSelectedBoardId}
+                          onOpen={(pid, bid) => void handleOpenProject(pid, bid)}
+                          onDragStartBoard={handleDragStartBoard}
+                          onDragOverBoard={handleDragOverBoard}
+                          onDragLeaveBoard={handleDragLeaveBoard}
+                          onDropBoard={handleDropBoard}
+                          onDragEndBoard={handleDragEndBoard}
+                          onContextMenuBoard={handleContextMenuBoard}
+                          onRenameChange={handleRenameChange}
+                          onRenameCommit={(val) => void handleInlineRenameCommit(val)}
+                          onRenameCancel={cancelInlineRename}
                         />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold truncate">{board.name}</div>
-                        <div
-                          className="text-[11px] tabular-nums mt-0.5"
-                          style={{ color: 'var(--pm-muted)' }}
+                      );
+                    })}
+
+                    {activeProjectFull && displayedBoards.length === 0 && (
+                      <div className="p-4 text-center space-y-2">
+                        <p className="text-xs" style={{ color: 'var(--pm-muted)' }}>
+                          Este proyecto aún no tiene tableros.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void handleAddBoard()}
+                          className="theme-accent-btn pm-focus px-3 min-h-[36px] rounded-lg text-xs font-medium"
                         >
-                          Tablero {originalIdx + 1}
-                        </div>
+                          Crear primer tablero
+                        </button>
                       </div>
-                    </button>
-                  );
-                })}
+                    )}
 
-                {displayedBoards.length === 0 && (
-                  <div className="p-4 text-center space-y-2">
-                    <p className="text-xs" style={{ color: 'var(--pm-muted)' }}>
-                      Este proyecto aún no tiene tableros.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={handleAddBoard}
-                      className="theme-accent-btn pm-focus px-3 min-h-[36px] rounded-lg text-xs font-medium"
-                    >
-                      Crear primer tablero
-                    </button>
-                  </div>
+                    {activeProjectFull && (
+                      <button
+                        type="button"
+                        onClick={() => void handleAddBoard()}
+                        className="pm-row-btn pm-focus w-full min-h-[38px] mt-1 px-3 rounded-lg flex items-center gap-2 text-xs font-medium"
+                        style={{ color: 'var(--pm-accent-text)' }}
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Nuevo tablero</span>
+                      </button>
+                    )}
+                  </>
                 )}
-
-                <button
-                  type="button"
-                  onClick={handleAddBoard}
-                  className="pm-row-btn pm-focus w-full min-h-[38px] mt-1 px-3 rounded-lg flex items-center gap-2 text-xs font-medium"
-                  style={{ color: 'var(--pm-accent-text)' }}
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Nuevo tablero</span>
-                </button>
               </div>
 
               <div
@@ -1586,13 +2186,20 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                   color: 'var(--pm-muted)',
                 }}
               >
-                {boardSortAlpha ? 'Vista ordenada A–Z' : 'Arrastra para reordenar'}
+                {!activeProjectId
+                  ? 'Carpeta vacía o sin selección'
+                  : boardSortAlpha
+                  ? 'Vista ordenada A–Z'
+                  : 'Arrastra para reordenar · clic derecho'}
               </div>
             </section>
 
             {/* RIGHT PANEL: Project Header, Live Board Preview, Project Version History */}
-            <main className="pm-detail flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden">
-              {filteredProjects.length === 0 ? (
+            <main
+              key={`detail-pane-${activeProjectId || 'empty'}`}
+              className="pm-detail flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden"
+            >
+              {filteredProjects.length === 0 || !activeProjectId ? (
                 <div className="flex-1 flex flex-col items-center justify-center p-8 text-center max-w-sm mx-auto">
                   <div
                     className="w-12 h-12 rounded-xl flex items-center justify-center mb-3 border"
@@ -1622,7 +2229,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                       ? 'Marca un proyecto como favorito desde su menú de opciones para acceder rápido aquí.'
                       : 'Crea un nuevo proyecto aquí o arrastra uno desde otra carpeta.'}
                   </p>
-                  <div className="flex items-center gap-2 mt-4">
+                  <div className="flex items-center gap-2 mt-4 flex-wrap justify-center">
                     {normalizedQuery && (
                       <button
                         type="button"
@@ -1646,7 +2253,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        handleCreateProject(
+                        void handleCreateProject(
                           viewFilter === 'folder' ? activeFolderFilterId : 'general'
                         )
                       }
@@ -1656,6 +2263,10 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                       <span>Nuevo proyecto</span>
                     </button>
                   </div>
+                </div>
+              ) : !activeProjectFull ? (
+                <div className="flex-1 flex items-center justify-center p-8 text-xs" style={{ color: 'var(--pm-muted)' }}>
+                  Cargando proyecto...
                 </div>
               ) : (
                 <>
@@ -1668,29 +2279,23 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                         aria-hidden="true"
                       />
                       <div className="min-w-0 flex-1">
-                        {renamingId === selectedProjectFull.id ? (
-                          <div className="flex items-center gap-2 max-w-md">
-                            <input
-                              autoFocus
-                              type="text"
+                        {renamingTarget?.kind === 'detail-project' &&
+                        renamingTarget.id === activeProjectFull.id ? (
+                          <div className="max-w-md">
+                            <PmInlineRenameInput
                               value={renameValue}
-                              onChange={(e) => setRenameValue(e.target.value)}
-                              onBlur={() => handleRenameCommit(selectedProjectFull.id)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') handleRenameCommit(selectedProjectFull.id);
-                                if (e.key === 'Escape') {
-                                  e.stopPropagation();
-                                  setRenamingId(null);
-                                }
-                              }}
-                              aria-label="Nuevo nombre del proyecto"
-                              className="pm-input pm-focus w-full h-9 px-2.5 rounded-lg text-base font-bold"
+                              ariaLabel="Nuevo nombre del proyecto"
+                              error={renameError}
+                              className="h-9 text-base font-bold px-2.5"
+                              onChange={handleRenameChange}
+                              onCommit={(val) => void handleInlineRenameCommit(val)}
+                              onCancel={cancelInlineRename}
                             />
                           </div>
                         ) : (
                           <div className="flex items-center gap-2 min-w-0 flex-wrap">
                             <h3 className="text-xl font-bold tracking-tight truncate">
-                              {selectedProjectFull.name}
+                              {activeProjectFull.name}
                             </h3>
                             {isSelectedCurrentOpen && (
                               <span
@@ -1714,12 +2319,12 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                           <span>{selectedFolderName}</span>
                           <span aria-hidden="true">·</span>
                           <span>
-                            {selectedProjectFull.boards.length}{' '}
-                            {selectedProjectFull.boards.length === 1 ? 'tablero' : 'tableros'}
+                            {activeProjectFull.boards.length}{' '}
+                            {activeProjectFull.boards.length === 1 ? 'tablero' : 'tableros'}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>
-                            Modificado {formatHeaderModifiedDate(selectedProjectFull.updatedAt)}
+                            Modificado {formatHeaderModifiedDate(activeProjectFull.updatedAt)}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>{formatBytes(selectedSizeBytes)}</span>
@@ -1732,7 +2337,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          handleOpenProject(selectedProjectFull.id, selectedBoard?.id)
+                          void handleOpenProject(activeProjectFull.id, selectedBoard?.id)
                         }
                         className="theme-accent-btn pm-focus px-4 min-h-[40px] rounded-lg text-xs font-semibold whitespace-nowrap"
                       >
@@ -1741,10 +2346,12 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => {
-                          setRenamingId(selectedProjectFull.id);
-                          setRenameValue(selectedProjectFull.name);
-                        }}
+                        onClick={() =>
+                          startInlineRename(
+                            { kind: 'detail-project', id: activeProjectFull.id },
+                            activeProjectFull.name
+                          )
+                        }
                         aria-label="Renombrar proyecto"
                         title="Renombrar proyecto"
                         className="pm-row-btn pm-focus w-10 h-10 rounded-lg border flex items-center justify-center"
@@ -1755,7 +2362,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => handleDuplicateProject(selectedProjectFull.id)}
+                        onClick={() => void handleDuplicateProject(activeProjectFull.id)}
                         aria-label="Duplicar proyecto"
                         title="Duplicar proyecto"
                         className="pm-row-btn pm-focus w-10 h-10 rounded-lg border flex items-center justify-center"
@@ -1789,20 +2396,20 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                             <button
                               type="button"
                               role="menuitem"
-                              onClick={() => handleToggleFavorite(selectedProjectFull.id)}
+                              onClick={() => void handleToggleFavorite(activeProjectFull.id)}
                               className="pm-row-btn pm-focus w-full min-h-[36px] px-2.5 rounded-lg flex items-center gap-2 text-xs font-medium text-left"
                             >
                               <Star
                                 className="w-3.5 h-3.5"
                                 style={{
-                                  color: selectedProjectFull.favorite
+                                  color: activeProjectFull.favorite
                                     ? 'var(--pm-accent-text)'
                                     : 'var(--pm-muted)',
                                 }}
-                                fill={selectedProjectFull.favorite ? 'currentColor' : 'none'}
+                                fill={activeProjectFull.favorite ? 'currentColor' : 'none'}
                               />
                               <span>
-                                {selectedProjectFull.favorite
+                                {activeProjectFull.favorite
                                   ? 'Quitar de favoritos'
                                   : 'Marcar como favorito'}
                               </span>
@@ -1826,7 +2433,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                                       key={col.id}
                                       type="button"
                                       onClick={() =>
-                                        handleChangeProjectColor(selectedProjectFull.id, col.id)
+                                        void handleChangeProjectColor(activeProjectFull.id, col.id)
                                       }
                                       aria-label={`Color ${col.label}`}
                                       title={col.label}
@@ -1861,9 +2468,9 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                               <div className="px-2 pb-1">
                                 <select
                                   id="pm-move-folder-select"
-                                  value={selectedProjectFull.folderId || 'general'}
+                                  value={activeProjectFull.folderId || 'general'}
                                   onChange={(e) =>
-                                    handleMoveFolder(selectedProjectFull.id, e.target.value)
+                                    void handleMoveFolder(activeProjectFull.id, e.target.value)
                                   }
                                   className="pm-input pm-focus w-full h-8 px-2 rounded-md text-xs"
                                 >
@@ -1880,18 +2487,18 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                               className="border-t pt-1.5"
                               style={{ borderColor: 'var(--pm-border-subtle)' }}
                             >
-                              {confirmDeleteId === selectedProjectFull.id ? (
+                              {confirmDeleteId === activeProjectFull.id ? (
                                 <div
                                   className="p-2 rounded-lg space-y-2"
                                   style={{ backgroundColor: 'var(--pm-danger-bg)' }}
                                 >
                                   <p className="text-[11px] font-medium">
-                                    ¿Eliminar «{selectedProjectFull.name}» permanentemente?
+                                    ¿Eliminar «{activeProjectFull.name}» permanentemente?
                                   </p>
                                   <div className="flex items-center gap-1.5">
                                     <button
                                       type="button"
-                                      onClick={() => handleDeleteProject(selectedProjectFull.id)}
+                                      onClick={() => void handleDeleteProject(activeProjectFull.id)}
                                       className="pm-focus flex-1 min-h-[32px] px-2 rounded-md text-xs font-semibold border"
                                       style={{
                                         borderColor: 'var(--pm-danger-text)',
@@ -1914,7 +2521,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                                 <button
                                   type="button"
                                   role="menuitem"
-                                  onClick={() => setConfirmDeleteId(selectedProjectFull.id)}
+                                  onClick={() => setConfirmDeleteId(activeProjectFull.id)}
                                   className="pm-row-btn pm-focus w-full min-h-[36px] px-2.5 rounded-lg flex items-center gap-2 text-xs font-medium text-left"
                                   style={{ color: 'var(--pm-danger-text)' }}
                                 >
@@ -1980,8 +2587,8 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                         className="text-[11px] tabular-nums"
                         style={{ color: 'var(--pm-muted)' }}
                       >
-                        {snapshots.length}{' '}
-                        {snapshots.length === 1 ? 'versión guardada' : 'versiones guardadas'}
+                        {activeSnapshots.length}{' '}
+                        {activeSnapshots.length === 1 ? 'versión guardada' : 'versiones guardadas'}
                       </span>
                     </div>
 
@@ -2003,7 +2610,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                         </div>
                         <div className="flex items-center gap-4 shrink-0 text-xs tabular-nums">
                           <span style={{ color: 'var(--pm-muted)' }}>
-                            {formatCompactTimestamp(selectedProjectFull.updatedAt)}
+                            {formatCompactTimestamp(activeProjectFull.updatedAt)}
                           </span>
                           <span style={{ color: 'var(--pm-muted)' }}>
                             {formatBytes(selectedSizeBytes)}
@@ -2018,7 +2625,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                       </div>
 
                       {/* Saved snapshot rows */}
-                      {snapshots.map((snap) => (
+                      {activeSnapshots.map((snap) => (
                         <div
                           key={snap.snapshotId}
                           className="pm-row-btn min-h-[38px] px-3 py-1.5 rounded-lg flex items-center justify-between gap-3 border"
@@ -2042,7 +2649,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                             </span>
                             <button
                               type="button"
-                              onClick={() => handleRestoreSnapshot(snap.snapshotId)}
+                              onClick={() => void handleRestoreSnapshot(snap.snapshotId)}
                               className="pm-row-btn pm-focus min-w-[68px] min-h-[30px] px-2.5 rounded-md border text-xs font-medium"
                               style={{ borderColor: 'var(--pm-border)' }}
                             >
@@ -2052,7 +2659,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                         </div>
                       ))}
 
-                      {snapshots.length === 0 && (
+                      {activeSnapshots.length === 0 && (
                         <div
                           className="px-3 py-2 text-[11px] flex items-center justify-between"
                           style={{ color: 'var(--pm-muted)' }}
@@ -2060,7 +2667,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                           <span>Sin versiones previas guardadas todavía.</span>
                           <button
                             type="button"
-                            onClick={handleCreateManualSnapshot}
+                            onClick={() => void handleCreateManualSnapshot()}
                             className="pm-focus font-medium hover:underline"
                             style={{ color: 'var(--pm-accent-text)' }}
                           >
@@ -2080,8 +2687,8 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
             <div className="flex items-center justify-between mb-3 gap-4 flex-wrap">
               <div>
                 <h3 className="text-sm font-semibold">
-                  Historial de versiones ({snapshots.length} de {MAX_PROJECT_VERSIONS}) —{' '}
-                  {selectedProjectFull.name}
+                  Historial de versiones ({activeSnapshots.length} de {MAX_PROJECT_VERSIONS}) —{' '}
+                  {activeProjectFull?.name || 'Sin proyecto'}
                 </h3>
                 <p className="text-xs mt-0.5" style={{ color: 'var(--pm-muted)' }}>
                   Se conservan las últimas {MAX_PROJECT_VERSIONS} versiones. Al guardar una nueva,
@@ -2090,8 +2697,9 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={handleCreateManualSnapshot}
-                className="theme-accent-btn pm-focus flex items-center gap-1.5 px-3.5 min-h-[40px] text-xs font-semibold rounded-lg whitespace-nowrap shrink-0"
+                disabled={!activeProjectFull}
+                onClick={() => void handleCreateManualSnapshot()}
+                className="theme-accent-btn pm-focus flex items-center gap-1.5 px-3.5 min-h-[40px] text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 disabled:opacity-45"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Guardar versión ahora</span>
@@ -2102,7 +2710,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
               className="flex-1 overflow-y-auto panel-scroll rounded-xl border divide-y"
               style={{ borderColor: 'var(--pm-border)' }}
             >
-              {snapshots.map((snap) => (
+              {activeSnapshots.map((snap) => (
                 <div
                   key={snap.snapshotId}
                   className="px-4 py-3 flex items-center justify-between gap-4"
@@ -2130,7 +2738,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => handleRestoreSnapshot(snap.snapshotId)}
+                    onClick={() => void handleRestoreSnapshot(snap.snapshotId)}
                     className="pm-row-btn pm-focus flex items-center gap-1.5 px-3 min-h-[36px] text-xs font-medium border rounded-lg whitespace-nowrap shrink-0"
                     style={{ borderColor: 'var(--pm-border)' }}
                   >
@@ -2139,7 +2747,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                   </button>
                 </div>
               ))}
-              {snapshots.length === 0 && (
+              {activeSnapshots.length === 0 && (
                 <div className="p-10 text-center space-y-2">
                   <p className="text-xs" style={{ color: 'var(--pm-muted)' }}>
                     Aún no hay instantáneas registradas para este proyecto. Pulsa «Guardar versión
@@ -2150,6 +2758,9 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
             </div>
           </div>
         )}
+
+        {/* Right-click context menu */}
+        {contextMenu && <PmContextMenu menu={contextMenu} onClose={closeContextMenu} />}
       </div>
     </div>
   );

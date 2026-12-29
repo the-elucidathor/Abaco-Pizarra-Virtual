@@ -1,2 +1,2 @@
-// Versión oficial de la aplicación Ábaco Pizarra Virtual (v1.11.17)
-export const APP_VERSION = '1.11.17';
+// Versión oficial de la aplicación Ábaco Pizarra Virtual (v1.11.18)
+export const APP_VERSION = '1.11.18';
